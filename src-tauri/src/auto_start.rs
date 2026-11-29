@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use std::process::Command;
+#[cfg(target_os = "windows")]
 use winreg::enums::*;
+#[cfg(target_os = "windows")]
 use winreg::RegKey;
 
 pub struct AutoStartManager {
@@ -41,7 +43,7 @@ impl AutoStartManager {
         #[cfg(target_os = "macos")]
         {
             // macOS launch agent
-            let plist_path = dirs::home_dir()
+            let plist_path = get_home_dir()
                 .ok_or("Could not find home directory")?
                 .join("Library/LaunchAgents/com.jarvis.omega.plist");
 
@@ -76,7 +78,7 @@ impl AutoStartManager {
 
         #[cfg(target_os = "linux")]
         {
-            let autostart_dir = dirs::home_dir()
+            let autostart_dir = get_home_dir()
                 .ok_or("Could not find home directory")?
                 .join(".config/autostart");
 
@@ -126,7 +128,7 @@ X-GNOME-Autostart-enabled=true
 
         #[cfg(target_os = "macos")]
         {
-            let plist_path = dirs::home_dir()
+            let plist_path = get_home_dir()
                 .ok_or("Could not find home directory")?
                 .join("Library/LaunchAgents/com.jarvis.omega.plist");
 
@@ -141,7 +143,7 @@ X-GNOME-Autostart-enabled=true
 
         #[cfg(target_os = "linux")]
         {
-            let desktop_path = dirs::home_dir()
+            let desktop_path = get_home_dir()
                 .ok_or("Could not find home directory")?
                 .join(".config/autostart/jarvis-omega.desktop");
 
@@ -171,6 +173,13 @@ X-GNOME-Autostart-enabled=true
             Ok(true)
         }
     }
+}
+
+fn get_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(std::path::PathBuf::from)
 }
 
 impl Default for AutoStartManager {

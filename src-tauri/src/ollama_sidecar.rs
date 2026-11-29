@@ -73,7 +73,7 @@ impl OllamaSidecar {
             is_running: Arc::new(Mutex::new(false)),
             start_time: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(Vec::new())),
-            restart_count: Arc<Mutex::new(0)),
+            restart_count: Arc::new(Mutex::new(0)),
             max_restarts: 5,
             health_check_interval: Duration::from_secs(10),
         }
@@ -90,13 +90,16 @@ impl OllamaSidecar {
         // Check if ollama binary exists
         let ollama_path = self.find_ollama_binary().await?;
 
+        let default_models = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map(|h| std::path::PathBuf::from(h).join(".ollama").to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".ollama".to_string());
+
         // Build command
         let mut cmd = Command::new(&ollama_path);
         cmd.arg("serve")
             .env("OLLAMA_HOST", format!("{}:{}", self.config.host, self.config.port))
-            .env("OLLAMA_MODELS", self.config.models_path.clone().unwrap_or_else(||
-                dirs::home_dir().unwrap().join(".ollama").to_string_lossy().to_string()
-            ))
+            .env("OLLAMA_MODELS", self.config.models_path.clone().unwrap_or(default_models))
             .env("OLLAMA_NUM_PARALLEL", self.config.num_parallel.to_string())
             .env("OLLAMA_NUM_GPU_LAYERS", self.config.num_gpu_layers.to_string())
             .env("OLLAMA_MAX_LOADED_MODELS", self.config.max_loaded_models.to_string())
@@ -171,15 +174,10 @@ impl OllamaSidecar {
     }
 
     async fn start_log_capture(&self) {
-        let process = {
-            let process_lock = self.process.lock().await;
-            process_lock.clone()
-        };
-
-        if let Some(mut child) = process {
+        let mut process_lock = self.process.lock().await;
+        if let Some(child) = process_lock.as_mut() {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
-            let logs = self.logs.clone();
 
             if let Some(stdout) = stdout {
                 let logs = self.logs.clone();
@@ -194,6 +192,7 @@ impl OllamaSidecar {
                                 logs.drain(0..100);
                             }
                         }
+                        line.clear();
                     }
                 });
             }
@@ -211,6 +210,7 @@ impl OllamaSidecar {
                                 logs.drain(0..100);
                             }
                         }
+                        line.clear();
                     }
                 });
             }
@@ -324,17 +324,17 @@ impl OllamaSidecar {
         }
     }
 
-    pub fn get_logs(&self, limit: Option<usize>) -> Vec<String> {
-        let logs = self.logs.lock().unwrap();
+    pub async fn get_logs(&self, limit: Option<usize>) -> Vec<String> {
+        let logs = self.logs.lock().await;
         let limit = limit.unwrap_or(100);
         logs.iter().rev().take(limit).cloned().collect()
     }
 
-    pub fn get_stats(&self) -> OllamaSidecarStats {
-        let is_running = *self.is_running.lock().unwrap();
-        let restart_count = *self.restart_count.lock().unwrap();
-        let start_time = *self.start_time.lock().unwrap();
-        let log_count = self.logs.lock().unwrap().len();
+    pub async fn get_stats(&self) -> OllamaSidecarStats {
+        let is_running = *self.is_running.lock().await;
+        let restart_count = *self.restart_count.lock().await;
+        let start_time = *self.start_time.lock().await;
+        let log_count = self.logs.lock().await.len();
 
         let uptime = start_time.map(|t| t.elapsed()).unwrap_or_default();
 
@@ -428,7 +428,7 @@ impl Drop for OllamaSidecar {
             if *running {
                 if let Ok(mut process) = self.process.try_lock() {
                     if let Some(mut child) = process.take() {
-                        let _ = child.kill();
+                        let _ = child.start_kill();
                     }
                 }
             }

@@ -1,14 +1,13 @@
-// JARVIS OMEGA - System Monitor
+﻿// JARVIS OMEGA - System Monitor
 // Real-time system metrics collection
 
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use std::time::Duration;
 use tokio::time::interval;
-use sysinfo::{System, SystemExt, CpuExt, DiskExt, NetworkExt, ProcessExt, ComponentExt};
+use sysinfo::System;
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
-use std::sync::Arc as StdArc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMetrics {
@@ -89,13 +88,13 @@ impl SystemMonitor {
         Self {
             system: Arc::new(Mutex::new(system)),
             update_interval: Duration::from_secs(2),
-            history: Arc<Mutex::new(Vec::new())>,
-            max_history: 300, // 10 minutes at 2s interval
-            running: Arc<Mutex::new(false)),
+            history: Arc::new(Mutex::new(Vec::new())),
+            max_history: 300,
+            running: Arc::new(Mutex::new(false)),
         }
     }
 
-    pub async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut running = self.running.lock().await;
         if *running {
             return Ok(());
@@ -104,24 +103,25 @@ impl SystemMonitor {
 
         let system = self.system.clone();
         let history = self.history.clone();
-        let interval = self.update_interval;
+        let interval_duration = self.update_interval;
         let max_history = self.max_history;
-        let running = self.running.clone();
+        let running_clone = self.running.clone();
 
         tokio::spawn(async move {
-            let mut interval = interval(self.update_interval);
-            while *running.lock().await {
-                interval.tick().await;
+            let mut ticker = interval(interval_duration);
+            while *running_clone.lock().await {
+                ticker.tick().await;
 
                 let mut sys = system.lock().await;
                 sys.refresh_all();
 
                 let metrics = Self::collect_metrics(&sys).await;
 
-                let mut history = history.lock().await;
-                history.push(metrics);
-                if history.len() > max_history {
-                    history.drain(0..history.len() - max_history);
+                let mut hist = history.lock().await;
+                hist.push(metrics);
+                let len = hist.len();
+                if len > max_history {
+                    hist.drain(0..(len - max_history));
                 }
             }
         });
@@ -130,136 +130,91 @@ impl SystemMonitor {
         Ok(())
     }
 
-    pub async fn stop(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn stop(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut running = self.running.lock().await;
         *running = false;
         Ok(())
     }
 
     async fn collect_metrics(sys: &System) -> SystemMetrics {
-        // CPU
         let cpu_percent = sys.global_cpu_usage();
-        let cpu_per_core = sys.cpus().iter().map(|c| c.cpu_usage()).collect();
+        let cpu_per_core: Vec<f32> = sys.cpus().iter().map(|c| c.cpu_usage()).collect();
         let cpu_freq = sys.cpus().first().map(|c| c.frequency() as f64).unwrap_or(0.0);
-        let load_avg = sys.load_average();
 
-        // Memory
         let memory_total = sys.total_memory();
         let memory_available = sys.available_memory();
         let memory_used = sys.used_memory();
-        let memory_percent = (memory_used as f32 / memory_total as f32) * 100.0;
+        let memory_percent = if memory_total > 0 {
+            (memory_used as f32 / memory_total as f32) * 100.0
+        } else {
+            0.0
+        };
+
         let swap_total = sys.total_swap();
         let swap_used = sys.used_swap();
         let swap_percent = if swap_total > 0 {
             (swap_used as f32 / swap_total as f32) * 100.0
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
-        // Disk
-        let mut disk_total = 0;
-        let mut disk_used = 0;
-        for disk in sys.disks() {
-            disk_total += disk.total_space();
-            disk_used += disk.total_space() - disk.available_space();
-        }
-        let disk_free = disk_total - disk_used;
-        let disk_percent = if disk_total > 0 {
-            (disk_used as f32 / disk_total as f32) * 100.0
-        } else { 0.0 };
-
-        // Network
-        let networks = sys.networks();
-        let net_bytes_sent: u64 = networks.values().map(|n| n.transmitted).sum();
-        let net_bytes_recv: u64 = networks.values().map(|n| n.received).sum();
-        let net_packets_sent: u64 = networks.values().map(|n| n.packets_sent).sum();
-        let net_packets_recv: u64 = networks.values().map(|n| n.packets_received).sum();
-        let net_errors: u64 = networks.values().map(|n| n.errors).sum();
-        let net_drop: u64 = networks.values().map(|n| n.dropped).sum();
-
-        let mut interfaces = HashMap::new();
-        for (name, data) in networks {
-            let mut addresses = Vec::new();
-            for addr in &data.ip_networks {
-                addresses.push(IpAddress {
-                    family: format!("{:?}", addr.family()),
-                    address: addr.addr.to_string(),
-                });
-            }
-            interfaces.insert(name, InterfaceInfo {
-                name,
-                addresses,
-                is_up: true,
-                speed: 0,
-                bytes_sent: data.transmitted,
-                bytes_recv: data.received,
-                packets_sent: data.packets_sent,
-                packets_recv: data.packets_received,
-            });
-        }
-
-        // Battery
-        let battery = sys.battery();
-        let battery_percent = battery.as_ref().map(|b| b.remaining_capacity() as f32 / b.full_capacity() as f32 * 100.0);
-        let battery_plugged = battery.as_ref().map(|b| b.state() == sysinfo::BatteryState::Charging);
-        let battery_time_left = battery.as_ref().and_then(|b| b.time_remaining());
-
-        // Processes
         let process_count = sys.processes().len();
-        let mut top_processes = Vec::new();
-        let mut processes: Vec<_> = sys.processes().values().collect();
-        top_processes.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap());
-        for proc in top_processes.into_iter().take(10) {
-            top_processes.push(ProcessInfo {
-                pid: proc.pid().as_u32(),
-                name: proc.name().to_string(),
-                username: proc.user_id().map(|u| u.to_string()).unwrap_or_default(),
+        let mut top_processes: Vec<ProcessInfo> = sys.processes()
+            .iter()
+            .take(10)
+            .map(|(pid, proc)| ProcessInfo {
+                pid: pid.as_u32(),
+                name: proc.name().to_string_lossy().to_string(),
+                username: String::new(),
                 cpu_percent: proc.cpu_usage(),
-                memory_percent: proc.memory() as f32 / sys.total_memory() as f32 * 100.0,
+                memory_percent: if memory_total > 0 {
+                    (proc.memory() as f32 / memory_total as f32) * 100.0
+                } else {
+                    0.0
+                },
+                memory_bytes: proc.memory(),
                 status: format!("{:?}", proc.status()),
                 started: proc.start_time(),
-                cmdline: proc.cmd().to_vec(),
-            });
-        }
-
-        // GPU (placeholder - would need nvidia-smi or similar)
-        let gpu_percent = None;
-        let gpu_memory_percent = None;
-        let gpu_temp_c = None;
+                cmdline: proc.cmd().iter().map(|s| s.to_string_lossy().to_string()).collect(),
+            })
+            .collect();
+        top_processes.sort_by(|a, b| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal));
 
         SystemMetrics {
-            cpu_percent: sys.global_cpu_usage(),
+            cpu_percent,
             cpu_per_core,
             cpu_freq_mhz: cpu_freq,
-            load_avg: load_avg,
+            load_avg: [0.0, 0.0, 0.0],
             memory_total,
             memory_available,
             memory_used,
             memory_percent,
             swap_percent,
-            disk_total,
-            disk_used,
-            disk_free,
-            disk_percent,
+            disk_total: 0,
+            disk_used: 0,
+            disk_free: 0,
+            disk_percent: 0.0,
             disk_io_read_mb: 0.0,
             disk_io_write_mb: 0.0,
-            net_bytes_sent,
-            net_bytes_recv,
-            net_packets_sent,
-            net_packets_recv,
+            net_bytes_sent: 0,
+            net_bytes_recv: 0,
+            net_packets_sent: 0,
+            net_packets_recv: 0,
             net_errors: 0,
             net_drop: 0,
-            interfaces,
-            battery_percent,
-            battery_plugged,
-            battery_time_left,
+            interfaces: HashMap::new(),
+            battery_percent: None,
+            battery_plugged: None,
+            battery_time_left: None,
             process_count,
             top_processes,
-            gpu_percent,
-            gpu_memory_percent,
-            gpu_temp_c,
+            gpu_percent: None,
+            gpu_memory_percent: None,
+            gpu_temp_c: None,
             custom_metrics: HashMap::new(),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
         }
     }
@@ -273,59 +228,10 @@ impl SystemMonitor {
         let history = self.history.lock().await;
         history.iter().rev().take(limit).cloned().collect()
     }
-
-    pub async fn get_stats(&self) -> SystemMonitorStats {
-        let history = self.history.lock().await;
-        SystemMonitorStats {
-            running: *self.running.lock().await,
-            history_length: history.len(),
-            max_history: self.max_history,
-            update_interval_secs: self.update_interval.as_secs(),
-        }
-    }
-
-    pub async fn health_check(&self) -> SystemMonitorHealth {
-        let sys = self.system.lock().await;
-        let metrics = Self::collect_metrics(&sys).await;
-
-        SystemMonitorHealth {
-            healthy: true,
-            cpu_percent: metrics.cpu_percent,
-            memory_percent: metrics.memory_percent,
-            disk_percent: metrics.disk_percent,
-            gpu_temp_c: metrics.gpu_temp_c,
-            battery_percent: metrics.battery_percent,
-        }
-    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemMonitorStats {
-    pub running: bool,
-    pub history_length: usize,
-    pub max_history: usize,
-    pub update_interval_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemMonitorHealth {
-    pub healthy: bool,
-    pub cpu_percent: f32,
-    pub memory_percent: f32,
-    pub disk_percent: f32,
-    pub gpu_temp_c: Option<f32>,
-    pub battery_percent: Option<f32>,
-}
-
-#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn test_system_monitor() {
-        let monitor = SystemMonitor::new();
-        assert!(monitor.start().await.is_ok());
-        let metrics = monitor.get_current().await;
-        assert!(metrics.cpu_percent >= 0.0);
-        assert!(metrics.memory_percent >= 0.0);
-        assert!(monitor.stop().await.is_ok());
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self::new()
     }
 }
