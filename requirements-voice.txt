@@ -1,0 +1,141 @@
+# JARVIS OMEGA - Voice System Dependencies
+# Install with: pip install -r requirements-voice.txt
+
+# =============================================================================
+# CORE AUDIO PROCESSING
+# =============================================================================
+numpy>=1.24.0
+soundfile>=0.12.1
+librosa>=0.10.1
+pyaudio>=0.2.13
+wave>=0.0.2
+
+# =============================================================================
+# SPEECH-TO-TEXT ENGINES
+# =============================================================================
+
+# Faster-Whisper (Primary - Local, Fast, CTranslate2 optimized)
+faster-whisper>=1.0.0
+
+# Whisper.cpp (Alternative local engine)
+# whisper-cpp-python>=0.1.0  # Optional, requires cmake
+
+# Vosk (Lightweight offline)
+vosk>=0.3.45
+
+# OpenAI Whisper API (Cloud fallback)
+openai>=1.0.0
+
+# Google Cloud Speech (Cloud fallback)
+# google-cloud-speech>=2.20.0  # Optional
+
+# =============================================================================
+# TEXT-TO-SPEECH ENGINES
+# =============================================================================
+
+# Edge TTS (Free, Microsoft Neural Voices - PRIMARY)
+edge-tts>=6.1.0
+
+# Coqui TTS (Local, Voice Cloning)
+# TTS>=0.17.0  # Optional, heavy dependencies
+# coqui-tts>=0.1.0  # Optional
+
+# ElevenLabs (Premium, Best Quality)
+elevenlabs>=0.2.0
+
+# OpenAI TTS (Cloud)
+# Already covered by openai>=1.0.0
+
+# Piper TTS (Fast, Local)
+# piper-tts>=1.0.0  # Optional
+
+# Coqui XTTS (Voice Cloning)
+# coqui-xtts>=0.1.0  # Optional
+
+# =============================================================================
+# VOICE ACTIVITY DETECTION
+# =============================================================================
+
+# Silero VAD (Best VAD)
+torch>=2.0.0
+torchaudio>=2.0.0
+
+# =============================================================================
+# WAKE WORD DETECTION
+# =============================================================================
+
+# Porcupine (Picovoice) - Commercial
+# pvporcupine>=2.1.0  # Optional, requires license
+
+# OpenWakeWord - Open source
+# openwakeword>=0.1.0  # Optional
+
+# =============================================================================
+# AUDIO ENHANCEMENT
+# =============================================================================
+
+# Noise reduction
+# noisereduce>=2.0.0  # Optional
+
+# Audio effects
+# pyrubberband>=0.3.0  # Optional, for time stretching
+
+# =============================================================================
+# OPTIONAL: ADDITIONAL FEATURES
+# =============================================================================
+
+# Voice cloning (requires GPU)
+# TTS>=0.17.0  # Coqui TTS with XTTS v2
+
+# Real-time audio
+# pydub>=0.25.1  # For audio format conversion
+
+# WebRTC for browser audio
+# aiortc>=1.6.0  # Optional
+
+# =============================================================================
+# INSTALLATION NOTES
+# =============================================================================
+
+# Minimal install (Edge TTS + Faster-Whisper + Silero VAD):
+# pip install numpy soundfile librosa pyaudio faster-whisper edge-tts torch torchaudio
+
+# Full install with premium voices:
+# pip install -r requirements-voice.txt elevenlabs
+
+# For voice cloning (Coqui XTTS):
+# pip install TTS
+
+# For Vosk (lightweight offline):
+# pip install vosk
+# Download model from: https://alphacephei.com/vosk/models
+
+# For Whisper.cpp:
+# pip install whisper-cpp-python
+# Requires: cmake, build tools
+
+# Platform-specific:
+# Windows: pip install pyaudio (may need: pip install pipwin && pipwin install pyaudio)
+# Linux: sudo apt-get install portaudio19-dev && pip install pyaudio
+# macOS: brew install portaudio && pip install pyaudio
+
+# =============================================================================
+# MODEL DOWNLOADS
+# =============================================================================
+
+# Faster-Whisper models (auto-downloaded on first use):
+# tiny, base, small, medium, large-v1, large-v2, large-v3
+# Recommended: large-v3 (best quality) or medium (good balance)
+
+# Vosk models (manual download):
+# https://alphacephei.com/vosk/models
+# vosk-model-en-us-0.22 (English)
+# vosk-model-hi-0.22 (Hindi)
+# etc.
+
+# Edge TTS voices (no download needed - streamed from Microsoft)
+
+# ElevenLabs voices (requires API key and account)
+
+# Coqui XTTS (auto-downloaded on first use):
+# tts_models/multilingual/multi-dataset/xtts_v2

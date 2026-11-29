@@ -1,0 +1,257 @@
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { useVegaStore } from '@stores/vegaStore'
+import { useSettingsStore } from '@stores/settingsStore'
+import { Send, Mic, X, Loader2, Bot, User, Copy, Check } from 'lucide-react'
+
+interface Message {
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  timestamp: number
+  streaming?: boolean
+  metadata?: Record<string, any>
+}
+
+export function ChatPanel() {
+  const { messages, addMessage, clearMessages, isStreaming } = useVegaStore(
+    (state) => ({ messages: state.messages, addMessage: state.addMessage, clearMessages: state.clearMessages, isStreaming: state.isStreaming })
+  )
+  const { settings } = useSettingsStore()
+  const [input, setInput] = useState('')
+  const [isComposing, setIsComposing] = useState(false)
+  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const isMobile = window.innerWidth < 768
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  const handleSubmit = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!input.trim() || isComposing) return
+
+    const text = input.trim()
+    setInput('')
+    setIsComposing(true)
+
+    // Add user message
+    const userMessage = {
+      id: crypto.randomUUID(),
+      role: 'user' as const,
+      content: text,
+      timestamp: Date.now(),
+    }
+    // Would dispatch to store: addMessage(userMessage)
+
+    // Send to backend via WebSocket
+    // wsManager.send({ type: 'chat', payload: { message: text } })
+
+    setIsComposing(false)
+  }, [])
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      handleSubmit(e as unknown as React.FormEvent)
+    }
+  }
+
+  const handleCompositionStart = () => setIsComposing(true)
+  const handleCompositionEnd = (e: React.CompositionEvent) => {
+    setIsComposing(false)
+    if (e.data) {
+      setInput(e.data)
+      handleSubmit(e as unknown as React.FormEvent)
+    }
+  }
+
+  const copyToClipboard = (text: string) => {
+    navigator.clipboard.writeText(text)
+    // Could show toast notification
+  }
+
+  const clearChat = () => {
+    // clearMessages()
+  }
+
+  return (
+    <div className="flex flex-col h-full glass-panel overflow-hidden">
+      {/* Header */}
+      <div className="panel-header">
+        <div className="flex items-center gap-3">
+          <div className="p-2 rounded-lg bg-vega-accent/20">
+            <Bot className="w-5 h-5 text-vega-accent" />
+          </div>
+          <div>
+            <h3 className="panel-title">Chat</h3>
+            <p className="text-xs text-vega-accent/60">{messages.length} messages</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={clearChat}
+            className="p-2 rounded-lg hover:bg-white/5 transition-colors text-vega-accent/60 hover:text-vega-accent"
+            title="Clear chat"
+            aria-label="Clear chat"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Messages Area */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-4" ref={messagesEndRef}>
+        {messages.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-full text-vega-accent/40">
+            <Bot className="w-12 h-12 mb-4 opacity-50" />
+            <p className="text-center text-vega-accent/50">
+              Start a conversation with JARVIS OMEGA
+            </p>
+            <p className="text-xs text-vega-accent/30 mt-2">
+              Try: "What's the weather?", "Write a Python script", "Analyze this image"
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {messages.map((message) => (
+              <MessageBubble
+                key={message.id}
+                message={message}
+                onCopy={(text) => navigator.clipboard.writeText(text)}
+              />
+            ))}
+            {isStreaming && (
+              <StreamingIndicator />
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Input Area */}
+      <div className="p-4 border-t border-vega-border/50">
+        <form onSubmit={handleSubmit} className="relative">
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
+              placeholder="Message JARVIS... (Enter to send, Shift+Enter for new line)"
+              className="flex-1 min-h-[44px] max-h-48 px-4 py-3 bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-xl text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 resize-none text-sm leading-relaxed"
+              placeholder="Message JARVIS... (Enter to send, Shift+Enter for new line)"
+              disabled={isStreaming}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
+            />
+            <button
+              type="submit"
+              disabled={!input.trim() || isStreaming}
+              className="p-3 rounded-xl bg-gradient-to-r from-vega-accent to-vega-gold text-vega-bg font-medium hover:from-vega-gold hover:to-vega-accent transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0"
+              aria-label="Send message"
+            >
+              <Send className="w-5 h-5" />
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+// =============================================================================
+// MESSAGE BUBBLE COMPONENT
+// =============================================================================
+
+interface MessageBubbleProps {
+  message: {
+    id: string
+    role: 'user' | 'assistant' | 'system'
+    content: string
+    timestamp: number
+    streaming?: boolean
+    metadata?: Record<string, any>
+  }
+  onCopy: (text: string) => void
+}
+
+function MessageBubble({ message, onCopy }: MessageBubbleProps) {
+  const [copied, setCopied] = useState(false)
+  const isUser = message.role === 'user'
+  const isAssistant = message.role === 'assistant'
+  const isSystem = message.role === 'system'
+
+  const formatTime = (ts: number) => {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }
+
+  return (
+    <div
+      className={`flex gap-3 animate-slide-up ${isUser ? 'flex-row-reverse' : 'flex-row'}`}
+      style={{ animationDelay: '0ms' }}
+    >
+      {/* Avatar */}
+      <div className="flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-xs font-mono">
+        {isUser ? (
+          <span className="text-vega-gold">U</span>
+        ) : isAssistant ? (
+          <span className="text-vega-accent">J</span>
+        ) : (
+          <span className="text-vega-amber">S</span>
+        )}
+      </div>
+
+      {/* Message Bubble */}
+      <div className={`flex-1 max-w-[80%] ${isUser ? 'text-right' : 'text-left'}`}>
+        <div
+          className={`relative rounded-2xl px-4 py-3 ${
+            isUser
+              ? 'bg-gradient-to-br from-vega-accent to-vega-gold text-vega-bg'
+              : isAssistant
+              ? 'bg-vega-panel/80 backdrop-blur-xl border border-vega-border/50 text-white'
+              : 'bg-vega-amber/20 border border-vega-amber/30 text-vega-amber'
+          }`}
+        >
+          <div className="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">
+            {isStreaming && message.streaming ? (
+              <span className="relative inline-block">
+                {message.content}
+                <span className="absolute inset-0 animate-pulse bg-gradient-to-r from-transparent via-vega-accent/50 to-transparent" />
+              </span>
+            ) : (
+              message.content
+            )}
+          </div>
+
+          {/* Actions */}
+          <div className="flex items-center gap-2 mt-2 opacity-0 group-hover:opacity-100 transition-opacity">
+            <time className="text-xs text-vega-accent/40">{new Date(message.timestamp).toLocaleTimeString()}</time>
+            <button
+              onClick={() => navigator.clipboard.writeText(message.content)}
+              className="p-1 rounded hover:bg-white/10 transition-colors text-vega-accent/50 hover:text-vega-accent"
+              title="Copy"
+              aria-label="Copy message"
+            >
+              <Check className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// =============================================================================
+// STREAMING INDICATOR
+// =============================================================================
+
+function StreamingIndicator() {
+  return (
+    <div className="flex items-center gap-2 px-4 py-2 text-vega-accent/60 animate-pulse">
+      <Loader2 className="w-4 h-4" />
+      <span className="text-sm font-mono">JARVIS is thinking...</span>
+    </div>
+  )
+}

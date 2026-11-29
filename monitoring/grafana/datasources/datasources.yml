@@ -1,0 +1,89 @@
+# JARVIS OMEGA - Grafana Datasources Configuration
+# ===========================================================================
+
+apiVersion: 1
+
+datasources:
+  # Prometheus datasource
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: "30s"
+      queryTimeout: "60s"
+      httpMethod: "POST"
+    secureJsonData: {}
+    version: 1
+
+  # Loki for logs (if deployed)
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      maxLines: 1000
+      timeout: "60s"
+    secureJsonData: {}
+
+  # Tempo for traces (if deployed)
+  - name: Tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false
+    jsonData:
+      nodeGraph:
+        enabled: true
+      tracesToLogs:
+        datasourceUid: loki
+        tags: ['service', 'environment']
+      search:
+        hide: false
+    secureJsonData: {}
+
+  # Alertmanager for alerts
+  - name: Alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: "prometheus"
+
+  # JARVIS API as a datasource for direct queries
+  - name: JARVIS API
+    type: json
+    access: proxy
+    url: http://jarvis-api:8080
+    editable: false
+    jsonData: {}
+
+  # Elasticsearch for logs (if deployed)
+  - name: Elasticsearch
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    database: "jarvis-logs-*"
+    editable: false
+    jsonData:
+      interval: "Daily"
+      timeField: "@timestamp"
+      esVersion: 80
+      maxConcurrentShardRequests: 5
+    secureJsonData: {}
+
+  # InfluxDB for metrics (if used)
+  - name: InfluxDB
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    database: jarvis
+    editable: false
+    jsonData:
+      httpMode: "POST"
+      tlsSkipVerify: true
+    secureJsonData: {}

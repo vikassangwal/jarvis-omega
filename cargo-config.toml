@@ -1,0 +1,72 @@
+# Cargo optimization config for minimal binary size
+# Copy this to src-tauri/.cargo/config.toml
+
+[build]
+# Use LTO for size optimization
+rustflags = [
+  "-C", "link-arg=-s",           # Strip symbols
+  "-C", "target-cpu=native",     # Optimize for current CPU
+  "-C", "opt-level=z",           # Optimize for SIZE (not speed)
+  "-C", "codegen-units=1",       # Single codegen unit for better LTO
+  "-C", "panic=abort",           # Smaller panic handling
+]
+
+# Profile-specific settings
+[profile.release]
+lto = "fat"           # Full LTO across crates
+opt-level = "z"       # Optimize for size
+codegen-units = 1     # Better optimization
+strip = true          # Strip debug symbols
+panic = "abort"       # Smaller panic runtime
+debug = false         # No debug info
+debug-assertions = false
+overflow-checks = false
+incremental = false   # Disable for final build
+rpath = false
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+strip = false
+
+# Target-specific optimizations
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "link-arg=-s", "-C", "link-arg=-Wl,--gc-sections"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "aarch64-linux-musl-gcc"
+rustflags = ["-C", "link-arg=-s", "-C", "link-arg=-Wl,--gc-sections"]
+
+[target.x86_64-unknown-linux-musl]
+linker = "x86_64-linux-musl-gcc"
+rustflags = ["-C", "link-arg=-s", "-C", "link-arg=-Wl,--gc-sections"]
+
+# Minimal features
+[features]
+default = []
+tauri = ["tauri/custom-protocol", "tauri/tray-icon"]
+tauri-plugin-shell = ["tauri-plugin-shell/argv"]
+tauri-plugin-fs = []
+tauri-plugin-dialog = []
+tauri-plugin-clipboard-manager = []
+tauri-plugin-opener = []
+tauri-plugin-global-shortcut = []
+tauri-plugin-notification = []
+tauri-plugin-store = []
+tauri-plugin-updater = []
+tauri-plugin-autostart = []
+tauri-plugin-process = []
+tauri-plugin-os = []
+tauri-plugin-positioner = []
+tauri-plugin-deep-link = []
+tauri-plugin-oauth = []
+tauri-plugin-stronghold = []
+tauri-plugin-sql = ["tauri-plugin-sql/sqlite", "tauri-plugin-sql/libsqlite3-vendored"]
+tauri-plugin-http = []
+tauri-plugin-websocket = []
+tauri-plugin-biometric = []
+tauri-plugin-webview-version = []
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }

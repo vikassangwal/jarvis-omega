@@ -1,0 +1,664 @@
+"""
+JARVIS OMEGA - Voice API Routes
+================================
+FastAPI routes for voice system: profiles, presets, synthesis, settings.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+
+from senses.tts_engine import (
+    get_tts_engine,
+    init_tts_engine,
+    list_all_voices,
+    list_voice_presets,
+    get_voice_preset,
+    get_voice_profile,
+    get_voices_for_language,
+    VoiceGender,
+    VoiceStyle,
+    VoiceQuality,
+)
+from senses.voice_manager import (
+    VoiceManager,
+    VoiceConfig,
+    get_voice_manager,
+    init_voice_manager,
+)
+
+logger = logging.getLogger("jarvis.api.voice")
+
+router = APIRouter(prefix="/api/voice", tags=["voice"])
+
+# Global voice manager instance
+_voice_manager: VoiceManager | None = None
+
+
+# =============================================================================
+# PYDANTIC MODELS
+# =============================================================================
+
+class VoiceProfileResponse(BaseModel):
+    voice_id: str
+    name: str
+    display_name: str
+    description: str
+    language: str
+    locale: str
+    gender: str
+    style: str
+    quality: str
+    sample_rate: int
+    speed: float
+    pitch: float
+    volume: float
+    stability: float | None = None
+    similarity_boost: float | None = None
+    style_exaggeration: float | None = None
+    engine: str
+    engine_voice_id: str
+    is_premium: bool
+    is_cloned: bool
+    tags: list[str]
+
+
+class VoicePresetResponse(BaseModel):
+    id: str
+    name: str
+    description: str
+    voice_id: str
+    speed: float
+    pitch: float
+    volume: float
+    stability: float | None = None
+    similarity_boost: float | None = None
+
+
+class SynthesizeRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=5000)
+    language: str = "en"
+    voice: str | None = None
+    preset: str | None = None
+    speed: float | None = Field(None, ge=0.5, le=2.0)
+    pitch: float | None = Field(None, ge=-12.0, le=12.0)
+    volume: float | None = Field(None, ge=0.0, le=2.0)
+    stability: float | None = Field(None, ge=0.0, le=1.0)
+    similarity_boost: float | None = Field(None, ge=0.0, le=1.0)
+    style_exaggeration: float | None = Field(None, ge=0.0, le=1.0)
+    normalize: bool = True
+    add_padding: bool = True
+    engine: str | None = None
+
+
+class SynthesizeResponse(BaseModel):
+    audio_base64: str
+    sample_rate: int
+    duration: float
+    voice_id: str
+    engine: str
+
+
+class VoiceSettingsResponse(BaseModel):
+    voice_preset: str
+    voice_profile_id: str
+    tts_speed: float
+    tts_pitch: float
+    tts_volume: float
+    tts_stability: float | None = None
+    tts_similarity_boost: float | None = None
+    tts_style_exaggeration: float | None = None
+    tts_normalize: bool
+    tts_add_padding: bool
+    tts_engine: str
+
+
+class VoiceSettingsUpdate(BaseModel):
+    voice_preset: str | None = None
+    voice_profile_id: str | None = None
+    tts_speed: float | None = Field(None, ge=0.5, le=2.0)
+    tts_pitch: float | None = Field(None, ge=-12.0, le=12.0)
+    tts_volume: float | None = Field(None, ge=0.0, le=2.0)
+    tts_stability: float | None = Field(None, ge=0.0, le=1.0)
+    tts_similarity_boost: float | None = Field(None, ge=0.0, le=1.0)
+    tts_style_exaggeration: float | None = Field(None, ge=0.0, le=1.0)
+    tts_normalize: bool | None = None
+    tts_add_padding: bool | None = None
+    tts_engine: str | None = None
+
+
+class HealthResponse(BaseModel):
+    status: str
+    engines: list[str]
+    profiles_count: int
+    presets_count: int
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+async def get_or_init_tts():
+    """Get or initialize TTS engine."""
+    tts = get_tts_engine()
+    # Initialize if needed
+    return tts
+
+
+async def get_or_init_voice_manager():
+    """Get or initialize VoiceManager."""
+    global _voice_manager
+    if _voice_manager is None:
+        config = VoiceConfig(
+            default_language="en",
+            voice_preset="jarvis_classic",
+            voice_profile_id="jarvis_prime",
+            tts_speed=0.95,
+            tts_pitch=-2.0,
+            tts_volume=1.0,
+            tts_stability=0.6,
+            tts_similarity_boost=0.8,
+            barge_in_enabled=True,
+        )
+        _voice_manager = VoiceManager(config)
+        await _voice_manager.initialize()
+    return _voice_manager
+
+
+def profile_to_response(profile) -> VoiceProfileResponse:
+    """Convert enhanced profile to API response."""
+    return VoiceProfileResponse(
+        voice_id=profile.voice_id,
+        name=profile.name,
+        display_name=profile.display_name,
+        description=profile.description,
+        language=profile.language,
+        locale=profile.locale,
+        gender=profile.gender.value,
+        style=profile.style.value,
+        quality=profile.quality.value,
+        sample_rate=profile.sample_rate,
+        speed=profile.speed,
+        pitch=profile.pitch,
+        volume=profile.volume,
+        stability=profile.stability,
+        similarity_boost=profile.similarity_boost,
+        style_exaggeration=profile.style_exaggeration,
+        engine=profile.engine,
+        engine_voice_id=profile.engine_voice_id,
+        is_premium=profile.is_premium,
+        is_cloned=profile.is_cloned,
+        tags=profile.tags,
+    )
+
+
+def preset_to_response(preset_id: str, preset: dict) -> VoicePresetResponse:
+    """Convert preset dict to API response."""
+    return VoicePresetResponse(
+        id=preset_id,
+        name=preset["name"],
+        description=preset["description"],
+        voice_id=preset["voice_id"],
+        speed=preset["speed"],
+        pitch=preset["pitch"],
+        volume=preset["volume"],
+        stability=preset.get("stability"),
+        similarity_boost=preset.get("similarity_boost"),
+    )
+
+
+# =============================================================================
+# VOICE PROFILES ENDPOINTS
+# =============================================================================
+
+@router.get("/profiles", response_model=list[VoiceProfileResponse])
+async def get_profiles(language: str | None = Query(None, description="Filter by language code")):
+    """Get all voice profiles, optionally filtered by language."""
+    try:
+        if language:
+            profiles = get_voices_for_language(language)
+        else:
+            profiles = list_all_voices()
+        return [profile_to_response(p) for p in profiles]
+    except Exception as e:
+        logger.error(f"Failed to get profiles: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/profiles/{voice_id}", response_model=VoiceProfileResponse)
+async def get_profile(voice_id: str):
+    """Get a specific voice profile by ID."""
+    profile = get_voice_profile(voice_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"Voice profile not found: {voice_id}")
+    return profile_to_response(profile)
+
+
+@router.get("/profiles/search", response_model=list[VoiceProfileResponse])
+async def search_profiles(
+    query: str = Query("", description="Search query"),
+    language: str | None = Query(None, description="Language filter"),
+    gender: str | None = Query(None, description="Gender filter (male/female/neutral)"),
+    style: str | None = Query(None, description="Style filter"),
+    quality: str | None = Query(None, description="Quality filter (standard/high/premium/ultra)"),
+    premium_only: bool = Query(False, description="Only premium profiles"),
+    free_only: bool = Query(False, description="Only free profiles"),
+):
+    """Search voice profiles with filters."""
+    try:
+        tts = await get_or_init_tts()
+
+        gender_enum = VoiceGender(gender) if gender else None
+        style_enum = VoiceStyle(style) if style else None
+        quality_enum = VoiceQuality(quality) if quality else None
+
+        profiles = tts.search_voices(
+            query=query,
+            language=language,
+            gender=gender_enum,
+            style=style_enum,
+            quality=quality_enum,
+            premium_only=premium_only,
+            free_only=free_only,
+        )
+        return [profile_to_response(p) for p in profiles]
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to search profiles: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =============================================================================
+# VOICE PRESETS ENDPOINTS
+# =============================================================================
+
+@router.get("/presets", response_model=list[VoicePresetResponse])
+async def get_presets():
+    """Get all available voice presets."""
+    try:
+        presets = list_voice_presets()
+        return [preset_to_response(p["id"], p) for p in presets]
+    except Exception as e:
+        logger.error(f"Failed to get presets: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/presets/{preset_id}", response_model=VoicePresetResponse)
+async def get_preset(preset_id: str):
+    """Get a specific voice preset by ID."""
+    preset = get_voice_preset(preset_id)
+    if not preset:
+        raise HTTPException(status_code=404, detail=f"Voice preset not found: {preset_id}")
+    return preset_to_response(preset_id, preset)
+
+
+# =============================================================================
+# SYNTHESIS ENDPOINTS
+# =============================================================================
+
+@router.post("/synthesize", response_model=SynthesizeResponse)
+async def synthesize(request: SynthesizeRequest):
+    """Synthesize text to speech with optional preset/profile."""
+    try:
+        tts = await get_or_init_tts()
+
+        # Convert request to TTS parameters
+        result = await tts.synthesize(
+            text=request.text,
+            language=request.language,
+            voice=request.voice,
+            preset=request.preset,
+            speed=request.speed,
+            pitch=request.pitch,
+            volume=request.volume,
+            stability=request.stability,
+            similarity_boost=request.similarity_boost,
+            style_exaggeration=request.style_exaggeration,
+            normalize=request.normalize,
+            add_padding=request.add_padding,
+            engine=request.engine,
+        )
+
+        if len(result.audio) == 0:
+            raise HTTPException(status_code=500, detail="No audio generated")
+
+        # Convert audio to base64
+        audio_bytes = result.to_bytes()
+        audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
+
+        return SynthesizeResponse(
+            audio_base64=audio_base64,
+            sample_rate=result.sample_rate,
+            duration=result.duration,
+            voice_id=result.voice_id,
+            engine=result.engine.value,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Synthesis failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/synthesize/profile/{profile_id}", response_model=SynthesizeResponse)
+async def synthesize_with_profile(
+    profile_id: str,
+    text: str = Query(..., min_length=1, max_length=5000),
+    language: str | None = Query(None),
+    speed: float | None = Query(None, ge=0.5, le=2.0),
+    pitch: float | None = Query(None, ge=-12.0, le=12.0),
+    volume: float | None = Query(None, ge=0.0, le=2.0),
+):
+    """Synthesize using a specific voice profile."""
+    try:
+        tts = await get_or_init_tts()
+
+        profile = get_voice_profile(profile_id)
+        if not profile:
+            raise HTTPException(status_code=404, detail=f"Voice profile not found: {profile_id}")
+
+        result = await tts.synthesize_with_profile(
+            text=text,
+            profile_id=profile_id,
+            language=language or profile.language,
+            speed=speed,
+            pitch=pitch,
+            volume=volume,
+        )
+
+        if len(result.audio) == 0:
+            raise HTTPException(status_code=500, detail="No audio generated")
+
+        audio_bytes = result.to_bytes()
+        audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
+
+        return SynthesizeResponse(
+            audio_base64=audio_base64,
+            sample_rate=result.sample_rate,
+            duration=result.duration,
+            voice_id=result.voice_id,
+            engine=result.engine.value,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Profile synthesis failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =============================================================================
+# VOICE MANAGER SETTINGS ENDPOINTS
+# =============================================================================
+
+@router.get("/settings", response_model=VoiceSettingsResponse)
+async def get_settings():
+    """Get current voice manager settings."""
+    try:
+        manager = await get_or_init_voice_manager()
+        config = manager.config
+        return VoiceSettingsResponse(
+            voice_preset=config.voice_preset or "jarvis_classic",
+            voice_profile_id=config.voice_profile_id or "jarvis_prime",
+            tts_speed=config.tts_speed,
+            tts_pitch=config.tts_pitch,
+            tts_volume=config.tts_volume,
+            tts_stability=config.tts_stability,
+            tts_similarity_boost=config.tts_similarity_boost,
+            tts_style_exaggeration=config.tts_style_exaggeration,
+            tts_normalize=config.tts_normalize,
+            tts_add_padding=config.tts_add_padding,
+            tts_engine=config.tts_engine or "edge",
+        )
+    except Exception as e:
+        logger.error(f"Failed to get settings: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.patch("/settings", response_model=VoiceSettingsResponse)
+async def update_settings(update: VoiceSettingsUpdate):
+    """Update voice manager settings."""
+    try:
+        manager = await get_or_init_voice_manager()
+        config = manager.config
+
+        # Update only provided fields
+        if update.voice_preset is not None:
+            config.voice_preset = update.voice_preset
+        if update.voice_profile_id is not None:
+            config.voice_profile_id = update.voice_profile_id
+        if update.tts_speed is not None:
+            config.tts_speed = update.tts_speed
+        if update.tts_pitch is not None:
+            config.tts_pitch = update.tts_pitch
+        if update.tts_volume is not None:
+            config.tts_volume = update.tts_volume
+        if update.tts_stability is not None:
+            config.tts_stability = update.tts_stability
+        if update.tts_similarity_boost is not None:
+            config.tts_similarity_boost = update.tts_similarity_boost
+        if update.tts_style_exaggeration is not None:
+            config.tts_style_exaggeration = update.tts_style_exaggeration
+        if update.tts_normalize is not None:
+            config.tts_normalize = update.tts_normalize
+        if update.tts_add_padding is not None:
+            config.tts_add_padding = update.tts_add_padding
+        if update.tts_engine is not None:
+            config.tts_engine = update.tts_engine
+
+        return await get_settings()
+    except Exception as e:
+        logger.error(f"Failed to update settings: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/settings/preset/{preset_id}")
+async def set_preset(preset_id: str):
+    """Set voice preset."""
+    try:
+        manager = await get_or_init_voice_manager()
+        success = manager.set_voice_preset(preset_id)
+        if not success:
+            raise HTTPException(status_code=400, detail=f"Invalid preset: {preset_id}")
+        return {"success": True, "preset": preset_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to set preset: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/settings/profile/{profile_id}")
+async def set_profile(profile_id: str):
+    """Set voice profile."""
+    try:
+        manager = await get_or_init_voice_manager()
+        success = manager.set_voice_profile(profile_id)
+        if not success:
+            raise HTTPException(status_code=400, detail=f"Invalid profile: {profile_id}")
+        return {"success": True, "profile": profile_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to set profile: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =============================================================================
+# STATUS & HEALTH ENDPOINTS
+# =============================================================================
+
+@router.get("/status")
+async def get_status():
+    """Get voice manager status."""
+    try:
+        manager = await get_or_init_voice_manager()
+        return manager.get_status()
+    except Exception as e:
+        logger.error(f"Failed to get status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/engines")
+async def get_engines():
+    """Get available TTS engines."""
+    try:
+        tts = await get_or_init_tts()
+        return tts.get_stats()
+    except Exception as e:
+        logger.error(f"Failed to get engines: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/health", response_model=HealthResponse)
+async def health_check():
+    """Health check endpoint."""
+    try:
+        tts = await get_or_init_tts()
+        stats = tts.get_stats()
+        profiles = list_all_voices()
+        presets = list_voice_presets()
+
+        return HealthResponse(
+            status="healthy",
+            engines=stats.get("available_engines", []),
+            profiles_count=len(profiles),
+            presets_count=len(presets),
+        )
+    except Exception as e:
+        logger.error(f"Health check failed: {e}")
+        return HealthResponse(
+            status="unhealthy",
+            engines=[],
+            profiles_count=0,
+            presets_count=0,
+        )
+
+
+# =============================================================================
+# WEBSOCKET ENDPOINT (Real-time Voice Streaming)
+# =============================================================================
+
+@router.websocket("/ws")
+async def voice_websocket(websocket: WebSocket):
+    """WebSocket for real-time voice streaming (STT/TTS)."""
+    await websocket.accept()
+    logger.info("Voice WebSocket connected")
+
+    manager = await get_or_init_voice_manager()
+    tts = await get_or_init_tts()
+
+    # Track connection state
+    is_listening = False
+    audio_buffer = bytearray()
+
+    try:
+        while True:
+            data = await websocket.receive()
+
+            if "bytes" in data:
+                # Binary audio data for STT
+                audio_chunk = data["bytes"]
+                audio_buffer.extend(audio_chunk)
+
+                # Process when we have enough data
+                if len(audio_buffer) >= 32000:  # ~1 second at 16kHz
+                    # TODO: Process through STT
+                    # For now, echo status
+                    await websocket.send_json({
+                        "type": "status",
+                        "payload": manager.get_status(),
+                    })
+                    audio_buffer.clear()
+
+            elif "text" in data:
+                # Text message (commands)
+                import json
+                try:
+                    message = json.loads(data["text"])
+                    msg_type = message.get("type")
+
+                    if msg_type == "synthesize":
+                        # Streaming TTS request
+                        text = message.get("text", "")
+                        voice = message.get("voice")
+                        preset = message.get("preset")
+                        language = message.get("language", "en")
+
+                        # Synthesize and stream chunks
+                        result = await tts.synthesize(
+                            text=text,
+                            language=language,
+                            voice=voice,
+                            preset=preset,
+                        )
+
+                        if len(result.audio) > 0:
+                            # Send in chunks
+                            chunk_size = 4096
+                            audio_bytes = result.to_bytes()
+                            for i in range(0, len(audio_bytes), chunk_size):
+                                chunk = audio_bytes[i:i+chunk_size]
+                                await websocket.send_bytes(chunk)
+                                await asyncio.sleep(0.01)
+
+                            # Send final status
+                            await websocket.send_json({
+                                "type": "synthesis_complete",
+                                "voice_id": result.voice_id,
+                                "duration": result.duration,
+                            })
+
+                    elif msg_type == "start_listening":
+                        is_listening = True
+                        await manager.start_listening()
+                        await websocket.send_json({"type": "listening_started"})
+
+                    elif msg_type == "stop_listening":
+                        is_listening = False
+                        await manager.stop_listening()
+                        await websocket.send_json({"type": "listening_stopped"})
+
+                    elif msg_type == "get_status":
+                        await websocket.send_json({
+                            "type": "status",
+                            "payload": manager.get_status(),
+                        })
+
+                    elif msg_type == "set_preset":
+                        preset_id = message.get("preset_id")
+                        if preset_id:
+                            manager.set_voice_preset(preset_id)
+                            await websocket.send_json({
+                                "type": "preset_changed",
+                                "preset": preset_id,
+                            })
+
+                    elif msg_type == "set_profile":
+                        profile_id = message.get("profile_id")
+                        if profile_id:
+                            manager.set_voice_profile(profile_id)
+                            await websocket.send_json({
+                                "type": "profile_changed",
+                                "profile": profile_id,
+                            })
+
+                except json.JSONDecodeError:
+                    await websocket.send_json({"type": "error", "message": "Invalid JSON"})
+                except Exception as e:
+                    logger.error(f"WebSocket message error: {e}")
+                    await websocket.send_json({"type": "error", "message": str(e)})
+
+    except WebSocketDisconnect:
+        logger.info("Voice WebSocket disconnected")
+    except Exception as e:
+        logger.error(f"Voice WebSocket error: {e}")
+    finally:
+        if is_listening:
+            await manager.stop_listening()
