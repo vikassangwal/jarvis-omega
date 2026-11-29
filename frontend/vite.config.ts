@@ -40,7 +40,7 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: !isTauri,
-      minify: isTauri ? 'esbuild' : 'terser',
+      minify: 'esbuild',
       rollupOptions: {
         output: {
           manualChunks: {
@@ -48,13 +48,12 @@ export default defineConfig(({ mode }) => {
             three: ['three', '@react-three/fiber', '@react-three/drei'],
             zustand: ['zustand'],
             ui: ['lucide-react', 'framer-motion', 'recharts'],
-            tauri: ['@tauri-apps/api'],
           },
         },
       },
     },
     optimizeDeps: {
-      include: ['three', '@react-three/fiber', '@react-three/drei', '@tauri-apps/api'],
+      include: ['three', '@react-three/fiber', '@react-three/drei'],
     },
     // Tauri specific
     ...(isTauri && {

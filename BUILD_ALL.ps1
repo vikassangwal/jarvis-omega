@@ -1,4 +1,4 @@
-﻿<#>
+<#>
 .SYNOPSIS
     Builds JARVIS OMEGA - Complete build pipeline for all platforms
 
@@ -208,7 +208,7 @@ if ($Platform -in @('Windows', 'All')) {
         $overallSuccess = $false
     } else {
         $cargoArgs = @("tauri", "build")
-        if ($Release) { $cargoArgs += "--release" }
+        if (-not $Release) { $cargoArgs += "--debug" }
 
         Write-Host "Running: cargo $($cargoArgs -join ' ')" -ForegroundColor Gray
         $result = cargo @cargoArgs 2>&1
