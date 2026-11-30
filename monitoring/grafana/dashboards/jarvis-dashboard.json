@@ -1,0 +1,144 @@
+{
+  "dashboard": {
+    "title": "JARVIS-OMEGA System Dashboard",
+    "tags": ["jarvis", "omega", "ai", "agents"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "id": 1,
+        "title": "System Health",
+        "type": "stat",
+        "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+        "targets": [
+          {
+            "expr": "up{job=\"jarvis-api\"}",
+            "legendFormat": "API"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "options": {"0": {"text": "DOWN", "color": "red"}, "1": {"text": "UP", "color": "green"}}}
+            ]
+          }
+        }
+      },
+      {
+        "id": 2,
+        "title": "Ollama Health",
+        "type": "stat",
+        "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+        "targets": [
+          {
+            "expr": "up{job=\"ollama\"}",
+            "legendFormat": "Ollama"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "options": {"0": {"text": "DOWN", "color": "red"}, "1": {"text": "UP", "color": "green"}}}
+            ]
+          }
+        }
+      },
+      {
+        "id": 3,
+        "title": "Active Tasks",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "jarvis_active_tasks",
+            "legendFormat": "Active Tasks"
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "title": "Task Duration",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.95, jarvis_task_duration_seconds_bucket)",
+            "legendFormat": "p95"
+          },
+          {
+            "expr": "histogram_quantile(0.50, jarvis_task_duration_seconds_bucket)",
+            "legendFormat": "p50"
+          }
+        ]
+      },
+      {
+        "id": 5,
+        "title": "LLM Latency",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "jarvis_llm_latency_seconds",
+            "legendFormat": "Latency"
+          }
+        ]
+      },
+      {
+        "id": 6,
+        "title": "Tool Executions",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "rate(jarvis_tool_executions_total[5m])",
+            "legendFormat": "{{tool}}"
+          }
+        ]
+      },
+      {
+        "id": 7,
+        "title": "Sandbox Executions",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "rate(jarvis_sandbox_executions_total[5m])",
+            "legendFormat": "{{language}}"
+          }
+        ]
+      },
+      {
+        "id": 8,
+        "title": "Memory Usage",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "process_resident_memory_bytes{job=\"jarvis-api\"}",
+            "legendFormat": "RSS"
+          },
+          {
+            "expr": "process_virtual_memory_bytes{job=\"jarvis-api\"}",
+            "legendFormat": "Virtual"
+          }
+        ]
+      },
+      {
+        "id": 9,
+        "title": "CPU Usage",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "rate(process_cpu_seconds_total{job=\"jarvis-api\"}[5m])",
+            "legendFormat": "CPU"
+          }
+        ]
+      }
+    ],
+    "time": {
+      "from": "now-1h",
+      "to": "now"
+    },
+    "refresh": "10s"
+  }
+}
