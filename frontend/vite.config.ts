@@ -55,9 +55,6 @@ export default defineConfig(({ mode }) => {
     optimizeDeps: {
       include: ['three', '@react-three/fiber', '@react-three/drei'],
     },
-    // Tauri specific
-    ...(isTauri && {
-      base: './',
-    }),
+    base: './',
   }
 })

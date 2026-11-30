@@ -140,43 +140,23 @@ jobs:
       - name: Build frontend (minified)
         run: npm run build -- --mode production
         working-directory: frontend
-        env:
-          TAURI: '1'
 
-      - name: Setup Rust (Android targets)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android, armv7-linux-androideabi
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+        working-directory: frontend
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workdir: src-tauri
-
-      - name: Install Tauri CLI (mobile)
-        run: cargo install tauri-cli --features mobile || true
-
-      - name: Initialize Android
-        run: cargo tauri android init 2>/dev/null || true
-        working-directory: src-tauri
-
-      - name: Build Android (optimized for size)
-        continue-on-error: true
+      - name: Build Android APK
         run: |
-          cargo tauri android build --release || true
-        working-directory: src-tauri
-        env:
-          CARGO_PROFILE_RELEASE_LTO: true
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-          CARGO_PROFILE_RELEASE_STRIP: true
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+        working-directory: frontend
 
       - name: Upload lightweight Android
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
-          name: jarvis-omega-android-lightweight
-          path: src-tauri/target/release/apk/*.apk
+          name: jarvis-omega-android-apk
+          path: frontend/android/app/build/outputs/apk/debug/*.apk
           retention-days: 30
 
   # =============================================================================
