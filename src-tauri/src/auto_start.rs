@@ -9,6 +9,7 @@ use winreg::enums::*;
 #[cfg(target_os = "windows")]
 use winreg::RegKey;
 
+#[derive(Clone)]
 pub struct AutoStartManager {
     enabled: Arc<Mutex<bool>>,
 }

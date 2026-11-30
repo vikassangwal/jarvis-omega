@@ -1,4 +1,4 @@
-﻿// JARVIS OMEGA - System Monitor
+// JARVIS OMEGA - System Monitor
 // Real-time system metrics collection
 
 use std::sync::Arc;
@@ -137,7 +137,7 @@ impl SystemMonitor {
     }
 
     async fn collect_metrics(sys: &System) -> SystemMetrics {
-        let cpu_percent = sys.global_cpu_usage();
+        let cpu_percent = sys.global_cpu_info().cpu_usage();
         let cpu_per_core: Vec<f32> = sys.cpus().iter().map(|c| c.cpu_usage()).collect();
         let cpu_freq = sys.cpus().first().map(|c| c.frequency() as f64).unwrap_or(0.0);
 
@@ -164,7 +164,7 @@ impl SystemMonitor {
             .take(10)
             .map(|(pid, proc)| ProcessInfo {
                 pid: pid.as_u32(),
-                name: proc.name().to_string_lossy().to_string(),
+                name: proc.name().to_string(),
                 username: String::new(),
                 cpu_percent: proc.cpu_usage(),
                 memory_percent: if memory_total > 0 {
@@ -175,7 +175,7 @@ impl SystemMonitor {
                 memory_bytes: proc.memory(),
                 status: format!("{:?}", proc.status()),
                 started: proc.start_time(),
-                cmdline: proc.cmd().iter().map(|s| s.to_string_lossy().to_string()).collect(),
+                cmdline: proc.cmd().to_vec(),
             })
             .collect();
         top_processes.sort_by(|a, b| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal));

@@ -1,4 +1,4 @@
-﻿// JARVIS OMEGA - Tauri Commands
+// JARVIS OMEGA - Tauri Commands
 // Tauri command handlers for the native application
 
 use tauri::State;
@@ -64,8 +64,8 @@ pub struct FileEntry {
 }
 
 #[tauri::command]
-pub async fn greet(name: &str) -> String {
-    format!("Hello, {}! Welcome to JARVIS OMEGA", name)
+pub async fn greet(name: &str) -> Result<String, String> {
+    Ok(format!("Hello, {}! Welcome to JARVIS OMEGA", name))
 }
 
 #[tauri::command]

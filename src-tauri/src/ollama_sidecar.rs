@@ -9,7 +9,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use std::sync::Arc as StdArc;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use std::path::PathBuf;
 use std::env;
 
@@ -57,7 +57,7 @@ impl OllamaSidecar {
     pub async fn new() -> Self {
         let config = OllamaConfig {
             host: std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
-            port: std::env::var("OLLAMA_PORT").unwrap_or_else(|_| "11434").parse().unwrap_or(11434),
+            port: std::env::var("OLLAMA_PORT").unwrap_or_else(|_| "11434".to_string()).parse().unwrap_or(11434),
             models_path: std::env::var("OLLAMA_MODELS").ok(),
             gpu_enabled: std::env::var("OLLAMA_GPU").unwrap_or_else(|_| "true".to_string()).parse().unwrap_or(true),
             num_parallel: std::env::var("OLLAMA_NUM_PARALLEL").unwrap_or_else(|_| "4".to_string()).parse().unwrap_or(4),
