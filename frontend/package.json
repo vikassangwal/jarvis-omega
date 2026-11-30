@@ -11,7 +11,7 @@
     "test": "vitest run --passWithNoTests",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build --ignore-version-mismatches",
   },
   "dependencies": {
     "react": "^18.2.0",

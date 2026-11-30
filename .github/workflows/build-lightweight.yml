@@ -58,8 +58,7 @@ jobs:
           workdir: src-tauri
 
       - name: Build optimized Windows
-        run: npm run tauri:build
-        working-directory: frontend
+        run: npx --prefix frontend tauri build --ignore-version-mismatches
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
@@ -207,8 +206,7 @@ jobs:
           workdir: src-tauri
 
       - name: Build Linux
-        run: npm run tauri:build
-        working-directory: frontend
+        run: npx --prefix frontend tauri build --ignore-version-mismatches
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
@@ -270,8 +268,7 @@ jobs:
           workdir: src-tauri
 
       - name: Build macOS (optimized)
-        run: npm run tauri:build
-        working-directory: frontend
+        run: npx --prefix frontend tauri build --ignore-version-mismatches
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
