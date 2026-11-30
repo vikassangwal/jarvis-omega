@@ -154,7 +154,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon || true
+          ./gradlew assembleDebug --no-daemon --stacktrace
         working-directory: frontend
 
       - name: Upload lightweight Android
@@ -162,7 +162,7 @@ jobs:
         continue-on-error: true
         with:
           name: jarvis-omega-android-apk
-          path: frontend/android/app/build/outputs/apk/debug/*.apk
+          path: frontend/android/app/build/outputs/apk/**/*.apk
           retention-days: 30
           if-no-files-found: ignore
 
