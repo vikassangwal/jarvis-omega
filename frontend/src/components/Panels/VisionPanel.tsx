@@ -33,15 +33,16 @@ export function VisionPanel() {
   const { detections, visionStats } = useVegaStore(
     (state) => ({ detections: state.detections, visionStats: state.visionStats })
   )
+  const safeDetections = Array.isArray(detections) ? detections : []
   const [selectedDetection, setSelectedDetection] = useState<string | null>(null)
   const [filterType, setFilterType] = useState<string>('all')
   const [showOverlay, setShowOverlay] = useState(true)
   const [autoScroll, setAutoScroll] = useState(true)
 
   const filteredDetections = useMemo(() => {
-    if (filterType === 'all') return detections
-    return detections.filter(d => d.type === filterType)
-  }, [detections, filterType])
+    if (filterType === 'all') return safeDetections
+    return safeDetections.filter(d => d.type === filterType)
+  }, [safeDetections, filterType])
 
   const stats = useMemo(() => {
     const detections = filteredDetections

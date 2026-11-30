@@ -38,7 +38,8 @@ interface SystemMetrics {
 }
 
 export function SystemPanel() {
-  const { systemMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
+  const { systemMetrics: storeMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
+  const systemMetrics = storeMetrics || getEmptyMetrics()
   const { settings } = useSettingsStore()
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
     cpu: true,

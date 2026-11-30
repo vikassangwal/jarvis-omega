@@ -14,8 +14,9 @@ interface Message {
 
 export function ChatPanel() {
   const { messages, addMessage, clearMessages, isStreaming } = useVegaStore(
-    (state) => ({ messages: state.messages, addMessage: state.addMessage, clearMessages: state.clearMessages, isStreaming: state.isStreaming })
+    (state) => ({ messages: state.messages || [], addMessage: state.addMessage, clearMessages: state.clearMessages, isStreaming: state.isStreaming })
   )
+  const safeMessages = Array.isArray(messages) ? messages : []
   const { settings } = useSettingsStore()
   const [input, setInput] = useState('')
   const [isComposing, setIsComposing] = useState(false)
@@ -25,7 +26,7 @@ export function ChatPanel() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+  }, [safeMessages])
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault()
@@ -85,7 +86,7 @@ export function ChatPanel() {
           </div>
           <div>
             <h3 className="panel-title">Chat</h3>
-            <p className="text-xs text-vega-accent/60">{messages.length} messages</p>
+            <p className="text-xs text-vega-accent/60">{safeMessages.length} messages</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -102,7 +103,7 @@ export function ChatPanel() {
 
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4" ref={messagesEndRef}>
-        {messages.length === 0 ? (
+        {safeMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-vega-accent/40">
             <Bot className="w-12 h-12 mb-4 opacity-50" />
             <p className="text-center text-vega-accent/50">
@@ -114,7 +115,7 @@ export function ChatPanel() {
           </div>
         ) : (
           <div className="space-y-4">
-            {messages.map((message) => (
+            {safeMessages.map((message) => (
               <MessageBubble
                 key={message.id}
                 message={message}

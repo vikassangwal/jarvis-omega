@@ -36,6 +36,7 @@ export function TaskPanel() {
   const { tasks, addTask, updateTask, completeTask, deleteTask } = useVegaStore(
     (state) => ({ tasks: state.tasks, addTask: state.addTask, updateTask: state.updateTask, completeTask: state.completeTask, deleteTask: state.deleteTask })
   )
+  const safeTasks = Array.isArray(tasks) ? tasks : []
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban')
   const [filterStatus, setFilterStatus] = useState<string | null>(null)
   const [filterPriority, setFilterPriority] = useState<string | null>(null)
@@ -44,7 +45,7 @@ export function TaskPanel() {
   const [newTaskTitle, setNewTaskTitle] = useState('')
 
   const filteredTasks = useMemo(() => {
-    return tasks.filter(task => {
+    return safeTasks.filter(task => {
       if (filterStatus && task.status !== filterStatus) return false
       if (filterPriority && task.priority !== filterPriority) return false
       if (searchQuery && !task.title.toLowerCase().includes(searchQuery.toLowerCase())) return false

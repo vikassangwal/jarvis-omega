@@ -11,6 +11,25 @@ import { useSettingsStore } from './stores/settingsStore'
 import { SystemPanel, VisionPanel, ChatPanel, TaskPanel, NotificationPanel } from './components/Panels'
 import './styles/globals.css'
 
+class ErrorBoundary extends React.Component<{ children: React.ReactNode; fallback?: React.ReactNode }, { hasError: boolean; error: Error | null }> {
+  constructor(props: any) {
+    super(props)
+    this.state = { hasError: false, error: null }
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error }
+  }
+  componentDidCatch(error: Error, errorInfo: any) {
+    console.warn('ErrorBoundary caught error:', error, errorInfo)
+  }
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback || null
+    }
+    return this.props.children
+  }
+}
+
 function App() {
   const { connect, disconnect, isConnected } = useWebSocket()
   const { startListening, stopListening, isListening } = useVoice()
@@ -23,22 +42,25 @@ function App() {
   }, [connect, disconnect])
 
   return (
-    <div className="vega-bg grid-bg min-h-screen relative overflow-hidden">
-      {/* Scanline overlay */}
-      <div className="scanlines" aria-hidden="true" />
+    <ErrorBoundary fallback={<div className="p-8 text-red-400 font-mono">App failed to load. Check console.</div>}>
+      <div className="vega-bg grid-bg min-h-screen relative overflow-hidden">
+        {/* Scanline overlay */}
+        <div className="scanlines" aria-hidden="true" />
 
-      {/* 3D HUD Canvas */}
-      <div className="fixed inset-0 z-10 pointer-events-none">
-        <Canvas
-          camera={{ position: [0, 0, 5], fov: 60 }}
-          gl={{ antialias: true, alpha: true, preserveDrawingBuffer: false }}
-          style={{ width: '100%', height: '100%' }}
-        >
-          <color attach="background" args={['#0a0a0f', 0]} />
-          <fog attach="fog" args={['#0a0a0f', 1, 100]} />
-          <HolographicHUD />
-        </Canvas>
-      </div>
+        {/* 3D HUD Canvas */}
+        <div className="fixed inset-0 z-10 pointer-events-none">
+          <ErrorBoundary>
+            <Canvas
+              camera={{ position: [0, 0, 5], fov: 60 }}
+              gl={{ antialias: true, alpha: true, preserveDrawingBuffer: false }}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <color attach="background" args={['#0a0a0f', 0]} />
+              <fog attach="fog" args={['#0a0a0f', 1, 100]} />
+              <HolographicHUD />
+            </Canvas>
+          </ErrorBoundary>
+        </div>
 
       {/* UI Overlay Panels */}
       <div className="fixed inset-0 z-20 pointer-events-auto p-4 md:p-6 lg:p-8">
@@ -81,6 +103,7 @@ function App() {
         </div>
       </div>
     </div>
+  </ErrorBoundary>
   )
 }
 

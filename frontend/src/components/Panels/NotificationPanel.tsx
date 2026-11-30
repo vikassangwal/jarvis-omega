@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useVegaStore } from '@stores/vegaStore'
+import { useSettingsStore } from '@stores/settingsStore'
 import { Bell, X, Check, Clock, AlertTriangle, Info, CheckCircle, XCircle, Filter, Trash2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp } from 'lucide-react'
 
 interface Notification {
@@ -26,6 +27,7 @@ export function NotificationPanel() {
   const { notifications, addNotification, markAsRead, markAllAsRead, dismissNotification, clearAll } = useVegaStore(
     (state) => ({ notifications: state.notifications, addNotification: state.addNotification, markAsRead: state.markAsRead, markAllAsRead: state.markAllAsRead, dismissNotification: state.dismissNotification, clearAll: state.clearAll })
   )
+  const safeNotifications = Array.isArray(notifications) ? notifications : []
   const { settings } = useSettingsStore()
 
   const [filter, setFilter] = useState<'all' | 'unread' | 'unacknowledged'>('all')
@@ -35,28 +37,28 @@ export function NotificationPanel() {
 
   const stats = useMemo(() => {
     const stats: NotificationStats = {
-      total: notifications.length,
-      unread: notifications.filter(n => !n.read).length,
-      unacknowledged: notifications.filter(n => !n.acknowledged).length,
+      total: safeNotifications.length,
+      unread: safeNotifications.filter(n => !n.read).length,
+      unacknowledged: safeNotifications.filter(n => !n.acknowledged).length,
       byType: {},
     }
-    notifications.forEach(n => {
+    safeNotifications.forEach(n => {
       stats.byType[n.type] = (stats.byType[n.type] || 0) + 1
     })
     return stats
-  }, [notifications])
+  }, [safeNotifications])
 
   const filteredNotifications = useMemo(() => {
-    let filtered = notifications
+    let filtered = safeNotifications
     if (filter !== 'all') {
-      filtered = notifications.filter(n => {
+      filtered = safeNotifications.filter(n => {
         if (filter === 'unread') return !n.read
         if (filter === 'unacknowledged') return !n.acknowledged
         return true
       })
     }
     return filtered
-  }, [notifications, filter])
+  }, [safeNotifications, filter])
 
   const groupedNotifications = useMemo(() => {
     if (groupBy === 'none') return { 'All': filteredNotifications }
