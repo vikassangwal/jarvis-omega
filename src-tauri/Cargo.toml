@@ -98,20 +98,7 @@ mockall = "0.13"
 tokio-test = "0.4"
 
 [features]
-# Default features
-default = [
-    "custom-protocol",
-]
-
-# Custom protocol for loading local files
-custom-protocol = [
-    "tauri/custom-protocol",
-]
-
-# Tray icon (required for system tray)
-tray-icon = [
-    "tauri/tray-icon",
-]
+default = []
 
 # Build Configuration
 [profile.release]

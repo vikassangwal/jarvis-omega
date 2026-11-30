@@ -151,12 +151,9 @@ jobs:
         with:
           workdir: src-tauri
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli || true
-
       - name: Build Tauri (Windows)
-        run: cargo tauri build --release || true
-        working-directory: src-tauri
+        run: npm run tauri:build
+        working-directory: frontend
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -220,12 +217,9 @@ jobs:
         with:
           workdir: src-tauri
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli || true
-
       - name: Build Tauri (Linux)
-        run: cargo tauri build --release || true
-        working-directory: src-tauri
+        run: npm run tauri:build
+        working-directory: frontend
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -275,12 +269,9 @@ jobs:
         with:
           workdir: src-tauri
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli || true
-
       - name: Build Tauri (macOS)
-        run: cargo tauri build --release || true
-        working-directory: src-tauri
+        run: npm run tauri:build
+        working-directory: frontend
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
