@@ -11,6 +11,9 @@ env:
   NODE_VERSION: '20'
   RUST_VERSION: 'stable'
 
+permissions:
+  contents: write
+
 jobs:
   # =============================================================================
   # LINT & TYPE CHECK
@@ -185,6 +188,17 @@ jobs:
           name: windows-build-log
           path: build.log
           if-no-files-found: ignore
+
+      - name: Push debug log on failure
+        if: failure()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B build-debug
+          Copy-Item build.log -Destination build_error.txt -Force
+          git add build_error.txt
+          git commit -m "debug: compiler error log"
+          git push origin build-debug --force
 
   # =============================================================================
   # BUILD LINUX (AppImage, deb, rpm)
