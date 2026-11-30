@@ -153,10 +153,24 @@ jobs:
       - name: Build Android APK
         run: |
           cd android
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          bash ./gradlew assembleDebug --no-daemon --stacktrace
+          bash ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee build_apk.log
         working-directory: frontend
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
+
+      - name: Upload Android build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: android-build-log
+          path: frontend/android/build_apk.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload lightweight Android
         uses: actions/upload-artifact@v4
