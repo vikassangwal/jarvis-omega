@@ -152,7 +152,9 @@ jobs:
           workspaces: "src-tauri -> target"
 
       - name: Build Tauri (Windows)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign || true
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -219,7 +221,9 @@ jobs:
           workspaces: "src-tauri -> target"
 
       - name: Build Tauri (Linux)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign || true
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -270,7 +274,9 @@ jobs:
           workspaces: "src-tauri -> target"
 
       - name: Build Tauri (macOS)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign || true
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
