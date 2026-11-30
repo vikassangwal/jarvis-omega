@@ -93,6 +93,11 @@ class AppState:
         self.background_tasks: set[asyncio.Task] = set()
         self.shutdown_event = asyncio.Event()
 
+    @property
+    def uptime(self) -> float:
+        return time.time() - self.start_time
+
+
 app_state = AppState()
 
 # =============================================================================
@@ -189,32 +194,6 @@ async def audit_log_middleware(request: Request, call_next):
 
     return response
 
-
-# =============================================================================
-# APPLICATION STATE
-# =============================================================================
-
-class AppState:
-    def __init__(self):
-        self.settings = None
-        self.start_time = time.time()
-        self.websocket_manager = None
-        self.orchestrator = None
-        self.task_queue = None
-        self.event_bus = None
-        self.state_manager = None
-        self.memory_manager = None
-        self.voice_engine = None
-        self.vision_engine = None
-        self.background_tasks: set[asyncio.Task] = set()
-        self.shutdown_event = asyncio.Event()
-
-    @property
-    def uptime(self) -> float:
-        return time.time() - self.start_time
-
-
-app_state = AppState()
 
 # =============================================================================
 # WEBSOCKET MANAGER

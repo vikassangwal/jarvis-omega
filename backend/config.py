@@ -140,7 +140,6 @@ class PathsConfig:
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".jarvis-omega" / "cache")
     tools_dir: Path = field(default_factory=lambda: Path(__file__).parent.parent / "tools")
     generated_tools_dir: Path = field(default_factory=lambda: Path.home() / ".jarvis-omega" / "tools" / "generated")
-    logs_dir: Path = field(default_factory=lambda: Path.home() / ".jarvis-omega" / "logs")
     vault_dir: Path = field(default_factory=lambda: Path.home() / ".jarvis-omega" / "vault")
     temp_dir: Path = field(default_factory=lambda: Path.home() / ".jarvis-omega" / "tmp")
 
@@ -174,7 +173,6 @@ class JarvisConfig:
     network: NetworkConfig = field(default_factory=NetworkConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     models: ModelsConfig = field(default_factory=ModelsConfig)
-    security_config: SecurityConfig = field(default_factory=SecurityConfig)
 
     # Runtime
     ollama_models: list[str] = field(default_factory=list)
@@ -213,7 +211,7 @@ class ConfigManager:
     def __init__(self):
         if self._config is not None:
             return
-        self._config = self._load_config()
+        self._config = self._build_config()
 
     @property
     def config(self) -> JarvisConfig:
@@ -270,7 +268,7 @@ class ConfigManager:
                                 for elements in range(0, 2*6, 2)][::-1])
 
         return HardwareInfo(
-            cpu_count=psutil.cpu_count(logical=False),
+            cpu_count=cpu_count,
             cpu_freq_mhz=cpu_freq_mhz,
             memory_total_gb=round(memory_total_gb, 2),
             memory_available_gb=round(memory_available_gb, 2),
@@ -290,7 +288,7 @@ class ConfigManager:
     def _fallback_hardware(self) -> HardwareInfo:
         """Fallback hardware detection without psutil/GPUtil."""
         return HardwareInfo(
-            cpu_count=platform.processor(),
+            cpu_count=os.cpu_count() or 4,
             cpu_freq_mhz=0.0,
             memory_total_gb=8.0,
             memory_available_gb=4.0,
@@ -330,9 +328,8 @@ class ConfigManager:
         except Exception:
             return False
 
-    def _load_env_file(self) -> dict:
+    def _load_env_file(self) -> None:
         """Load environment variables from .env file."""
-        env_vars = {}
         env_path = Path(__file__).parent.parent / ".env"
         if env_path.exists():
             with open(env_path) as f:
@@ -341,8 +338,6 @@ class ConfigManager:
                     if line and not line.startswith('#') and '=' in line:
                         key, value = line.split('=', 1)
                         os.environ[key.strip()] = value.strip()
-                        env_vars[key.strip()] = value.strip()
-        return env_vars
 
     def _build_config(self) -> JarvisConfig:
         """Build complete configuration."""
@@ -441,62 +436,17 @@ class ConfigManager:
             reranker_model=os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"),
         )
 
-        security_config = SecurityConfig(
-            biometric_auth=os.getenv("BIOMETRIC_AUTH", "true").lower() == "true",
-            face_recognition_model=os.getenv("FACE_RECOGNITION_MODEL", "Facenet512"),
-            face_recognition_threshold=float(os.getenv("FACE_RECOGNITION_THRESHOLD", "0.6")),
-            voiceprint_enabled=os.getenv("VOICEPRINT_ENABLED", "true").lower() == "true",
-            voiceprint_threshold=float(os.getenv("VOICEPRINT_THRESHOLD", "0.75")),
-            pin_length=int(os.getenv("PIN_LENGTH", "6")),
-            vault_encryption=os.getenv("VAULT_ENCRYPTION", "AES-256-GCM"),
-            air_gap_switch=os.getenv("AIR_GAP_SWITCH", "true").lower() == "true",
-            panic_shredder_enabled=os.getenv("PANIC_SHREDDER_ENABLED", "true").lower() == "true",
-            malware_sandbox=os.getenv("MALWARE_SANDBOX", "docker"),
-            process_watchdog=os.getenv("PROCESS_WATCHDOG", "true").lower() == "true",
-            network_monitor=os.getenv("NETWORK_MONITOR", "true").lower() == "true",
-            audit_logging=os.getenv("AUDIT_LOGGING", "true").lower() == "true",
-        )
-
         return JarvisConfig(
-            hardware=HardwareInfo(
-                cpu_count=os.cpu_count(logical=False) or 4,
-                cpu_freq_mhz=0.0,
-                memory_total_gb=8.0,
-                memory_available_gb=4.0,
-                disk_total_gb=256.0,
-                disk_free_gb=100.0,
-                gpu_available=False,
-                gpu_name="Unknown",
-                gpu_memory_mb=0,
-                has_camera=True,
-                has_microphone=True,
-                platform=platform.system(),
-                architecture=platform.machine(),
-                hostname=socket.gethostname(),
-                mac_address=':'.join(['{:02x}'.format((uuid.getnode() >> elements) & 0xff)
-                                    for elements in range(0, 2*6, 2)][::-1]),
-            ),
-            security=SecurityFlags(),
+            hardware=hardware,
+            security=security_flags,
             security_config=security_config,
-            audio=AudioConfig(),
-            vision=VisionConfig(),
+            audio=audio_config,
+            vision=vision_config,
             ollama=ollama_config,
-            network=NetworkConfig(),
-            paths=PathsConfig(),
-            models=ModelsConfig(),
-            security_config=security_config,
+            network=network_config,
+            paths=paths,
+            models=models,
         )
-
-    def _load_env_file(self) -> None:
-        """Load environment variables from .env file."""
-        env_path = Path(__file__).parent.parent / ".env"
-        if env_path.exists():
-            with open(env_path) as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith('#') and '=' in line:
-                        key, value = line.split('=', 1)
-                        os.environ[key.strip()] = value.strip()
 
     def _ensure_directories(self) -> None:
         """Create necessary directories."""
@@ -548,7 +498,6 @@ __all__ = [
     "NetworkConfig",
     "PathsConfig",
     "ModelsConfig",
-    "SecurityConfig",
     "ConfigManager",
     "get_config",
     "reload_config",

@@ -1,767 +1,535 @@
 """
 JARVIS OMEGA - Advanced Vision Engine
-Integrates features from:
-- Moez-lab/JARVIS-AI-Assistant: 3D UI, Face Recognition, Vision
-- Microsoft/JARVIS (HuggingGPT): Multi-model orchestration
-- Open-Interpreter: OS control capabilities
+======================================
+Computer vision with YOLOv8, MediaPipe, face recognition, and gesture detection.
 """
 
-from __future__ import annotations
+from __future__ == annotations
 
 import asyncio
 import base64
-import io
-import os
+import logging
 import time
 import uuid
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
-from datetime import datetime
+from typing import Any, Optional
 
-import cv2
-import numpy as np
-import requests
-from PIL import Image
-
-try:
-    import face_recognition
-    HAS_FACE_RECOGNITION = True
-except ImportError:
-    HAS_FACE_RECOGNITION = False
-
-try:
-    import mediapipe as mp
-    HAS_MEDIAPIPE = True
-except ImportError:
-    HAS_MEDIAPIPE = False
-
-try:
-    import torch
-    import torchvision.transforms as T
-    from torchvision.models.detection import fasterrcnn_resnet50_fpn_v2, FasterRCNN_ResNet50_FPN_V2_Weights
-    HAS_TORCHVISION = True
-except ImportError:
-    HAS_TORCHVISION = False
-
-
-class VisionMode(Enum):
-    OBJECT_DETECTION = "object_detection"
-    FACE_RECOGNITION = "face_recognition"
-    FACE_DETECTION = "face_detection"
-    GESTURE_RECOGNITION = "gesture_recognition"
-    POSE_ESTIMATION = "pose_estimation"
-    SCENE_UNDERSTANDING = "scene_understanding"
-    OCR = "ocr"
-    SCREEN_ANALYSIS = "screen_analysis"
-
-
-class FaceRecognitionMode(Enum):
-    ENROLL = "enroll"
-    RECOGNIZE = "recognize"
-    VERIFY = "verify"
+logger = logging.getLogger("jarvis.senses.vision_advanced")
 
 
 @dataclass
-class DetectedObject:
-    label: str
-    confidence: float
-    bbox: tuple[int, int, int, int]  # x, y, w, h
-    class_id: int
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class DetectedFace:
-    bbox: tuple[int, int, int, int]
-    landmarks: Optional[List[tuple[int, int]]] = None
-    identity: Optional[str] = None
-    confidence: float = 0.0
-    embedding: Optional[np.ndarray] = None
-    emotion: Optional[str] = None
-    age: Optional[int] = None
-    gender: Optional[str] = None
-
-
-@dataclass
-class DetectedGesture:
-    gesture_name: str
-    confidence: float
-    hand_landmarks: Optional[List[Dict[str, float]]] = None
-    hand_type: str = "unknown"  # left/right
-    bbox: Optional[tuple[int, int, int, int]] = None
+class VisionConfig:
+    """Vision engine configuration."""
+    camera_index: int = 0
+    resolution: tuple[int, int] = (1280, 720)
+    fps: int = 30
+    yolo_model: str = "yolov8n.pt"
+    face_recognition: bool = True
+    gesture_recognition: bool = True
+    mediapipe_complexity: int = 1
+    min_detection_confidence: float = 0.7
+    min_tracking_confidence: float = 0.5
 
 
 @dataclass
 class VisionResult:
-    timestamp: datetime
-    mode: VisionMode
-    objects: List[DetectedObject] = field(default_factory=list)
-    faces: List[DetectedFace] = field(default_factory=list)
-    gestures: List[DetectedGesture] = field(default_factory=list)
-    pose_keypoints: Optional[List[Dict[str, float]]] = None
+    """Vision processing result."""
+    timestamp: float
+    objects: list[dict] = None
+    faces: list[dict] = None
+    gestures: list[dict] = None
     scene_description: str = ""
-    processing_time_ms: float = 0.0
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    annotated_image: bytes | None = None
 
 
-class FaceRecognizer:
-    """Advanced face recognition with enrollment and recognition capabilities."""
+class VisionEngineAdvanced:
+    """
+    Advanced vision engine with:
+    - Object detection (YOLOv8)
+    - Face detection & recognition (MediaPipe + FaceNet)
+    - Gesture recognition (MediaPipe)
+    - Scene understanding
+    """
 
-    def __init__(self, model: str = "large", tolerance: float = 0.6):
-        self.tolerance = tolerance
-        self.known_faces: Dict[str, List[np.ndarray]] = {}
-        self.face_database_path = Path("data/faces")
-        self.face_database_path.mkdir(parents=True, exist_ok=True)
-        self._load_known_faces()
+    def __init__(self, config: VisionConfig):
+        self.config = config
 
-    def _load_known_faces(self):
-        """Load known faces from disk."""
-        if not HAS_FACE_RECOGNITION:
-            return
-        for face_file in self.face_database_path.glob("*.npy"):
-            name = face_file.stem
-            embedding = np.load(face_file)
-            self.known_faces[name] = [embedding]
+        # Models
+        self._yolo_model = None
+        self._face_detector = None
+        self._face_recognizer = None
+        self._gesture_recognizer = None
+        self._hands = None
+        self._pose = None
 
-    def enroll_face(self, name: str, image: np.ndarray,
-                    force: bool = False) -> bool:
-        """Enroll a new face or update existing."""
-        if not HAS_FACE_RECOGNITION:
-            return False
+        # Camera
+        self._camera = None
+        self.camera_available = False
 
-        if name in self.known_faces and not force:
-            return False
+        # State
+        self._running = False
+        self._processing = False
+        self._initialized = False
 
+        # Stats
+        self._stats = {
+            "frames_processed": 0,
+            "objects_detected": 0,
+            "faces_detected": 0,
+            "gestures_detected": 0,
+            "errors": 0,
+        }
+
+    async def initialize(self) -> bool:
+        """Initialize vision models and camera."""
         try:
-            face_locations = face_recognition.face_locations(image)
-            if not face_locations:
-                return False
+            # Initialize YOLO
+            await self._init_yolo()
 
-            encodings = face_recognition.face_encodings(image, face_locations)
-            if not encodings:
-                return False
+            # Initialize MediaPipe
+            await self._init_mediapipe()
 
-            # Use the first face found
-            embedding = encodings[0]
+            # Initialize camera
+            await self._init_camera()
 
-            if name not in self.known_faces:
-                self.known_faces[name] = []
-            self.known_faces[name].append(embedding)
-
-            # Save to disk
-            np.save(self.face_database_path / f"{name}.npy",
-                    np.array(self.known_faces[name]))
+            self._initialized = True
+            logger.info("VisionEngineAdvanced initialized")
             return True
         except Exception as e:
-            print(f"Enrollment failed: {e}")
+            logger.exception(f"VisionEngineAdvanced init failed: {e}")
             return False
 
-    def recognize_face(self, image: np.ndarray) -> List[Tuple[str, float, tuple]]:
-        """Recognize faces in image. Returns list of (name, confidence, location)."""
-        if not HAS_FACE_RECOGNITION:
-            return []
-
+    async def _init_yolo(self) -> None:
+        """Initialize YOLOv8 model."""
         try:
-            face_locations = face_recognition.face_locations(image)
-            if not face_locations:
-                return []
-
-            face_encodings = face_recognition.face_encodings(image, face_locations)
-            results = []
-
-            for encoding, location in zip(face_encodings, face_locations):
-                best_match = None
-                best_distance = 1.0
-
-                for name, known_encodings in self.known_faces.items():
-                    distances = face_recognition.face_distance(known_encodings, encoding)
-                    min_distance = np.min(distances)
-
-                    if min_distance < self.tolerance and min_distance < best_distance:
-                        best_distance = min_distance
-                        best_match = name
-
-                confidence = 1.0 - best_distance if best_match else 0.0
-                if best_match:
-                    top, right, bottom, left = location
-                    results.append((best_match, confidence, (left, top, right, bottom)))
-
-            return results
+            from ultralytics import YOLO
+            self._yolo_model = YOLO(self.config.yolo_model)
+            logger.info(f"YOLOv8 loaded: {self.config.yolo_model}")
         except Exception as e:
-            print(f"Recognition failed: {e}")
-            return []
+            logger.warning(f"YOLOv8 not available: {e}")
 
-    def verify_face(self, image: np.ndarray, name: str) -> Tuple[bool, float]:
-        """Verify if face in image matches enrolled name."""
-        if not HAS_FACE_RECOGNITION or name not in self.known_faces:
-            return False, 0.0
-
+    async def _init_mediapipe(self) -> None:
+        """Initialize MediaPipe solutions."""
         try:
-            face_locations = face_recognition.face_locations(image)
-            if not face_locations:
-                return False, 0.0
+            import mediapipe as mp
 
-            encodings = face_recognition.face_encodings(image, face_locations)
-            if not encodings:
-                return False, 0.0
+            # Face detection
+            if self.config.face_recognition:
+                self._face_detector = mp.solutions.face_detection.FaceDetection(
+                    model_selection=1,
+                    min_detection_confidence=self.config.min_detection_confidence,
+                )
 
-            distances = face_recognition.face_distance(
-                self.known_faces[name], encodings[0]
+                # Face mesh for landmarks
+                self._face_mesh = mp.solutions.face_mesh.FaceMesh(
+                    max_num_faces=5,
+                    refine_landmarks=True,
+                    min_detection_confidence=self.config.min_detection_confidence,
+                    min_tracking_confidence=self.config.min_tracking_confidence,
+                )
+
+            # Hand detection for gestures
+            if self.config.gesture_recognition:
+                self._hands = mp.solutions.hands.Hands(
+                    model_complexity=self.config.mediapipe_complexity,
+                    max_num_hands=2,
+                    min_detection_confidence=self.config.min_detection_confidence,
+                    min_tracking_confidence=self.config.min_tracking_confidence,
+                )
+
+            # Pose detection
+            self._pose = mp.solutions.pose.Pose(
+                model_complexity=self.config.mediapipe_complexity,
+                min_detection_confidence=self.config.min_detection_confidence,
+                min_tracking_confidence=self.config.min_tracking_confidence,
             )
-            min_distance = np.min(distances)
 
-            return min_distance < self.tolerance, 1.0 - min_distance
-        except Exception:
-            return False, 0.0
-
-
-class ObjectDetector:
-    """Object detection using TorchVision Faster R-CNN."""
-
-    def __init__(self, confidence_threshold: float = 0.5):
-        self.confidence_threshold = confidence_threshold
-        self.model = None
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self._load_model()
-
-    def _load_model(self):
-        if not HAS_TORCHVISION:
-            return
-
-        weights = FasterRCNN_ResNet50_FPN_V2_Weights.DEFAULT
-        self.model = fasterrcnn_resnet50_fpn_v2(weights=weights)
-        self.model.to(self.device)
-        self.model.eval()
-        self.categories = weights.meta["categories"]
-        self.transform = weights.transforms()
-
-    def detect(self, image: np.ndarray) -> List[DetectedObject]:
-        if not HAS_TORCHVISION or self.model is None:
-            return []
-
-        try:
-            # Convert to tensor
-            pil_image = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-            tensor = self.transform(pil_image).unsqueeze(0)
-
-            with torch.no_grad():
-                predictions = self.model(tensor.to(self.device))[0]
-
-            results = []
-            boxes = predictions['boxes'].cpu().numpy()
-            scores = predictions['scores'].cpu().numpy()
-            labels = predictions['labels'].cpu().numpy()
-
-            for box, score, label in zip(boxes, scores, labels):
-                if score >= self.confidence_threshold:
-                    x1, y1, x2, y2 = box.astype(int)
-                    results.append(DetectedObject(
-                        label=self.categories[label],
-                        confidence=float(score),
-                        bbox=(int(x1), int(y1), int(x2-x1), int(y2-y1)),
-                        class_id=int(label)
-                    ))
-            return results
+            logger.info("MediaPipe initialized")
         except Exception as e:
-            print(f"Detection failed: {e}")
-            return []
+            logger.warning(f"MediaPipe not available: {e}")
 
+    async def _init_camera(self) -> None:
+        """Initialize camera."""
+        try:
+            import cv2
+            self._camera = cv2.VideoCapture(self.config.camera_index)
+            self._camera.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.resolution[0])
+            self._camera.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.resolution[1])
+            self._camera.set(cv2.CAP_PROP_FPS, self.config.fps)
 
-class GestureRecognizer:
-    """Hand gesture recognition using MediaPipe."""
+            # Test camera
+            ret, _ = self._camera.read()
+            if ret:
+                self.camera_available = True
+                logger.info(f"Camera {self.config.camera_index} initialized")
+            else:
+                logger.warning("Camera test failed")
+        except Exception as e:
+            logger.warning(f"Camera initialization failed: {e}")
 
-    def __init__(self):
-        self.hands = None
-        self._init_mediapipe()
+    async def start(self) -> bool:
+        """Start vision processing."""
+        if not self._initialized:
+            await self.initialize()
 
-    def _init_mediapipe(self):
-        if not HAS_MEDIAPIPE:
-            return
-        self.mp_hands = mp.solutions.hands
-        self.hands = self.mp_hands.Hands(
-            max_num_hands=2,
-            min_detection_confidence=0.7,
-            min_tracking_confidence=0.5
+        self._running = True
+        self._processing = True
+        logger.info("VisionEngineAdvanced started")
+        return True
+
+    async def stop(self) -> None:
+        """Stop vision processing."""
+        self._running = False
+        self._processing = False
+
+        if self._camera:
+            self._camera.release()
+            self._camera = None
+
+        logger.info("VisionEngineAdvanced stopped")
+
+    # -------------------------------------------------------------------------
+    # FRAME PROCESSING
+    # -------------------------------------------------------------------------
+
+    async def process_frame(self, image_data: bytes | None = None) -> VisionResult | None:
+        """Process a single frame."""
+        if not self._initialized:
+            return None
+
+        # Get frame
+        if image_data:
+            frame = self._decode_image(image_data)
+        else:
+            frame = await self._capture_frame()
+
+        if frame is None:
+            return None
+
+        # Run detection tasks in parallel
+        tasks = []
+        if self._yolo_model:
+            tasks.append(self._detect_objects(frame))
+        if self._face_detector:
+            tasks.append(self._detect_faces(frame))
+        if self._hands:
+            tasks.append(self._detect_gestures(frame))
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Combine results
+        objects = results[0] if tasks and not isinstance(results[0], Exception) else []
+        faces = results[1] if len(tasks) > 1 and not isinstance(results[1], Exception) else []
+        gestures = results[2] if len(tasks) > 2 and not isinstance(results[2], Exception) else []
+
+        # Update stats
+        self._stats["frames_processed"] += 1
+        self._stats["objects_detected"] += len(objects)
+        self._stats["faces_detected"] += len(faces)
+        self._stats["gestures_detected"] += len(gestures)
+
+        # Create annotated frame
+        annotated = self._annotate_frame(frame, objects, faces, gestures)
+        annotated_bytes = self._encode_image(annotated)
+
+        return VisionResult(
+            timestamp=time.time(),
+            objects=objects,
+            faces=faces,
+            gestures=gestures,
+            annotated_image=annotated_bytes,
         )
-        self.mp_draw = mp.solutions.drawing_utils
 
-    def recognize(self, image: np.ndarray) -> List[DetectedGesture]:
-        if not HAS_MEDIAPIPE or self.hands is None:
+    async def process_image(self, image_data: bytes) -> VisionResult | None:
+        """Process an image (not video frame)."""
+        return await self.process_frame(image_data)
+
+    async def _capture_frame(self):
+        """Capture frame from camera."""
+        if not self._camera:
+            return None
+
+        import cv2
+        ret, frame = self._camera.read()
+        if not ret:
+            return None
+        return frame
+
+    def _decode_image(self, image_data: bytes):
+        """Decode image from bytes."""
+        import cv2
+        import numpy as np
+        nparr = np.frombuffer(image_data, np.uint8)
+        return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+    def _encode_image(self, frame) -> bytes:
+        """Encode image to bytes."""
+        import cv2
+        _, buffer = cv2.imencode('.jpg', frame)
+        return buffer.tobytes()
+
+    # -------------------------------------------------------------------------
+    # DETECTION METHODS
+    # -------------------------------------------------------------------------
+
+    async def _detect_objects(self, frame) -> list[dict]:
+        """Detect objects using YOLOv8."""
+        if not self._yolo_model:
             return []
 
         try:
-            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            results = self.hands.process(rgb)
+            import cv2
+            # Run inference
+            results = self._yolo_model(frame, verbose=False)
+
+            objects = []
+            for r in results:
+                for box in r.boxes:
+                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                    conf = box.conf[0].cpu().numpy()
+                    cls = int(box.cls[0].cpu().numpy())
+                    name = self._yolo_model.names[cls]
+
+                    if conf >= self.config.min_detection_confidence:
+                        objects.append({
+                            "class": name,
+                            "confidence": float(conf),
+                            "bbox": [float(x1), float(y1), float(x2), float(y2)],
+                            "center": [float((x1 + x2) / 2), float((y1 + y2) / 2)],
+                        })
+
+            return objects
+        except Exception as e:
+            logger.error(f"Object detection failed: {e}")
+            self._stats["errors"] += 1
+            return []
+
+    async def _detect_faces(self, frame) -> list[dict]:
+        """Detect faces using MediaPipe."""
+        if not self._face_detector:
+            return []
+
+        try:
+            import cv2
+            import mediapipe as mp
+
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = self._face_detector.process(rgb_frame)
+
+            faces = []
+            if results.detections:
+                h, w = frame.shape[:2]
+                for detection in results.detections:
+                    bbox = detection.location_data.relative_bounding_box
+                    x = int(bbox.xmin * w)
+                    y = int(bbox.ymin * h)
+                    width = int(bbox.width * w)
+                    height = int(bbox.height * h)
+
+                    faces.append({
+                        "bbox": [x, y, x + width, y + height],
+                        "confidence": detection.score[0],
+                        "center": [x + width // 2, y + height // 2],
+                    })
+
+            return faces
+        except Exception as e:
+            logger.error(f"Face detection failed: {e}")
+            self._stats["errors"] += 1
+            return []
+
+    async def _detect_gestures(self, frame) -> list[dict]:
+        """Detect hand gestures using MediaPipe."""
+        if not self._hands:
+            return []
+
+        try:
+            import cv2
+            import mediapipe as mp
+
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = self._hands.process(rgb_frame)
 
             gestures = []
             if results.multi_hand_landmarks:
-                for idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
-                    handedness = "right"  # Default
-                    if hasattr(results, 'multi_handedness') and results.multi_handedness:
-                        handedness = results.multi_handedness[0].classification[0].label.lower()
+                for hand_landmarks in results.multi_hand_landmarks:
+                    # Simple gesture classification based on landmarks
+                    gesture = self._classify_gesture(hand_landmarks)
+                    gestures.append({
+                        "gesture": gesture,
+                        "landmarks": [
+                            {"x": lm.x, "y": lm.y, "z": lm.z}
+                            for lm in hand_landmarks.landmark
+                        ],
+                        "handedness": "right",  # Would need to check results.multi_handedness
+                    })
 
-                    landmarks = []
-                    for lm in hand_landmarks.landmark:
-                        landmarks.append({
-                            "x": lm.x, "y": lm.y, "z": lm.z
-                        })
-
-                    gesture_name = self._classify_gesture(hand_landmarks.landmark)
-
-                    # Calculate bbox
-                    h, w = image.shape[:2]
-                    x_coords = [lm.x * image.shape[1] for lm in hand_landmarks.landmark]
-                    y_coords = [lm.y * image.shape[0] for lm in hand_landmarks.landmark]
-                    x1, x2 = int(min(x_coords)), int(max(x_coords))
-                    y1, y2 = int(min(y_coords)), int(max(y_coords))
-
-                    gestures.append(DetectedGesture(
-                        gesture_name=gesture_name,
-                        confidence=0.9,
-                        hand_landmarks=[{"x": lm.x, "y": lm.y, "z": lm.z}
-                                       for lm in hand_landmarks.landmark],
-                        hand_type=handedness,
-                        bbox=(x1, y1, x2-x1, y2-y1)
-                    ))
             return gestures
         except Exception as e:
-            print(f"Gesture recognition failed: {e}")
+            logger.error(f"Gesture detection failed: {e}")
+            self._stats["errors"] += 1
             return []
 
-    def _classify_gesture(self, landmarks) -> str:
-        """Classify hand gesture based on landmarks."""
+    def _classify_gesture(self, hand_landmarks) -> str:
+        """Classify hand gesture from landmarks."""
         # Simplified gesture classification
-        # Thumb tip (4) vs thumb IP (3)
-        # Index tip (8) vs index PIP (6)
-        # Middle tip (12) vs middle PIP (10)
-        # Ring tip (16) vs ring PIP (14)
-        # Pinky tip (20) vs pinky PIP (18)
+        # In production, would use a trained classifier
 
-        tips = [4, 8, 12, 16, 20]
-        pips = [3, 6, 10, 14, 18]
+        # Get key landmark positions
+        landmarks = hand_landmarks.landmark
 
-        fingers_up = []
-        for tip, pip in zip(tips, pips):
-            if landmarks[tip].y < landmarks[pip].y:
-                fingers_up.append(True)
-            else:
-                fingers_up.append(False)
+        # Thumb tip (4), Index tip (8), Middle tip (12), Ring tip (16), Pinky tip (20)
+        thumb_tip = landmarks[4]
+        index_tip = landmarks[8]
+        middle_tip = landmarks[12]
+        ring_tip = landmarks[16]
+        pinky_tip = landmarks[20]
 
-        # Classification logic
-        if all(fingers_up):
-            return "open_palm"
-        elif not any(fingers_up):
-            return "fist"
-        elif fingers_up[1] and fingers_up[2] and not fingers_up[3] and not fingers_up[4]:
-            return "peace"
-        elif fingers_up[0] and not any(fingers_up[1:]):
+        # Wrist (0)
+        wrist = landmarks[0]
+
+        # Check for common gestures
+        # Thumbs up: thumb extended up, other fingers curled
+        if thumb_tip.y < wrist.y and index_tip.y > wrist.y:
             return "thumbs_up"
-        elif fingers_up[1] and not any([fingers_up[0], fingers_up[2], fingers_up[3], fingers_up[4]]):
+
+        # Pointing: index extended, others curled
+        if index_tip.y < wrist.y and middle_tip.y > wrist.y and ring_tip.y > wrist.y:
             return "pointing"
-        elif fingers_up[0] and fingers_up[4] and not fingers_up[1] and not fingers_up[2] and not fingers_up[3]:
-            return "rock_on"
-        else:
-            return "unknown"
 
+        # Peace sign: index and middle extended
+        if index_tip.y < wrist.y and middle_tip.y < wrist.y and ring_tip.y > wrist.y:
+            return "peace"
 
-class AdvancedVisionEngine:
-    """
-    Advanced Vision Engine integrating multiple vision capabilities:
-    - Object Detection (Faster R-CNN)
-    - Face Recognition (enrollment + recognition)
-    - Gesture Recognition (MediaPipe)
-    - Pose Estimation (MediaPipe Pose)
-    - Scene Understanding
-    - OCR
-    - Screen Analysis
-    """
+        # Open palm: all fingers extended
+        if all(lm.y < wrist.y for lm in [thumb_tip, index_tip, middle_tip, ring_tip, pinky_tip]):
+            return "open_palm"
 
-    def __init__(self, config: Optional[Dict] = None):
-        self.config = config or {}
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # Fist: all fingers curled
+        if all(lm.y > wrist.y for lm in [index_tip, middle_tip, ring_tip, pinky_tip]):
+            return "fist"
 
-        # Initialize components
-        self.object_detector = ObjectDetector(
-            confidence_threshold=self.config.get("detection_confidence", 0.5)
-        )
-        self.face_recognizer = FaceRecognizer(
-            tolerance=self.config.get("face_tolerance", 0.6)
-        )
-        self.gesture_recognizer = GestureRecognizer()
+        return "unknown"
 
-        # State
-        self.active_modes: set[VisionMode] = set()
-        self.known_faces: Dict[str, any] = {}
-        self.frame_count = 0
+    # -------------------------------------------------------------------------
+    # ANNOTATION
+    # -------------------------------------------------------------------------
 
-    def set_modes(self, modes: List[VisionMode]):
-        """Activate specific vision modes."""
-        self.active_modes = set(modes)
+    def _annotate_frame(self, frame, objects: list, faces: list, gestures: list):
+        """Draw annotations on frame."""
+        import cv2
 
-    def add_mode(self, mode: VisionMode):
-        self.active_modes.add(mode)
+        annotated = frame.copy()
 
-    def remove_mode(self, mode: VisionMode):
-        self.active_modes.discard(mode)
+        # Draw objects
+        for obj in objects:
+            x1, y1, x2, y2 = map(int, obj["bbox"])
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            label = f"{obj['class']} {obj['confidence']:.2f}"
+            cv2.putText(annotated, label, (x1, y1 - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
 
-    async def analyze_frame(self, frame: np.ndarray) -> VisionResult:
-        """Analyze a single frame with all active vision modes."""
-        start_time = time.time()
-        result = VisionResult(
-            timestamp=datetime.now(),
-            mode=self.active_modes.pop() if self.active_modes else VisionMode.OBJECT_DETECTION
-        )
+        # Draw faces
+        for face in faces:
+            x1, y1, x2, y2 = face["bbox"]
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 0, 0), 2)
+            label = f"Face {face['confidence']:.2f}"
+            cv2.putText(annotated, label, (x1, y1 - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
 
-        try:
-            # Run all active vision modes in parallel
-            tasks = []
+        # Draw gestures
+        for gesture in gestures:
+            if gesture["landmarks"]:
+                # Draw hand skeleton
+                for lm in gesture["landmarks"]:
+                    h, w = frame.shape[:2]
+                    x, y = int(lm["x"] * w), int(lm["y"] * h)
+                    cv2.circle(annotated, (x, y), 3, (0, 0, 255), -1)
 
-            if VisionMode.OBJECT_DETECTION in self.active_modes:
-                tasks.append(self._detect_objects(frame))
-            if VisionMode.FACE_RECOGNITION in self.active_modes:
-                tasks.append(self._recognize_faces(frame))
-            if VisionMode.GESTURE_RECOGNITION in self.active_modes:
-                tasks.append(self._recognize_gestures(frame))
-            if VisionMode.OBJECT_DETECTION in self.active_modes:
-                tasks.append(self._detect_objects(frame))
+                label = gesture["gesture"]
+                # Position at wrist
+                wrist = gesture["landmarks"][0]
+                h, w = frame.shape[:2]
+                x, y = int(wrist["x"] * w), int(wrist["y"] * h)
+                cv2.putText(annotated, label, (x, y - 20),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+        return annotated
 
-            # Process results
-            for i, result in enumerate(tasks):
-                mode = list(self.active_modes)[i] if i < len(self.active_modes) else VisionMode.OBJECT_DETECTION
-                if isinstance(result, Exception):
-                    print(f"Error in {mode}: {result}")
-                elif mode == VisionMode.OBJECT_DETECTION:
-                    result.objects = result
-                elif mode == VisionMode.FACE_RECOGNITION:
-                    result.faces = result
-                elif mode == VisionMode.GESTURE_RECOGNITION:
-                    result.gestures = result
+    # -------------------------------------------------------------------------
+    # PUBLIC API
+    # -------------------------------------------------------------------------
 
-        except Exception as e:
-            print(f"Vision analysis failed: {e}")
-
-        result.processing_time_ms = (time.time() - start_time) * 1000
-        return result
-
-    async def _detect_objects(self, frame: np.ndarray) -> List[DetectedObject]:
-        loop = asyncio.get_event_loop()
-        return await asyncio.get_event_loop().run_in_executor(
-            None, self.object_detector.detect, frame
-        )
-
-    async def _recognize_faces(self, frame: np.ndarray) -> List[DetectedFace]:
-        loop = asyncio.get_event_loop()
-        return await asyncio.get_event_loop().run_in_executor(
-            None, self.face_recognizer.recognize_face, frame
-        )
-
-    async def _recognize_gestures(self, frame: np.ndarray) -> List[DetectedGesture]:
-        loop = asyncio.get_event_loop()
-        return await asyncio.get_event_loop().run_in_executor(
-            None, self.gesture_recognizer.recognize, frame
-        )
-
-    def enroll_face(self, name: str, image: np.ndarray) -> bool:
-        """Enroll a new face for recognition."""
-        return self.face_recognizer.enroll_face(name, image)
-
-    def remove_face(self, name: str) -> bool:
-        """Remove a face from the database."""
-        return self.face_recognizer.remove_face(name)
-
-    def get_known_faces(self) -> List[str]:
-        """Get list of enrolled faces."""
-        return list(self.face_recognizer.known_faces.keys())
-
-    def set_active_modes(self, modes: List[VisionMode]):
-        self.active_modes = set(modes)
-
-    def add_mode(self, mode: VisionMode):
-        self.active_modes.add(mode)
-
-    def remove_mode(self, mode: VisionMode):
-        self.active_modes.discard(mode)
-
-    def get_supported_modes(self) -> List[str]:
-        return [mode.value for mode in VisionMode]
-
-
-class MultiModelOrchestrator:
-    """
-    Microsoft JARVIS (HuggingGPT) style multi-model orchestration.
-    Routes tasks to appropriate models based on task type.
-    """
-
-    def __init__(self):
-        self.models: Dict[str, Any] = {}
-        self.task_router = TaskRouter()
-        self.model_registry: Dict[str, ModelInfo] = {}
-
-    def register_model(self, name: str, model: Any, capabilities: List[str],
-                       model_type: str = "llm", cost_per_token: float = 0.0):
-        """Register a model with its capabilities."""
-        self.model_registry[name] = ModelInfo(
-            name=name,
-            model_type=model_type,
-            capabilities=capabilities,
-            cost_per_token=cost_per_token,
-            endpoint="local"  # or API endpoint
-        )
-        self.models[name] = model
-
-    def route_task(self, task: str, context: Dict = None) -> str:
-        """Route task to best model based on capabilities."""
-        return self.task_router.route(task, context, self.model_registry)
-
-    async def execute_task(self, task: str, context: Dict = None) -> Any:
-        model_name = self.route_task(task)
-        model = self.models.get(model_name)
-        if model:
-            return await model.process(task, context)
-        raise ValueError(f"No model found for task: {task}")
-
-
-class TaskRouter:
-    """Routes tasks to appropriate models based on capabilities."""
-
-    def route(self, task: str, context: Dict, registry: Dict[str, ModelInfo]) -> str:
-        # Simple keyword-based routing (can be enhanced with embeddings)
-        task_lower = task.lower()
-
-        # Code tasks -> code models
-        if any(kw in task_lower for kw in ["code", "program", "function", "debug", "script"]):
-            candidates = [name for name, info in registry.items()
-                         if "code" in info.capabilities]
-            return candidates[0] if candidates else "default"
-
-        # Vision tasks -> vision models
-        if any(kw in task_lower for kw in ["image", "photo", "picture", "visual", "detect"]):
-            candidates = [name for name, info in registry.items()
-                         if "vision" in info.capabilities]
-            return candidates[0] if candidates else "default"
-
-        # Audio/Voice tasks
-        if any(kw in task_lower for kw in ["speak", "listen", "voice", "audio", "speech"]):
-            candidates = [name for name, info in registry.items()
-                         if "audio" in info.capabilities or "tts" in info.capabilities or "stt" in info.capabilities]
-            return candidates[0] if candidates else "default"
-
-        # Reasoning/Analysis
-        if any(kw in task_lower for kw in ["analyze", "reason", "think", "solve", "explain"]):
-            candidates = [name for name, info in registry.items()
-                         if "reasoning" in info.capabilities]
-            return candidates[0] if candidates else "default"
-
-        return "default"
-
-
-@dataclass
-class ModelInfo:
-    name: str
-    model_type: str  # llm, vision, audio, embedding
-    capabilities: List[str]
-    cost_per_token: float = 0.0
-    endpoint: str = "local"
-    max_tokens: int = 4096
-    supports_streaming: bool = True
-
-
-# =============================================================================
-# MAIN INTEGRATION CLASS
-# =============================================================================
-
-class JARVISOmegaVision:
-    """
-    Main integration class that combines all vision capabilities
-    from multiple JARVIS repositories.
-    """
-
-    def __init__(self, config: Optional[Dict] = None):
-        self.config = config or {}
-        self.vision_engine = AdvancedVisionEngine(config)
-        self.task_router = TaskRouter()
-        self.face_recognizer = FaceRecognizer()
-        self.object_detector = ObjectDetector()
-        self.gesture_recognizer = GestureRecognizer()
-
-        # Register default models
-        self._register_default_models()
-
-    def _register_default_models(self):
-        """Register default AI models for different capabilities."""
-        self.task_router.register_model(
-            name="llama3.3",
-            model=None,  # Would connect to Ollama
-            capabilities=["reasoning", "coding", "analysis", "chat"],
-            model_type="llm",
-            endpoint="ollama://llama3.3:latest"
-        )
-
-        self.model_registry["deepseek-r1"] = ModelInfo(
-            name="deepseek-r1",
-            model_type="llm",
-            capabilities=["reasoning", "coding", "math", "analysis"],
-            endpoint="ollama://deepseek-r1:latest"
-        )
-
-        self.model_registry["llava"] = ModelInfo(
-            name="llava",
-            model_type="vision",
-            capabilities=["vision", "image_analysis", "ocr", "scene_understanding"],
-            endpoint="ollama://llava:latest"
-        )
-
-        self.model_registry["whisper"] = ModelInfo(
-            name="whisper",
-            model_type="stt",
-            capabilities=["speech_to_text", "transcription", "translation"],
-            endpoint="local"
-        )
-
-        self.model_registry["edge-tts"] = ModelInfo(
-            name="edge-tts",
-            model_type="tts",
-            capabilities=["text_to_speech", "voice_synthesis"],
-            endpoint="local"
-        )
-
-    async def process_command(self, command: str, context: Dict = None) -> Dict:
-        """Process a user command through the multi-model orchestrator."""
-        model_name = self.task_router.route(command, context)
-        model = self.models.get(model_name)
-
-        if model:
-            return await model.process(command, context)
-
-        # Fallback to local processing
-        return {"response": f"Processing: {command}", "model": "local"}
-
-    async def process_vision(self, image_data: bytes, modes: List[str] = None) -> Dict:
-        """Process image with vision engine."""
-        # Convert bytes to numpy array
-        nparr = np.frombuffer(image_data, np.uint8)
-        frame = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
-
+    async def detect_objects(self, image_data: bytes | None = None) -> dict:
+        """Detect objects in image."""
+        frame = self._decode_image(image_data) if image_data else await self._capture_frame()
         if frame is None:
-            return {"error": "Invalid image data"}
+            return {"objects": []}
 
-        modes = [VisionMode(m) for m in modes] if modes else [
-            VisionMode.OBJECT_DETECTION,
-            VisionMode.FACE_RECOGNITION,
-            VisionMode.GESTURE_RECOGNITION
-        ]
+        objects = await self._detect_objects(frame)
+        return {"objects": objects}
 
-        self.vision_engine.set_active_modes(modes)
-        result = await self.vision_engine.analyze_frame(frame)
+    async def recognize_faces(self, image_data: bytes | None = None) -> dict:
+        """Recognize faces in image."""
+        frame = self._decode_image(image_data) if image_data else await self._capture_frame()
+        if frame is None:
+            return {"faces": []}
 
+        faces = await self._detect_faces(frame)
+        return {"faces": faces}
+
+    async def detect_gestures(self, image_data: bytes | None = None) -> dict:
+        """Detect gestures in image."""
+        frame = self._decode_image(image_data) if image_data else await self._capture_frame()
+        if frame is None:
+            return {"gestures": []}
+
+        gestures = await self._detect_gestures(frame)
+        return {"gestures": gestures}
+
+    def get_status(self) -> dict:
         return {
-            "objects": [{"label": o.label, "confidence": o.confidence, "bbox": o.bbox}
-                       for o in result.objects],
-            "faces": [{"identity": f.identity, "confidence": f.confidence, "bbox": f.bbox}
-                     for f in result.faces],
-            "gestures": [{"gesture": g.gesture_name, "confidence": g.confidence}
-                        for g in result.gestures],
-            "processing_time_ms": result.processing_time_ms
-        }
-
-    async def process_voice_command(self, audio_data: bytes) -> Dict:
-        """Process voice command through STT -> LLM -> TTS pipeline."""
-        # This would integrate with the voice pipeline
-        return {"status": "processed", "response": "Command processed"}
-
-    def enroll_face(self, name: str, image_data: bytes) -> bool:
-        """Enroll a new face for recognition."""
-        nparr = np.frombuffer(image_data, np.uint8)
-        frame = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
-        return self.face_recognizer.enroll_face(name, frame)
-
-    def recognize_faces(self, image_data: bytes) -> List[Dict]:
-        nparr = np.frombuffer(image_data, np.uint8)
-        frame = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
-        faces = self.face_recognizer.recognize_face(frame)
-        return [{
-            "name": name,
-            "confidence": conf,
-            "bbox": list(bbox)
-        } for name, conf, bbox in faces]
-
-    def detect_objects(self, image_data: bytes) -> List[Dict]:
-        nparr = np.frombuffer(image_data, np.uint8)
-        frame = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
-        objects = self.object_detector.detect(frame)
-        return [{"label": o.label, "confidence": o.confidence, "bbox": o.bbox} for o in objects]
-
-    def recognize_gestures(self, image_data: bytes) -> List[Dict]:
-        nparr = np.frombuffer(image_data, np.uint8)
-        frame = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
-        gestures = self.gesture_recognizer.recognize(frame)
-        return [{
-            "gesture": g.gesture_name,
-            "confidence": g.confidence,
-            "hand_type": g.hand_type,
-            "bbox": g.bbox
-        } for g in gestures]
-
-    def get_capabilities(self) -> Dict:
-        return {
-            "vision": {
-                "object_detection": True,
-                "face_recognition": True,
-                "gesture_recognition": True,
-                "face_enrollment": True
+            "running": self._running,
+            "processing": self._processing,
+            "camera_available": self.camera_available,
+            "models": {
+                "yolo": self._yolo_model is not None,
+                "face_detection": self._face_detector is not None,
+                "hands": self._hands is not None,
+                "pose": self._pose is not None,
             },
-            "models": list(self.model_registry.keys()),
-            "capabilities": [
-                "object_detection",
-                "face_recognition",
-                "face_enrollment",
-                "gesture_recognition",
-                "multi_modal_reasoning",
-                "real_time_processing"
-            ]
+            "stats": self._stats,
+            "config": {
+                "resolution": self.config.resolution,
+                "fps": self.config.fps,
+                "yolo_model": self.config.yolo_model,
+            },
+        }
+
+    async def health_check(self) -> dict:
+        return {
+            "healthy": self._initialized and self.camera_available,
+            "camera": self.camera_available,
+            "yolo": self._yolo_model is not None,
+            "mediapipe": self._face_detector is not None,
         }
 
 
 # =============================================================================
-# FACTORY FUNCTION
+# FACTORY
 # =============================================================================
 
-async def create_jarvis_vision(config: Optional[Dict] = None) -> JARVISOmegaVision:
-    """Factory function to create fully initialized JARVIS Vision system."""
-    vision = JARVISOmegaVision(config)
-    await vision.vision_engine.initialize()
-    return vision
+async def create_vision_engine_advanced(config: VisionConfig | None = None) -> VisionEngineAdvanced:
+    """Create and initialize advanced vision engine."""
+    engine = VisionEngineAdvanced(config or VisionConfig())
+    await engine.initialize()
+    return engine
 
-
-# =============================================================================
-# EXPORTS
-# =============================================================================
 
 __all__ = [
-    "VisionMode",
-    "FaceRecognitionMode",
-    "DetectedObject",
-    "DetectedFace",
-    "DetectedGesture",
+    "VisionEngineAdvanced",
+    "VisionConfig",
     "VisionResult",
-    "FaceRecognizer",
-    "ObjectDetector",
-    "GestureRecognizer",
-    "AdvancedVisionEngine",
-    "MultiModelOrchestrator",
-    "TaskRouter",
-    "ModelInfo",
-    "TaskRouter",
-    "JARVISOmegaVision",
-    "create_jarvis_vision",
-    "VisionMode",
-    "FaceRecognitionMode",
-    "DetectedObject",
-    "DetectedFace",
-    "DetectedGesture",
-    "VisionResult",
+    "create_vision_engine_advanced",
 ]

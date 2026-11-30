@@ -1,18 +1,91 @@
 # JARVIS OMEGA - Backend Requirements
+# ===========================================================================
+# Core Framework
 fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
 pydantic>=2.6.0
-prometheus_client>=0.20.0
+pydantic-settings>=2.0.0
+
+# HTTP & Async
 httpx>=0.27.0
 aiohttp>=3.9.0
 requests>=2.31.0
-python-multipart>=0.0.9
-psutil>=5.9.0
-numpy>=1.24.0
-soundfile>=0.12.1
-edge-tts>=6.1.0
-pyyaml>=6.0.1
 websockets>=12.0
+python-multipart>=0.0.9
+
+# System & Monitoring
+psutil>=5.9.0
+prometheus-client>=0.20.0
+
+# Data Processing
+numpy>=1.24.0
+pandas>=2.1.0
+
+# Audio Processing
+soundfile>=0.12.1
+librosa>=0.10.0
+webrtcvad>=2.0.10
+
+# TTS Engines
+edge-tts>=6.1.0
+piper-tts>=1.2.0
+
+# STT Engines
+faster-whisper>=1.0.0
+openai-whisper>=20231117
+
+# Wake Word Detection
+pvporcupine>=3.0.0
+
+# Computer Vision
+opencv-python>=4.8.0
+mediapipe>=0.10.0
+ultralytics>=8.1.0
+torch>=2.1.0
+torchvision>=0.16.0
+
+# Face Recognition
+deepface>=0.0.79
+facenet-pytorch>=2.5.0
+
+# Memory & Vector Stores
+chromadb>=0.4.0
+mem0ai>=0.1.0
+sentence-transformers>=2.2.0
+
+# Graph Database
+neo4j>=5.15.0
+neo4j-graphrag>=1.0.0
+
+# Redis & Caching
+redis>=5.0.0
+
+# Database
+sqlalchemy>=2.0.0
+asyncpg>=0.29.0
+alembic>=1.12.0
+
+# Security & Cryptography
 cryptography>=42.0.0
 argon2-cffi>=23.1.0
 pyjwt>=2.8.0
+bcrypt>=4.1.0
+
+# Configuration
+pyyaml>=6.0.1
+python-dotenv>=1.0.0
+
+# Utilities
+python-dateutil>=2.8.0
+tqdm>=4.66.0
+rich>=13.7.0
+
+# Testing
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+pytest-cov>=4.1.0
+httpx>=0.27.0
+
+# Type Stubs
+types-requests>=2.31.0
+types-psutil>=5.9.0

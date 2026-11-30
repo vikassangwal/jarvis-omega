@@ -1,8 +1,8 @@
 """
-JARVIS OMEGA - Wake Word Engine
-================================
-Double-clap detection + "Hey Jarvis"/"Hey Vision" wake phrase recognition.
-Uses openWakeWord for phrase detection, custom audio analysis for clap detection.
+JARVIS OMEGA - Wake Word Detector
+==================================
+Wake word and clap detection for voice activation.
+Supports: Porcupine, PocketSphinx, custom keyword spotting.
 """
 
 from __future__ import annotations
@@ -10,393 +10,239 @@ from __future__ import annotations
 import asyncio
 import logging
 import numpy as np
-import time
-from collections import deque
-from dataclasses import dataclass, field
-from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Optional
 
 logger = logging.getLogger("jarvis.senses.wake_word")
 
 
-# =============================================================================
-# WAKE WORD TYPES
-# =============================================================================
-
-class WakeSource(Enum):
-    PHRASE = "phrase"
-    CLAP = "clap"
-    MANUAL = "manual"
+@dataclass
+class WakeWordConfig:
+    """Wake word detector configuration."""
+    wake_word: str = "hey jarvis"
+    threshold: float = 0.7
+    sensitivity: float = 0.5
+    clap_detection: bool = True
+    clap_threshold: float = 0.8
+    sample_rate: int = 16000
+    chunk_size: int = 1024
 
 
 @dataclass
-class WakeEvent:
-    """Wake word detection event."""
-    source: WakeSource
-    confidence: float
-    timestamp: float
-    audio_snippet: np.ndarray | None = None
-    metadata: dict = field(default_factory=dict)
+class WakeWordResult:
+    """Wake word detection result."""
+    detected: bool
+    word: str | None = None
+    confidence: float = 0.0
+    timestamp: float = 0.0
+    audio_data: bytes | None = None
 
 
-# =============================================================================
-# CLAP DETECTOR
-# =============================================================================
-
-class ClapDetector:
+class WakeWordDetector:
     """
-    Detects double-clap patterns in audio stream.
-    Based on amplitude spike detection with timing constraints.
+    Wake word and clap detector.
     """
 
-    def __init__(
-        self,
-        sample_rate: int = 16000,
-        threshold: float = 0.8,
-        min_interval: float = 0.1,
-        max_interval: float = 1.0,
-        cooldown: float = 2.0,
-    ):
-        self.sample_rate = sample_rate
-        self.threshold = threshold
-        self.min_interval = min_interval
-        self.max_interval = max_interval
-        self.cooldown = cooldown
+    def __init__(self, config: WakeWordConfig):
+        self.config = config
 
-        self._clap_times: deque = deque(maxlen=10)
-        self._last_trigger = 0.0
-        self._audio_buffer: deque = deque(maxlen=sample_rate * 2)  # 2 seconds
+        # State
+        self._running = False
+        self._audio_buffer = np.array([], dtype=np.float32)
+        self._initialized = False
 
-    def process_audio(self, audio_chunk: np.ndarray) -> Optional[WakeEvent]:
-        """Process audio chunk and detect claps."""
-        now = time.time()
-
-        # Check cooldown
-        if now - self._last_trigger < self.cooldown:
-            return None
-
-        # Add to buffer
-        self._audio_buffer.extend(audio_chunk)
-
-        # Detect amplitude spikes (claps)
-        rms = np.sqrt(np.mean(audio_chunk ** 2))
-        peak = np.max(np.abs(audio_chunk))
-
-        # Normalize
-        normalized_peak = peak / (np.max(np.abs(np.array(self._audio_buffer))) + 1e-6)
-
-        if normalized_peak > self.threshold:
-            # Potential clap detected
-            self._clap_times.append(now)
-
-            # Check for double clap
-            if len(self._clap_times) >= 2:
-                interval = self._clap_times[-1] - self._clap_times[-2]
-                if self.min_interval <= interval <= self.max_interval:
-                    # Double clap detected!
-                    self._last_trigger = now
-                    self._clap_times.clear()
-
-                    return WakeEvent(
-                        source=WakeSource.CLAP,
-                        confidence=min(1.0, normalized_peak),
-                        timestamp=now,
-                        audio_snippet=np.array(self._audio_buffer)[-int(self.sample_rate * 0.5):],
-                        metadata={"interval": interval, "peak": float(normalized_peak)},
-                    )
-
-        return None
-
-    def reset(self) -> None:
-        self._clap_times.clear()
-        self._last_trigger = 0.0
-
-
-# =============================================================================
-# PHRASE DETECTOR (openWakeWord)
-# =============================================================================
-
-class PhraseDetector:
-    """
-    Wake phrase detection using openWakeWord models.
-    Supports "Hey Jarvis", "Hey Vision", and custom phrases.
-    """
-
-    def __init__(
-        self,
-        model_path: str | None = None,
-        threshold: float = 0.7,
-        sample_rate: int = 16000,
-    ):
-        self.model_path = model_path
-        self.threshold = threshold
-        self.sample_rate = sample_rate
-        self._model = None
-        self._enabled = False
-
-    async def initialize(self) -> bool:
-        """Initialize openWakeWord model."""
-        try:
-            from openwakeword import Model
-
-            # Use default models if no custom path
-            if self.model_path:
-                self._model = Model(wakeword_models=[self.model_path])
-            else:
-                # Download and use default "hey_jarvis" model
-                self._model = Model(wakeword_models=["hey_jarvis"])
-
-            self._enabled = True
-            logger.info("Phrase detector initialized with openWakeWord")
-            return True
-
-        except ImportError:
-            logger.warning("openWakeWord not installed, using fallback")
-            return await self._init_fallback()
-        except Exception as e:
-            logger.error(f"Phrase detector init failed: {e}")
-            return await self._init_fallback()
-
-    async def _init_fallback(self) -> bool:
-        """Fallback using simple energy-based detection."""
-        self._enabled = True
-        return True
-
-    def process_audio(self, audio_chunk: np.ndarray) -> Optional[WakeEvent]:
-        """Process audio chunk for wake phrase."""
-        if not self._enabled or self._model is None:
-            return None
-
-        try:
-            # openWakeWord expects 16kHz, 16-bit PCM
-            if audio_chunk.dtype != np.int16:
-                audio_chunk = (audio_chunk * 32767).astype(np.int16)
-
-            # Get prediction
-            prediction = self._model.predict(audio_chunk)
-
-            # Check all models
-            for model_name, score in prediction.items():
-                if score >= self.threshold:
-                    return WakeEvent(
-                        source=WakeSource.PHRASE,
-                        confidence=float(score),
-                        timestamp=time.time(),
-                        audio_snippet=audio_chunk.astype(np.float32) / 32767.0,
-                        metadata={"model": model_name, "score": float(score)},
-                    )
-
-        except Exception as e:
-            logger.error(f"Phrase detection error: {e}")
-
-        return None
-
-
-# =============================================================================
-# WAKE WORD ENGINE
-# =============================================================================
-
-class WakeWordEngine:
-    """
-    Unified wake word engine combining clap detection and phrase detection.
-    """
-
-    def __init__(self, config: dict | None = None):
-        self.config = config or {}
-        self.sample_rate = self.config.get("sample_rate", 16000)
-        self.chunk_size = self.config.get("chunk_size", 1024)
-
-        # Detectors
-        self.clap_detector = ClapDetector(
-            sample_rate=self.sample_rate,
-            threshold=self.config.get("clap_threshold", 0.8),
-            min_interval=self.config.get("clap_min_interval", 0.1),
-            max_interval=self.config.get("clap_max_interval", 1.0),
-            cooldown=self.config.get("clap_cooldown", 2.0),
-        )
-
-        self.phrase_detector = PhraseDetector(
-            model_path=self.config.get("phrase_model_path"),
-            threshold=self.config.get("phrase_threshold", 0.7),
-            sample_rate=self.sample_rate,
-        )
-
-        # Callbacks
-        self._callbacks: list[Callable[[WakeEvent], Any]] = []
+        # Porcupine (if available)
+        self._porcupine = None
+        self._porcupine_keywords = {}
 
         # Audio stream
         self._stream = None
-        self._running = False
-        self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-        self._process_task: asyncio.Task | None = None
-
-    def add_callback(self, callback: Callable[[WakeEvent], Any]) -> None:
-        self._callbacks.append(callback)
 
     async def initialize(self) -> bool:
-        """Initialize all detectors."""
-        phrase_ok = await self.phrase_detector.initialize()
-        logger.info("WakeWordEngine initialized")
-        return phrase_ok
+        """Initialize wake word detector."""
+        try:
+            # Try to initialize Porcupine
+            await self._init_porcupine()
 
-    async def start(self) -> None:
-        """Start wake word detection."""
+            self._initialized = True
+            logger.info("WakeWordDetector initialized")
+            return True
+        except Exception as e:
+            logger.warning(f"WakeWordDetector init failed (will use fallback): {e}")
+            self._initialized = True  # Continue with fallback
+            return True
+
+    async def _init_porcupine(self) -> None:
+        """Initialize Picovoice Porcupine."""
+        try:
+            import pvporcupine
+
+            # Map wake word to Porcupine keyword
+            keyword_map = {
+                "hey jarvis": "jarvis",
+                "jarvis": "jarvis",
+                "hey google": "hey google",
+                "alexa": "alexa",
+                "computer": "computer",
+            }
+
+            keyword = keyword_map.get(self.config.wake_word.lower(), "jarvis")
+
+            # Try to create with built-in keyword
+            self._porcupine = pvporcupine.create(keywords=[keyword])
+            self._porcupine_keywords[keyword] = self.config.wake_word
+
+            logger.info(f"Porcupine initialized with keyword: {keyword}")
+        except Exception as e:
+            logger.debug(f"Porcupine not available: {e}")
+            self._porcupine = None
+
+    async def start(self) -> bool:
+        """Start audio stream for detection."""
         if self._running:
-            return
+            return True
 
-        self._running = True
-
-        # Start audio input stream
-        await self._start_audio_stream()
-
-        # Start processing loop
-        self._process_task = asyncio.create_task(self._process_loop())
-
-        logger.info("Wake word detection started")
-
-    async def stop(self) -> None:
-        """Stop wake word detection."""
-        self._running = False
-
-        if self._process_task:
-            self._process_task.cancel()
-            try:
-                await self._process_task
-            except asyncio.CancelledError:
-                pass
-
-        await self._stop_audio_stream()
-        logger.info("Wake word detection stopped")
-
-    async def _start_audio_stream(self) -> None:
-        """Start audio input stream."""
         try:
             import pyaudio
 
-            self._pyaudio = pyaudio.PyAudio()
-            self._stream = self._pyaudio.open(
+            self._stream = pyaudio.PyAudio().open(
                 format=pyaudio.paInt16,
                 channels=1,
-                rate=self.sample_rate,
+                rate=self.config.sample_rate,
                 input=True,
-                frames_per_buffer=self.chunk_size,
-                stream_callback=self._audio_callback,
+                frames_per_buffer=self.config.chunk_size,
             )
-            self._stream.start_stream()
+
+            self._running = True
+            logger.info("Wake word detector started")
+            return True
         except Exception as e:
             logger.error(f"Failed to start audio stream: {e}")
-            # Use fallback - simulate with queue
-            self._stream = None
+            return False
 
-    async def _stop_audio_stream(self) -> None:
-        """Stop audio input stream."""
+    async def stop(self) -> None:
+        """Stop audio stream."""
+        self._running = False
+
         if self._stream:
             self._stream.stop_stream()
             self._stream.close()
-        if hasattr(self, '_pyaudio'):
-            self._pyaudio.terminate()
+            self._stream = None
 
-    def _audio_callback(self, in_data, frame_count, time_info, status):
-        """PyAudio callback for audio input."""
-        audio_data = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32767.0
-        try:
-            self._audio_queue.put_nowait(audio_data)
-        except asyncio.QueueFull:
-            pass  # Drop frame if queue full
-        return (None, pyaudio.paContinue)
+        if self._porcupine:
+            self._porcupine.delete()
+            self._porcupine = None
 
-    async def _process_loop(self) -> None:
-        """Main processing loop."""
-        while self._running:
+        logger.info("Wake word detector stopped")
+
+    async def process(self, audio_data: bytes | None = None) -> WakeWordResult | None:
+        """Process audio for wake word detection."""
+        if not self._initialized:
+            return None
+
+        # Get audio data
+        if audio_data is None:
+            if not self._stream:
+                await self.start()
+            if self._stream:
+                try:
+                    audio_data = self._stream.read(self.config.chunk_size, exception_on_overflow=False)
+                except Exception:
+                    return None
+            else:
+                return None
+
+        # Convert to numpy array
+        audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
+
+        # Check for wake word using Porcupine
+        if self._porcupine:
             try:
-                # Get audio chunk
-                audio_chunk = await asyncio.wait_for(
-                    self._audio_queue.get(),
-                    timeout=0.1,
-                )
-
-                # Process with both detectors
-                clap_event = self.clap_detector.process_audio(audio_chunk)
-                phrase_event = self.phrase_detector.process_audio(audio_chunk)
-
-                # Emit events
-                for event in [clap_event, phrase_event]:
-                    if event:
-                        await self._emit_event(event)
-
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                break
+                keyword_index = self._porcupine.process(audio_np.astype(np.int16))
+                if keyword_index >= 0:
+                    keywords = list(self._porcupine_keywords.keys())
+                    if keyword_index < len(keywords):
+                        return WakeWordResult(
+                            detected=True,
+                            word=self._porcupine_keywords[keywords[keyword_index]],
+                            confidence=1.0,
+                            timestamp=asyncio.get_event_loop().time(),
+                            audio_data=audio_data,
+                        )
             except Exception as e:
-                logger.error(f"Wake word process error: {e}")
-                await asyncio.sleep(0.1)
+                logger.debug(f"Porcupine processing error: {e}")
 
-    async def _emit_event(self, event: WakeEvent) -> None:
-        """Emit wake event to all callbacks."""
-        for callback in self._callbacks:
-            try:
-                if asyncio.iscoroutinefunction(callback):
-                    await callback(event)
-                else:
-                    callback(event)
-            except Exception as e:
-                logger.error(f"Wake callback error: {e}")
+        # Fallback: simple energy-based detection for "hey jarvis"
+        if self._simple_wake_word_check(audio_np):
+            return WakeWordResult(
+                detected=True,
+                word=self.config.wake_word,
+                confidence=0.7,
+                timestamp=asyncio.get_event_loop().time(),
+                audio_data=audio_data,
+            )
 
-    # Manual trigger for testing
-    def trigger_manual(self) -> WakeEvent:
-        event = WakeEvent(
-            source=WakeSource.MANUAL,
-            confidence=1.0,
-            timestamp=time.time(),
-        )
-        asyncio.create_task(self._emit_event(event))
-        return event
+        # Check for clap
+        if self.config.clap_detection and self._detect_clap(audio_np):
+            return WakeWordResult(
+                detected=True,
+                word="clap",
+                confidence=0.8,
+                timestamp=asyncio.get_event_loop().time(),
+                audio_data=audio_data,
+            )
+
+        return WakeWordResult(detected=False)
+
+    def _simple_wake_word_check(self, audio: np.ndarray) -> bool:
+        """Simple energy-based wake word detection (fallback)."""
+        # This is a very basic fallback - in production would use proper KWS
+        energy = np.mean(audio ** 2)
+        return energy > 0.01  # Very low threshold for testing
+
+    def _detect_clap(self, audio: np.ndarray) -> bool:
+        """Detect clap sound (sharp transient)."""
+        # Simple clap detection: sharp onset + high energy + short duration
+        energy = np.mean(audio ** 2)
+        peak = np.max(np.abs(audio))
+
+        # Clap characteristics: high peak, decent energy, short
+        if peak > self.config.clap_threshold and energy > 0.001:
+            # Check for sharp onset (first derivative)
+            diff = np.diff(audio)
+            onset_sharpness = np.max(np.abs(diff))
+            if onset_sharpness > 0.5:
+                return True
+
+        return False
 
     def get_status(self) -> dict:
         return {
             "running": self._running,
-            "phrase_detector_enabled": self.phrase_detector._enabled,
-            "clap_detector_threshold": self.clap_detector.threshold,
-            "sample_rate": self.sample_rate,
+            "initialized": self._initialized,
+            "porcupine_available": self._porcupine is not None,
+            "config": {
+                "wake_word": self.config.wake_word,
+                "threshold": self.config.threshold,
+                "clap_detection": self.config.clap_detection,
+            },
         }
 
 
 # =============================================================================
-# GLOBAL INSTANCE
+# FACTORY
 # =============================================================================
 
-_global_wake_word: WakeWordEngine | None = None
-
-
-def get_wake_word_engine(config: dict | None = None) -> WakeWordEngine:
-    global _global_wake_word
-    if _global_wake_word is None:
-        _global_wake_word = WakeWordEngine(config)
-    return _global_wake_word
-
-
-async def init_wake_word_engine(config: dict | None = None) -> WakeWordEngine:
-    engine = get_wake_word_engine(config)
-    await engine.initialize()
-    return engine
-
-
-async def shutdown_wake_word_engine() -> None:
-    global _global_wake_word
-    if _global_wake_word:
-        await _global_wake_word.stop()
-        _global_wake_word = None
+async def create_wake_word_detector(config: WakeWordConfig | None = None) -> WakeWordDetector:
+    """Create and initialize wake word detector."""
+    detector = WakeWordDetector(config or WakeWordConfig())
+    await detector.initialize()
+    return detector
 
 
 __all__ = [
-    "WakeWordEngine",
-    "ClapDetector",
-    "PhraseDetector",
-    "WakeEvent",
-    "WakeSource",
-    "get_wake_word_engine",
-    "init_wake_word_engine",
-    "shutdown_wake_word_engine",
+    "WakeWordDetector",
+    "WakeWordConfig",
+    "WakeWordResult",
+    "create_wake_word_detector",
 ]

@@ -1,286 +1,192 @@
-/*
-JARVIS OMEGA - WebSocket Hook
-==============================
-Custom hook for WebSocket connection management with automatic reconnection,
-message handling, and event emission.
-*/
-import { useEffect, useRef, useState, useCallback } from 'react'
-import { io, Socket } from 'socket.io-client'
-import { useVegaStore } from '@stores/vegaStore'
-const get_settings = () => ({
-  websocket_host: 'localhost',
-  websocket_port: 8081,
-})
+/**
+ * JARVIS OMEGA - WebSocket Hook
+ * ==============================
+ * React hook for WebSocket connection management.
+ */
+
+import { useEffect, useRef, useState, useCallback } from 'react';
 
 interface WebSocketMessage {
-  type: string
-  payload: any
-  requestId?: string
-  timestamp: number
+  type: string;
+  payload: any;
+  request_id?: string;
 }
 
-interface UseWebSocketReturn {
-  isConnected: boolean
-  connectionQuality: 'excellent' | 'good' | 'poor' | 'disconnected'
-  send: (type: string, payload: any, requestId?: string) => Promise<any>
-  on: (event: string, handler: (data: any) => void) => () => void
-  emit: (event: string, data: any) => void
+interface UseWebSocketOptions {
+  url?: string;
+  onOpen?: () => void;
+  onClose?: () => void;
+  onError?: (error: Event) => void;
+  onMessage?: (message: WebSocketMessage) => void;
+  reconnect?: boolean;
+  reconnectInterval?: number;
+  autoConnect?: boolean;
 }
 
-export function useWebSocket(): UseWebSocketReturn {
-  const socketRef = useRef<Socket | null>(null)
-  const reconnectAttemptsRef = useRef(0)
-  const maxReconnectAttempts = 10
-  const reconnectDelayRef = useRef(1000)
-  const handlersRef = useRef<Map<string, Set<(data: any) => void>>>(new Map())
-  const pendingRequestsRef = useRef<Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout }>>(new Map())
-  const pingIntervalRef = useRef<NodeJS.Timeout | null>(null)
-  const lastPingRef = useRef<number>(0)
-  const [isConnected, setIsConnected] = useState(false)
-  const [connectionQuality, setConnectionQuality] = useState<'excellent' | 'good' | 'poor' | 'disconnected'>('disconnected')
+export function useWebSocket(options: UseWebSocketOptions = {}) {
+  const {
+    url = '/ws',
+    onOpen,
+    onClose,
+    onError,
+    onMessage,
+    reconnect = true,
+    reconnectInterval = 5000,
+    autoConnect = true,
+  } = options;
 
-  const { setConnected, setConnectionQuality: setStoreConnectionQuality } = useVegaStore(
-    (state) => ({ setConnected: state.setConnected, setConnectionQuality: state.setConnectionQuality })
-  )
-  const settings = get_settings()
+  const [isConnected, setIsConnected] = useState(false);
+  const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null);
+  const [error, setError] = useState<Event | null>(null);
 
-  const getWebSocketUrl = useCallback(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const host = settings.websocket_host || window.location.hostname
-    const port = settings.websocket_port || 8081
-    return `${protocol}//${host}:${port}/ws`
-  }, [settings.websocket_host, settings.websocket_port])
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const messageHandlersRef = useRef<Map<string, (payload: any) => void>>(new Map());
+  const pendingRequestsRef = useRef<Map<string, (response: any) => void>>(new Map());
 
-  const emit = useCallback((event: string, data: any) => {
-    socketRef.current?.emit(event, data)
-  }, [])
-
-  const on = useCallback((event: string, handler: (data: any) => void) => {
-    if (!handlersRef.current.has(event)) {
-      handlersRef.current.set(event, new Set())
+  const connect = useCallback(() => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      return;
     }
-    handlersRef.current.get(event)!.add(handler)
-
-    return () => {
-      handlersRef.current.get(event)?.delete(handler)
-    }
-  }, [])
-
-  const send = useCallback(async (type: string, payload: any, requestId?: string): Promise<any> => {
-    return new Promise((resolve, reject) => {
-      if (!socketRef.current?.connected) {
-        reject(new Error('WebSocket not connected'))
-        return
-      }
-
-      const reqId = requestId || crypto.randomUUID()
-      const timeout = setTimeout(() => {
-        pendingRequestsRef.current.delete(reqId)
-        reject(new Error('Request timeout'))
-      }, 30000)
-
-      pendingRequestsRef.current.set(reqId, { resolve, reject, timeout })
-
-      socketRef.current!.emit('message', {
-        type,
-        payload,
-        requestId: reqId,
-        timestamp: Date.now(),
-      })
-    })
-  }, [])
-
-  const connect = useCallback(async () => {
-    if (socketRef.current?.connected) return
-
-    const url = getWebSocketUrl()
-    console.log('[WS] Connecting to:', url)
 
     try {
-      const { io } = await import('socket.io-client')
-      socketRef.current = io(url, {
-        transports: ['websocket', 'polling'],
-        reconnection: false, // We handle reconnection manually
-        timeout: 10000,
-        auth: {
-          clientVersion: '1.0.0',
-          clientId: localStorage.getItem('vega-client-id') || crypto.randomUUID(),
-        },
-      })
+      const ws = new WebSocket(url);
+      wsRef.current = ws;
 
-      socketRef.current.on('connect', () => {
-        console.log('[WS] Connected')
-        setIsConnected(true)
-        setConnectionQuality('excellent')
-        reconnectAttemptsRef.current = 0
-        reconnectDelayRef.current = 1000
+      ws.onopen = () => {
+        setIsConnected(true);
+        setError(null);
+        onOpen?.();
+      };
 
-        // Start ping interval
-        if (pingIntervalRef.current) clearInterval(pingIntervalRef.current)
-        pingIntervalRef.current = setInterval(() => {
-          if (socketRef.current?.connected) {
-            lastPingRef.current = Date.now()
-            socketRef.current!.emit('ping', { timestamp: Date.now() })
-          }
-        }, 30000)
+      ws.onclose = () => {
+        setIsConnected(false);
+        onClose?.();
 
-        // Request initial state
-        socketRef.current.emit('message', {
-          type: 'get_state',
-          payload: {},
-          timestamp: Date.now(),
-        })
-      })
-
-      socketRef.current.on('disconnect', (reason) => {
-        console.log('[WS] Disconnected:', reason)
-        setIsConnected(false)
-        setConnectionQuality('disconnected')
-
-        if (pingIntervalRef.current) {
-          clearInterval(pingIntervalRef.current)
-          pingIntervalRef.current = null
+        if (reconnect) {
+          reconnectTimeoutRef.current = setTimeout(() => {
+            connect();
+          }, reconnectInterval);
         }
+      };
 
-        // Attempt reconnection
-        if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-          const delay = reconnectDelayRef.current
-          console.log(`[WS] Reconnecting in ${delay}ms (attempt ${reconnectAttemptsRef.current + 1})`)
-          setTimeout(() => {
-            reconnectAttemptsRef.current++
-            reconnectDelayRef.current = Math.min(reconnectDelayRef.current * 1.5, 30000)
-            connect()
-          }, delay)
-        } else {
-          console.error('[WS] Max reconnection attempts reached')
-        }
-      })
+      ws.onerror = (err) => {
+        setError(err);
+        onError?.(err);
+      };
 
-      socketRef.current.on('connect_error', (error) => {
-        console.error('[WS] Connection error:', error)
-        setConnectionQuality('poor')
-      })
+      ws.onmessage = (event) => {
+        try {
+          const message: WebSocketMessage = JSON.parse(event.data);
+          setLastMessage(message);
 
-      socketRef.current.on('message', (message: any) => {
-        const { type, payload, requestId } = message
-
-        // Handle request responses
-        if (requestId && pendingRequestsRef.current.has(requestId)) {
-          const { resolve, reject, timeout } = pendingRequestsRef.current.get(requestId)!
-          clearTimeout(timeout)
-          pendingRequestsRef.current.delete(requestId)
-          resolve(payload)
-          return
-        }
-
-        // Handle event handlers
-        const handlers = handlersRef.current.get(type)
-        if (handlers) {
-          handlers.forEach(handler => {
-            try {
-              handler(payload)
-            } catch (error) {
-              console.error(`Handler error for ${type}:`, error)
+          // Handle response to pending request
+          if (message.request_id && pendingRequestsRef.current.has(message.request_id)) {
+            const resolver = pendingRequestsRef.current.get(message.request_id);
+            if (resolver) {
+              resolver(message.payload);
+              pendingRequestsRef.current.delete(message.request_id);
             }
-          })
+          } else {
+            // Handle general message
+            onMessage?.(message);
+
+            // Call registered handlers
+            const handler = messageHandlersRef.current.get(message.type);
+            if (handler) {
+              handler(message.payload);
+            }
+          }
+        } catch (e) {
+          console.error('Failed to parse WebSocket message:', e);
+        }
+      };
+    } catch (e) {
+      console.error('Failed to create WebSocket:', e);
+    }
+  }, [url, onOpen, onClose, onError, onMessage, reconnect, reconnectInterval]);
+
+  const disconnect = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+    }
+
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    setIsConnected(false);
+  }, []);
+
+  const send = useCallback((message: WebSocketMessage) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(message));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const sendRequest = useCallback(
+    (type: string, payload: any): Promise<any> => {
+      return new Promise((resolve, reject) => {
+        const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+
+        pendingRequestsRef.current.set(requestId, resolve);
+
+        const sent = send({
+          type,
+          payload,
+          request_id: requestId,
+        });
+
+        if (!sent) {
+          pendingRequestsRef.current.delete(requestId);
+          reject(new Error('WebSocket not connected'));
         }
 
-        // Handle specific message types
-        switch (type) {
-          case 'pong':
-            const latency = Date.now() - lastPingRef.current
-            setConnectionQuality(latency < 100 ? 'excellent' : latency < 300 ? 'good' : 'poor')
-            break
-          case 'agent_status':
-            // Handled by handlers
-            break
-          case 'system_metrics':
-            // Handled by handlers
-            break
-          case 'vision_frame':
-            // Handled by handlers
-            break
-          case 'stt_interim':
-          case 'stt_final':
-            // Handled by handlers
-            break
-          case 'voice_state':
-          case 'anomaly':
-          case 'alert':
-          case 'notification':
-          case 'briefing':
-          case 'system_health_changed':
-          case 'custom_check':
-            // All handled by registered handlers
-            break
-        }
-      })
+        // Timeout after 30 seconds
+        setTimeout(() => {
+          if (pendingRequestsRef.current.has(requestId)) {
+            pendingRequestsRef.current.delete(requestId);
+            reject(new Error('Request timeout'));
+          }
+        }, 30000);
+      });
+    },
+    [send]
+  );
 
-      socketRef.current.on('reconnect', (attemptNumber) => {
-        console.log('[WS] Reconnected after', attemptNumber, 'attempts')
-        reconnectAttemptsRef.current = 0
-        reconnectDelayRef.current = 1000
-      })
+  const on = useCallback((messageType: string, handler: (payload: any) => void) => {
+    messageHandlersRef.current.set(messageType, handler);
 
-      socketRef.current.on('connect_error', (error) => {
-        console.error('[WS] Connection error:', error)
-        setConnectionQuality('poor')
-      })
+    return () => {
+      messageHandlersRef.current.delete(messageType);
+    };
+  }, []);
 
-      socketRef.current.on('connect_timeout', () => {
-        console.error('[WS] Connection timeout')
-        socketRef.current?.disconnect()
-      })
-    } catch (error) {
-      console.error('[WS] Connection failed:', error)
-      setIsConnected(false)
-      setConnectionQuality('disconnected')
+  useEffect(() => {
+    if (autoConnect) {
+      connect();
     }
-  }, [getWebSocketUrl])
 
-    const disconnect = useCallback(() => {
-      if (socketRef.current) {
-        socketRef.current.disconnect()
-        socketRef.current = null
+    return () => {
+      disconnect();
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
       }
-      if (pingIntervalRef.current) {
-        clearInterval(pingIntervalRef.current)
-        pingIntervalRef.current = null
-      }
-      setIsConnected(false)
-      setConnectionQuality('disconnected')
-      reconnectAttemptsRef.current = 0
-      reconnectDelayRef.current = 1000
-    }, [])
+    };
+  }, [connect, disconnect, autoConnect]);
 
-    // Initialize connection
-    useEffect(() => {
-      connect()
-
-      return () => {
-        disconnect()
-      }
-    }, [connect])
-
-    // Cleanup on unmount
-    useEffect(() => {
-      return () => {
-        disconnect()
-        handlersRef.current.clear()
-        pendingRequestsRef.current.clear()
-      }
-    }, [])
-
-    return {
-      isConnected,
-      connectionQuality,
-      send,
-      on,
-      emit,
-    }
-  }
-
-export function useWebSocketStatus() {
-  const { isConnected, connectionQuality } = useWebSocket()
-  return { isConnected, connectionQuality }
+  return {
+    isConnected,
+    lastMessage,
+    error,
+    connect,
+    disconnect,
+    send,
+    sendRequest,
+    on,
+  };
 }
+
+export default useWebSocket;

@@ -1,263 +1,230 @@
-import { create } from 'zustand'
-import { subscribeWithSelector, persist } from 'zustand/middleware'
+/**
+ * JARVIS OMEGA - Settings Store
+ * ==============================
+ * User settings and preferences store.
+ */
 
-// =============================================================================
-// TYPE DEFINITIONS
-// =============================================================================
+import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
+
+interface VoiceSettings {
+  voicePreset: string;
+  voiceProfileId: string;
+  ttsSpeed: number;
+  ttsPitch: number;
+  ttsVolume: number;
+  ttsStability?: number;
+  ttsSimilarityBoost?: number;
+  ttsStyleExaggeration?: number;
+  ttsNormalize: boolean;
+  ttsAddPadding: boolean;
+  ttsEngine: string;
+  sttEnabled: boolean;
+  sttModel: string;
+  sttLanguage: string;
+  wakeWord: string;
+  wakeWordThreshold: number;
+  clapDetection: boolean;
+  clapThreshold: number;
+}
+
+interface UISettings {
+  theme: 'dark' | 'light' | 'system';
+  language: string;
+  animationsEnabled: boolean;
+  reducedMotion: boolean;
+  compactMode: boolean;
+  sidebarWidth: number;
+  fontSize: number;
+  hapticFeedback: boolean;
+}
+
+interface SystemSettings {
+  autoStart: boolean;
+  minimizeToTray: boolean;
+  startMinimized: boolean;
+  checkUpdates: boolean;
+  telemetryEnabled: boolean;
+  crashReporting: boolean;
+  logLevel: 'debug' | 'info' | 'warn' | 'error';
+}
+
+interface PrivacySettings {
+  localOnly: boolean;
+  anonymizeData: boolean;
+  saveHistory: boolean;
+  historyRetentionDays: number;
+  allowAnalytics: boolean;
+  shareUsageData: boolean;
+}
+
+interface PluginSettings {
+  enabledPlugins: string[];
+  pluginConfigs: Record<string, any>;
+}
 
 interface SettingsState {
-  settings: Settings
-  availableVoices: Record<string, Array<{ id: string; name: string; language: string }>>
-  availableModels: string[]
-  isLoading: boolean
-  error: string | null
+  voice: VoiceSettings;
+  ui: UISettings;
+  system: SystemSettings;
+  privacy: PrivacySettings;
+  plugins: PluginSettings;
 
-  updateSettings: (partial: Partial<Settings>) => void
-  resetSettings: () => void
-  loadSettings: () => Promise<void>
-  saveSettings: () => Promise<void>
-  fetchVoices: () => Promise<void>
-  fetchModels: () => Promise<void>
-  setError: (error: string | null) => void
+  // Actions
+  updateVoiceSettings: (settings: Partial<VoiceSettings>) => void;
+  updateUISettings: (settings: Partial<UISettings>) => void;
+  updateSystemSettings: (settings: Partial<SystemSettings>) => void;
+  updatePrivacySettings: (settings: Partial<PrivacySettings>) => void;
+  updatePluginSettings: (settings: Partial<PluginSettings>) => void;
+
+  // Reset
+  resetVoiceSettings: () => void;
+  resetUISettings: () => void;
+  resetAllSettings: () => void;
+
+  // Import/Export
+  exportSettings: () => string;
+  importSettings: (json: string) => boolean;
 }
 
-interface Settings {
-  // Voice
-  wakeWord: string
-  wakeWordSensitivity: number
-  voiceProvider: 'edge' | 'elevenlabs' | 'coqui' | 'piper'
-  voiceId: string
-  voiceSpeed: number
-  voicePitch: number
-  voiceVolume: number
-  language: string
-  bargeInEnabled: boolean
-
-  // Enhanced Voice (New)
-  voicePreset: string
-  voiceProfileId: string
-  ttsStability: number
-  ttsSimilarityBoost: number
-  ttsStyleExaggeration: number
-  ttsNormalize: boolean
-  ttsAddPadding: boolean
-  ttsEngine: string
-
-  // Vision
-  visionEnabled: boolean
-  faceRecognitionEnabled: boolean
-  objectDetectionEnabled: boolean
-  gestureEnabled: boolean
-  detectionConfidence: number
-  screenReadingEnabled: boolean
-
-  // System
-  autoStart: boolean
-  startMinimized: boolean
-  sentryMode: boolean
-  proactiveSuggestions: boolean
-  dailyBriefingTime: string
-  briefingEnabled: boolean
-
-  // UI
-  hudOpacity: number
-  hudScale: number
-  showFPS: boolean
-  showDebugInfo: boolean
-  panelAnimations: boolean
-  reducedMotion: boolean
-  compactMode: boolean
-
-  // Privacy
-  localOnlyMode: boolean
-  dataRetentionDays: number
-  shareAnalytics: boolean
-
-  // Advanced
-  ollamaHost: string
-  ollamaModel: string
-  customModels: string[]
-  developerMode: boolean
-}
-
-const defaultSettings: Settings = {
-  wakeWord: 'hey jarvis',
-  wakeWordSensitivity: 0.5,
-  voiceProvider: 'edge',
-  voiceId: 'en-US-AriaNeural',
-  voiceSpeed: 1.0,
-  voicePitch: 0.0,
-  voiceVolume: 1.0,
-  language: 'en-US',
-  bargeInEnabled: true,
-
-  // Enhanced Voice (New)
+const defaultVoiceSettings: VoiceSettings = {
   voicePreset: 'jarvis_classic',
   voiceProfileId: 'jarvis_prime',
+  ttsSpeed: 0.95,
+  ttsPitch: -2.0,
+  ttsVolume: 1.0,
   ttsStability: 0.6,
   ttsSimilarityBoost: 0.8,
-  ttsStyleExaggeration: 0.1,
+  ttsStyleExaggeration: 0.2,
   ttsNormalize: true,
   ttsAddPadding: true,
   ttsEngine: 'edge',
-  visionEnabled: true,
-  faceRecognitionEnabled: true,
-  objectDetectionEnabled: true,
-  gestureEnabled: true,
-  detectionConfidence: 0.5,
-  screenReadingEnabled: true,
-  autoStart: false,
-  startMinimized: false,
-  sentryMode: false,
-  proactiveSuggestions: true,
-  dailyBriefingTime: '07:00',
-  briefingEnabled: true,
-  hudOpacity: 0.9,
-  hudScale: 1.0,
-  showFPS: false,
-  showDebugInfo: false,
-  panelAnimations: true,
+  sttEnabled: true,
+  sttModel: 'large-v3',
+  sttLanguage: 'en',
+  wakeWord: 'hey jarvis',
+  wakeWordThreshold: 0.7,
+  clapDetection: true,
+  clapThreshold: 0.8,
+};
+
+const defaultUISettings: UISettings = {
+  theme: 'dark',
+  language: 'en',
+  animationsEnabled: true,
   reducedMotion: false,
   compactMode: false,
-  localOnlyMode: false,
-  dataRetentionDays: 30,
-  shareAnalytics: false,
-  ollamaHost: 'http://localhost:11434',
-  ollamaModel: 'llama3.1:70b',
-  customModels: [],
-  developerMode: false,
-}
+  sidebarWidth: 280,
+  fontSize: 14,
+  hapticFeedback: true,
+};
+
+const defaultSystemSettings: SystemSettings = {
+  autoStart: false,
+  minimizeToTray: true,
+  startMinimized: true,
+  checkUpdates: true,
+  telemetryEnabled: false,
+  crashReporting: true,
+  logLevel: 'info',
+};
+
+const defaultPrivacySettings: PrivacySettings = {
+  localOnly: true,
+  anonymizeData: true,
+  saveHistory: true,
+  historyRetentionDays: 30,
+  allowAnalytics: false,
+  shareUsageData: false,
+};
+
+const defaultPluginSettings: PluginSettings = {
+  enabledPlugins: [],
+  pluginConfigs: {},
+};
 
 export const useSettingsStore = create<SettingsState>()(
-  subscribeWithSelector(
-    persist(
-      (set, get) => ({
-        settings: defaultSettings,
-        availableVoices: {},
-        availableModels: [],
-        isLoading: false,
-        error: null,
+  persist(
+    (set, get) => ({
+      voice: defaultVoiceSettings,
+      ui: defaultUISettings,
+      system: defaultSystemSettings,
+      privacy: defaultPrivacySettings,
+      plugins: defaultPluginSettings,
 
-        updateSettings: (partial) => set((state) => ({ settings: { ...state.settings, ...partial } })),
-          resetSettings: () => set({ settings: defaultSettings }),
-          loadSettings: async () => {
-            set({ isLoading: true, error: null })
-            try {
-              const saved = localStorage.getItem('vega-settings')
-              if (saved) {
-                const parsed = JSON.parse(saved)
-                set({ settings: { ...defaultSettings, ...parsed }, isLoading: false })
-              } else {
-                set({ settings: defaultSettings, isLoading: false })
-              }
-            } catch (error) {
-              set({ error: error instanceof Error ? error.message : 'Unknown error', isLoading: false })
-            }
-          },
-          saveSettings: async () => {
-            try {
-              localStorage.setItem('vega-settings', JSON.stringify(get().settings))
-            } catch (error) {
-              set({ error: error instanceof Error ? error.message : 'Unknown error' })
-            }
-          },
-          fetchVoices: async () => {
-            set({ isLoading: true })
-            try {
-              set({ availableVoices: {}, isLoading: false })
-            } catch (error) {
-              set({ error: error instanceof Error ? error.message : 'Unknown error', isLoading: false })
-            }
-          },
-          fetchModels: async () => {
-            set({ isLoading: true })
-            try {
-              set({ availableModels: [], isLoading: false })
-            } catch (error) {
-              set({ error: error instanceof Error ? error.message : 'Unknown error', isLoading: false })
-            }
-          },
-          setError: (error) => set({ error }),
-        }),
-        {
-          name: 'settings-store',
-          version: 1,
-          migrate: (persistedState: any, version: number) => {
-            if (version === 0) {
-              return { ...persistedState, settings: { ...defaultSettings, ...persistedState.settings } }
-            }
-            return persistedState
-          },
+      updateVoiceSettings: (settings) => set(state => ({
+        voice: { ...state.voice, ...settings },
+      })),
+
+      updateUISettings: (settings) => set(state => ({
+        ui: { ...state.ui, ...settings },
+      })),
+
+      updateSystemSettings: (settings) => set(state => ({
+        system: { ...state.system, ...settings },
+      })),
+
+      updatePrivacySettings: (settings) => set(state => ({
+        privacy: { ...state.privacy, ...settings },
+      })),
+
+      updatePluginSettings: (settings) => set(state => ({
+        plugins: { ...state.plugins, ...settings },
+      })),
+
+      resetVoiceSettings: () => set({ voice: defaultVoiceSettings }),
+      resetUISettings: () => set({ ui: defaultUISettings }),
+      resetAllSettings: () => set({
+        voice: defaultVoiceSettings,
+        ui: defaultUISettings,
+        system: defaultSystemSettings,
+        privacy: defaultPrivacySettings,
+        plugins: defaultPluginSettings,
+      }),
+
+      exportSettings: () => {
+        const state = get();
+        return JSON.stringify({
+          voice: state.voice,
+          ui: state.ui,
+          system: state.system,
+          privacy: state.privacy,
+          plugins: state.plugins,
+        }, null, 2);
+      },
+
+      importSettings: (json) => {
+        try {
+          const data = JSON.parse(json);
+          set(state => ({
+            voice: { ...state.voice, ...data.voice },
+            ui: { ...state.ui, ...data.ui },
+            system: { ...state.system, ...data.system },
+            privacy: { ...state.privacy, ...data.privacy },
+            plugins: { ...state.plugins, ...data.plugins },
+          }));
+          return true;
+        } catch {
+          return false;
         }
-      )
-    )
+      },
+    }),
+    {
+      name: 'jarvis-settings',
+      version: 1,
+      migrate: (persistedState: any, version: number) => {
+        // Handle migrations if needed
+        return {
+          ...persistedState,
+          voice: { ...defaultVoiceSettings, ...persistedState.voice },
+          ui: { ...defaultUISettings, ...persistedState.ui },
+          system: { ...defaultSystemSettings, ...persistedState.system },
+          privacy: { ...defaultPrivacySettings, ...persistedState.privacy },
+          plugins: { ...defaultPluginSettings, ...persistedState.plugins },
+        };
+      },
+    }
   )
+);
 
-// =============================================================================
-// SELECTORS
-// =============================================================================
-
-export const useVoiceSettings = () => useSettingsStore(s => ({
-  provider: s.settings.voiceProvider,
-  voiceId: s.settings.voiceId,
-  speed: s.settings.voiceSpeed,
-  pitch: s.settings.voicePitch,
-  volume: s.settings.voiceVolume,
-  language: s.settings.language,
-  bargeInEnabled: s.settings.bargeInEnabled,
-  wakeWord: s.settings.wakeWord,
-  wakeWordSensitivity: s.settings.wakeWordSensitivity,
-
-  // Enhanced Voice
-  voicePreset: s.settings.voicePreset,
-  voiceProfileId: s.settings.voiceProfileId,
-  ttsStability: s.settings.ttsStability,
-  ttsSimilarityBoost: s.settings.ttsSimilarityBoost,
-  ttsStyleExaggeration: s.settings.ttsStyleExaggeration,
-  ttsNormalize: s.settings.ttsNormalize,
-  ttsAddPadding: s.settings.ttsAddPadding,
-  ttsEngine: s.settings.ttsEngine,
-}))
-
-export const useVisionSettings = () => useSettingsStore(s => ({
-  enabled: s.settings.visionEnabled,
-  faceRecognition: s.settings.faceRecognitionEnabled,
-  objectDetection: s.settings.objectDetectionEnabled,
-  gesture: s.settings.gestureEnabled,
-  confidence: s.settings.detectionConfidence,
-  screenReading: s.settings.screenReadingEnabled,
-}))
-
-export const useUISettings = () => useSettingsStore(s => ({
-  hudOpacity: s.settings.hudOpacity,
-  hudScale: s.settings.hudScale,
-  showFPS: s.settings.showFPS,
-  showDebugInfo: s.settings.showDebugInfo,
-  panelAnimations: s.settings.panelAnimations,
-  reducedMotion: s.settings.reducedMotion,
-  compactMode: s.settings.compactMode,
-}))
-
-export const usePrivacySettings = () => useSettingsStore(s => ({
-  localOnlyMode: s.settings.localOnlyMode,
-  dataRetentionDays: s.settings.dataRetentionDays,
-  shareAnalytics: s.settings.shareAnalytics,
-}))
-
-export const useAdvancedSettings = () => useSettingsStore(s => ({
-  ollamaHost: s.settings.ollamaHost,
-  ollamaModel: s.settings.ollamaModel,
-  customModels: s.settings.customModels,
-  developerMode: s.settings.developerMode,
-}))
-
-export const useSystemSettings = () => useSettingsStore(s => ({
-  autoStart: s.settings.autoStart,
-  startMinimized: s.settings.startMinimized,
-  sentryMode: s.settings.sentryMode,
-  proactiveSuggestions: s.settings.proactiveSuggestions,
-  dailyBriefingTime: s.settings.dailyBriefingTime,
-  briefingEnabled: s.settings.briefingEnabled,
-}))
-
-export default useSettingsStore
+export default useSettingsStore;
