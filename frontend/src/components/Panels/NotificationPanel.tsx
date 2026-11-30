@@ -226,7 +226,6 @@ export function NotificationPanel() {
           </div>
         </div>
       )}
-    </div>
 
       {/* Notifications List */}
       <div className="flex-1 overflow-y-auto">
@@ -258,10 +257,10 @@ export function NotificationPanel() {
                     />
                   ))}
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )
@@ -283,13 +282,11 @@ interface NotificationItemProps {
 
 function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknowledge, onDismiss, onAction }: NotificationItemProps) {
   const config = TYPE_CONFIG[notification.type]
-  const isUnread = !notification.read
-  const isUnacknowledged = !notification.acknowledged
 
   return (
-    <button
+    <div
       onClick={onToggle}
-      className={`group relative w-full transition-all duration-200 ${
+      className={`group relative w-full cursor-pointer transition-all duration-200 ${
         notification.read ? 'opacity-70' : 'opacity-100'
       } ${isExpanded ? 'bg-vega-accent/5' : 'hover:bg-vega-panel/30'} rounded-xl border border-vega-border/50 p-3`}
     >
@@ -298,7 +295,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
         {/* Icon & Type Badge */}
         <div className="flex-shrink-0">
           <div className={`relative p-2 rounded-lg ${config.bg}`}>
-            <config.icon className="w-5 h-5 {config.color}" />
+            <config.icon className={`w-5 h-5 ${config.color}`} />
           </div>
           {notification.acknowledged && (
             <div className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-vega-green/20 flex items-center justify-center">
@@ -313,7 +310,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1">
                 <span className="font-medium text-white truncate">{notification.title}</span>
-                <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${config.bg} {config.color} uppercase tracking-wider`}>
+                <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${config.bg} ${config.color} uppercase tracking-wider`}>
                   {config.label}
                 </span>
               </div>
@@ -334,10 +331,10 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
           </div>
 
           {/* Actions */}
-          <div className="flex-shrink-0 ml-3 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+          <div className="flex-shrink-0 ml-3 flex flex-row gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
             {!notification.read && (
               <button
-                onClick={(e) => { e.stopPropagation(); handleMarkRead(notification.id) }}
+                onClick={(e) => { e.stopPropagation(); onRead() }}
                 className="p-1.5 rounded hover:bg-vega-accent/20 text-vega-accent/60 hover:text-vega-accent transition-colors"
                 title="Mark as read"
               >
@@ -346,7 +343,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
             )}
             {!notification.acknowledged && (
               <button
-                onClick={(e) => { e.stopPropagation(); handleAcknowledge(notification.id) }}
+                onClick={(e) => { e.stopPropagation(); onAcknowledge() }}
                 className="p-1.5 rounded hover:bg-vega-amber/20 text-vega-amber/60 hover:text-vega-amber transition-colors"
                 title="Acknowledge"
               >
@@ -354,7 +351,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
               </button>
             )}
             <button
-              onClick={(e) => { e.stopPropagation(); handleDismiss(notification.id) }}
+              onClick={(e) => { e.stopPropagation(); onDismiss() }}
               className="p-1.5 rounded hover:bg-vega-red/20 text-vega-red/60 hover:text-vega-red transition-colors"
               title="Dismiss"
             >
@@ -362,82 +359,72 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
             </button>
           </div>
         </div>
+      </div>
 
-        {/* Expandable Details */}
-        <div className={`overflow-hidden transition-all duration-200 ${expanded ? 'max-h-64 opacity-100' : 'max-h-0 opacity-0'}`}>
-          <div className="pt-3 border-t border-vega-border/50 space-y-2">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <span className="text-vega-accent/50">Source</span>
-                <p className="font-mono text-white truncate">{notification.source}</p>
-              </div>
-              <div>
-                <span className="text-vega-accent/50">Type</span>
-                <p className="font-medium capitalize">{notification.type}</p>
-              </div>
-              <div>
-                <span className="text-vega-accent/50">Status</span>
-                <p className="flex items-center gap-1">
-                  {notification.read ? (
-                    <span className="flex items-center gap-1 text-vega-green text-xs">
-                      <CheckCircle className="w-3 h-3" /> Read
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1 text-vega-amber text-xs">
-                      <AlertCircle className="w-3 h-3" /> Unread
-                    </span>
-                  )}
-                  {notification.acknowledged && (
-                    <span className="flex items-center gap-1 text-vega-green text-xs">
-                      <CheckCircle className="w-3 h-3" /> Acknowledged
-                    </span>
-                  )}
-                </p>
-              </div>
+      {/* Expandable Details */}
+      <div className={`overflow-hidden transition-all duration-200 ${isExpanded ? 'max-h-64 opacity-100' : 'max-h-0 opacity-0'}`}>
+        <div className="pt-3 border-t border-vega-border/50 space-y-2">
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <span className="text-vega-accent/50">Source</span>
+              <p className="font-mono text-white truncate">{notification.source}</p>
             </div>
-
-            {notification.actions && notification.actions.length > 0 && (
-              <div className="pt-2 border-t border-vega-border/50 flex flex-wrap gap-2">
-                {notification.actions.map((action, i) => (
-                  <button
-                    key={i}
-                    onClick={(e) => { e.stopPropagation(); handleAction(action.action) }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                      action.variant === 'primary' ? 'bg-vega-accent text-vega-bg hover:bg-vega-accent/80' :
-                      action.variant === 'danger' ? 'bg-vega-red/20 text-vega-red hover:bg-vega-red/30' :
-                      'bg-vega-panel border border-vega-border/50 text-vega-accent/60 hover:bg-vega-panel/50'
-                    }`}
-                  >
-                    {action.label}
-                  </button>
-                ))}
-              </div>
+            <div>
+              <span className="text-vega-accent/50">Type</span>
+              <p className="font-medium capitalize">{notification.type}</p>
             </div>
-
-            {Object.keys(notification.metadata || {}).length > 0 && (
-              <details className="group mt-2">
-                <summary className="text-xs text-vega-accent/60 cursor-pointer flex items-center gap-1">
-                  <ChevronDown className="w-3 h-3 transition-transform group-open:rotate-180" />
-                  Metadata
-                </summary>
-                <div className="mt-2 p-3 bg-vega-bg/50 rounded-lg text-xs font-mono text-vega-accent/70">
-                  <pre>{JSON.stringify(notification.metadata, null, 2)}</pre>
-                </div>
-              </details>
-            )}
+            <div>
+              <span className="text-vega-accent/50">Status</span>
+              <p className="flex items-center gap-1">
+                {notification.read ? (
+                  <span className="flex items-center gap-1 text-vega-green text-xs">
+                    <CheckCircle className="w-3 h-3" /> Read
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 text-vega-amber text-xs">
+                    <AlertCircle className="w-3 h-3" /> Unread
+                  </span>
+                )}
+                {notification.acknowledged && (
+                  <span className="flex items-center gap-1 text-vega-green text-xs">
+                    <CheckCircle className="w-3 h-3" /> Acknowledged
+                  </span>
+                )}
+              </p>
+            </div>
           </div>
+
+          {notification.actions && notification.actions.length > 0 && (
+            <div className="pt-2 border-t border-vega-border/50 flex flex-wrap gap-2">
+              {notification.actions.map((action, i) => (
+                <button
+                  key={i}
+                  onClick={(e) => { e.stopPropagation(); onAction(action.action) }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                    action.variant === 'primary' ? 'bg-vega-accent text-vega-bg hover:bg-vega-accent/80' :
+                    action.variant === 'danger' ? 'bg-vega-red/20 text-vega-red hover:bg-vega-red/30' :
+                    'bg-vega-panel border border-vega-border/50 text-vega-accent/60 hover:bg-vega-panel/50'
+                  }`}
+                >
+                  {action.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {Object.keys(notification.metadata || {}).length > 0 && (
+            <details className="group mt-2">
+              <summary className="text-xs text-vega-accent/60 cursor-pointer flex items-center gap-1">
+                <ChevronDown className="w-3 h-3 transition-transform group-open:rotate-180" />
+                Metadata
+              </summary>
+              <div className="mt-2 p-3 bg-vega-bg/50 rounded-lg text-xs font-mono text-vega-accent/70">
+                <pre>{JSON.stringify(notification.metadata, null, 2)}</pre>
+              </div>
+            </details>
+          )}
         </div>
-      )
-    )
+      </div>
+    </div>
   )
 }
-
-// =============================================================================
-// EXPORTS
-// =============================================================================
-
-__all__ = [
-  "NotificationPanel",
-  "Notification",
-  "NotificationStats",
-]

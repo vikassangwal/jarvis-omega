@@ -139,12 +139,9 @@ export function ChatPanel() {
               onKeyDown={handleKeyDown}
               onCompositionStart={handleCompositionStart}
               onCompositionEnd={handleCompositionEnd}
-              placeholder="Message JARVIS... (Enter to send, Shift+Enter for new line)"
               className="flex-1 min-h-[44px] max-h-48 px-4 py-3 bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-xl text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 resize-none text-sm leading-relaxed"
               placeholder="Message JARVIS... (Enter to send, Shift+Enter for new line)"
               disabled={isStreaming}
-              onCompositionStart={handleCompositionStart}
-              onCompositionEnd={handleCompositionEnd}
             />
             <button
               type="submit"

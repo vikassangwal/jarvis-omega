@@ -96,7 +96,7 @@ export function SystemPanel() {
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <span className={Icon} style={{ color }} />
+          {Icon}
           {trend && (
             <span className={`text-xs font-mono ${trend === 'up' ? 'text-vega-green' : trend === 'down' ? 'text-vega-red' : 'text-vega-accent/50'}`}>
               {trend === 'up' ? <TrendingUp className="w-3 h-3" /> : trend === 'down' ? <TrendingDown className="w-3 h-3" /> : null}
@@ -104,7 +104,8 @@ export function SystemPanel() {
           )}
         </div>
       </div>
-    )
+    </div>
+  )
 
   return (
     <div className="flex flex-col h-full glass-panel overflow-hidden">
@@ -199,12 +200,13 @@ export function SystemPanel() {
                       </div>
                     ))}
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           )}
+        </section>
 
-          {/* Memory Section */}
+        {/* Memory Section */}
           <section className="space-y-3">
             <div className="flex items-center justify-between mb-3">
               <h4 className="flex items-center gap-2 text-sm font-medium text-vega-accent">
@@ -267,6 +269,7 @@ export function SystemPanel() {
                 )}
               </div>
             )}
+          </section>
 
           {/* Disk Section */}
           <section className="space-y-3">
@@ -325,8 +328,9 @@ export function SystemPanel() {
                 </div>
               </div>
             )}
+          </section>
 
-            {/* Network Section */}
+          {/* Network Section */}
             <section className="space-y-3">
               <div className="flex items-center justify-between mb-3">
                 <h4 className="flex items-center gap-2 text-sm font-medium text-vega-accent">
@@ -349,13 +353,13 @@ export function SystemPanel() {
                   <div className="grid grid-cols-4 gap-4">
                     <MetricCard
                       label="Download"
-                      value={formatBytes(systemMetrics?.net_bytes_recv || 0)}/s
+                      value={`${formatBytes(systemMetrics?.net_bytes_recv || 0)}/s`}
                       icon={<Wifi className="w-4 h-4" />}
                       color="text-vega-green"
                     />
                     <MetricCard
                       label="Upload"
-                      value={formatBytes(systemMetrics?.net_bytes_sent || 0)}/s
+                      value={`${formatBytes(systemMetrics?.net_bytes_sent || 0)}/s`}
                       icon={<Wifi className="w-4 h-4" />}
                       color="text-vega-accent"
                     />
@@ -390,6 +394,7 @@ export function SystemPanel() {
                             </div>
                           </div>
                         ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -549,16 +554,14 @@ export function SystemPanel() {
                         ))}
                       </tbody>
                     </table>
-                  )}
+                  </div>
                 </div>
               )}
             </section>
-          </div>
         </div>
       </div>
-    </div>
-  )
-}
+    )
+  }
 
 // Helper functions
 function getEmptyMetrics(): SystemMetrics {
@@ -597,14 +600,5 @@ function getUsageColor(percent: number): string {
 }
 
 function getTrend(metric: string): 'up' | 'down' | 'stable' {
-  // Would compare with previous values
   return 'stable'
 }
-
-function getTrend(metric: string): 'up' | 'down' | 'stable' {
-  return 'stable'
-}
-
-__all__ = [
-  "SystemPanel",
-]

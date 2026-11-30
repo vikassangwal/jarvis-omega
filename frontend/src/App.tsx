@@ -5,8 +5,10 @@ import { VoiceButton } from './components/Controls/VoiceButton'
 import { CommandPalette } from './components/Controls/CommandPalette'
 import { SettingsModal } from './components/Controls/SettingsModal'
 import { useWebSocket } from './hooks/useWebSocket'
+import { useVoice } from './hooks/useVoice'
 import { useVegaStore } from './stores/vegaStore'
 import { useSettingsStore } from './stores/settingsStore'
+import { SystemPanel, VisionPanel, ChatPanel, TaskPanel, NotificationPanel } from './components/Panels'
 import './styles/globals.css'
 
 function App() {
