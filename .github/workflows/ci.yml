@@ -153,7 +153,14 @@ jobs:
 
       - name: Build Tauri (Windows)
         run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+          cd src-tauri
+          cargo build --release 2>&1 | Tee-Object -FilePath ../build.log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Cargo build failed!"
+            Get-Content ../build.log -Tail 100 | Out-String | Add-Content $env:GITHUB_STEP_SUMMARY
+            exit 1
+          }
+          cd ..
           npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign || true
 
       - name: List built executables
@@ -170,6 +177,14 @@ jobs:
             src-tauri/target/release/*.exe
             target/release/*.exe
           retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-log
+          path: build.log
+          if-no-files-found: ignore
 
   # =============================================================================
   # BUILD LINUX (AppImage, deb, rpm)
