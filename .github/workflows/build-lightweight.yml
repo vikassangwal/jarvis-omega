@@ -153,8 +153,9 @@ jobs:
       - name: Build Android APK
         run: |
           cd android
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          bash ./gradlew assembleDebug --no-daemon --stacktrace
         working-directory: frontend
 
       - name: Upload lightweight Android
