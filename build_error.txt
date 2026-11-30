@@ -1,0 +1,226 @@
+    Updating crates.io index
+     Locking 513 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding mockall v0.13.1 (available: v0.15.0)
+      Adding reqwest v0.12.28 (available: v0.13.5)
+      Adding sysinfo v0.30.13 (available: v0.40.4)
+      Adding target-lexicon v0.13.5 (available: v0.13.6)
+      Adding thiserror v1.0.69 (available: v2.0.21)
+      Adding winreg v0.52.0 (available: v0.56.0)
+   Compiling jarvis-omega v1.0.0 (D:\a\jarvis-omega\jarvis-omega\src-tauri)
+error[E0432]: unresolved import `auto_start::AutoStartConfig`
+  --> src\lib.rs:12:40
+   |
+12 | pub use auto_start::{AutoStartManager, AutoStartConfig};
+   |                                        ^^^^^^^^^^^^^^^ no `AutoStartConfig` in `auto_start`
+
+error[E0432]: unresolved import `system_tray::SystemTrayManager`
+  --> src\lib.rs:17:35
+   |
+17 | pub use system_tray::{setup_tray, SystemTrayManager};
+   |                                   ^^^^^^^^^^^^^^^^^ no `SystemTrayManager` in `system_tray`
+
+error[E0432]: unresolved import `ollama_manager::OllamaConfig`
+  --> src\lib.rs:13:41
+   |
+13 | pub use ollama_manager::{OllamaManager, OllamaConfig};
+   |                                         ^^^^^^^^^^^^ no `OllamaConfig` in `ollama_manager`
+   |
+   = help: consider importing this struct instead:
+           crate::ollama_sidecar::OllamaConfig
+
+warning: unused import: `std::process::Command`
+ --> src\auto_start.rs:6:5
+  |
+6 | use std::process::Command;
+  |     ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::process::Stdio as StdStdio`
+ --> src\ollama_sidecar.rs:7:5
+  |
+7 | use std::process::Stdio as StdStdio;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::sync::Arc as StdArc`
+  --> src\ollama_sidecar.rs:10:5
+   |
+10 | use std::sync::Arc as StdArc;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::PathBuf`
+  --> src\ollama_sidecar.rs:13:5
+   |
+13 | use std::path::PathBuf;
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::env`
+  --> src\ollama_sidecar.rs:14:5
+   |
+14 | use std::env;
+   |     ^^^^^^^^
+
+warning: unused import: `tauri::Manager`
+  --> src\lib.rs:19:5
+   |
+19 | use tauri::Manager;
+   |     ^^^^^^^^^^^^^^
+
+warning: unused import: `tokio::sync::Mutex as AsyncMutex`
+  --> src\lib.rs:21:5
+   |
+21 | use tokio::sync::Mutex as AsyncMutex;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> src\ollama_sidecar.rs:60:67
+   |
+60 |             port: std::env::var("OLLAMA_PORT").unwrap_or_else(|_| "11434").parse().unwrap_or(11434),
+   |                                                                   ^^^^^^^ expected `String`, found `&str`
+   |
+help: try using a conversion method
+   |
+60 |             port: std::env::var("OLLAMA_PORT").unwrap_or_else(|_| "11434".to_string()).parse().unwrap_or(11434),
+   |                                                                          ++++++++++++
+
+warning: variable does not need to be mutable
+  --> src\ollama_sidecar.rs:83:13
+   |
+83 |         let mut is_running = self.is_running.lock().await;
+   |             ----^^^^^^^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src\ollama_sidecar.rs:116:13
+    |
+116 |         let mut child = TokioCommand::from(cmd)
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+
+error[E0425]: cannot find function `timeout` in this scope
+   --> src\ollama_sidecar.rs:277:15
+    |
+277 |         match timeout(Duration::from_secs(5), client.get(&url).send()).await {
+    |               ^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `timeout` in this scope
+   --> src\ollama_sidecar.rs:321:15
+    |
+321 |         match timeout(Duration::from_secs(5), client.get(&url).send()).await {
+    |               ^^^^^^^ not found in this scope
+
+error[E0599]: no method named `global_cpu_usage` found for reference `&sysinfo::System` in the current scope
+   --> src\system_monitor.rs:140:31
+    |
+140 |         let cpu_percent = sys.global_cpu_usage();
+    |                               ^^^^^^^^^^^^^^^^
+    |
+help: there is a method `global_cpu_info` with a similar name
+    |
+140 -         let cpu_percent = sys.global_cpu_usage();
+140 +         let cpu_percent = sys.global_cpu_info();
+    |
+
+error[E0599]: no method named `to_string_lossy` found for reference `&str` in the current scope
+   --> src\system_monitor.rs:167:35
+    |
+167 |                 name: proc.name().to_string_lossy().to_string(),
+    |                                   ^^^^^^^^^^^^^^^
+    |
+help: there is a method `to_string` with a similar name
+    |
+167 -                 name: proc.name().to_string_lossy().to_string(),
+167 +                 name: proc.name().to_string().to_string(),
+    |
+
+error[E0599]: no method named `to_string_lossy` found for reference `&std::string::String` in the current scope
+   --> src\system_monitor.rs:178:54
+    |
+178 |                 cmdline: proc.cmd().iter().map(|s| s.to_string_lossy().to_string()).collect(),
+    |                                                      ^^^^^^^^^^^^^^^
+    |
+help: there is a method `to_string` with a similar name
+    |
+178 -                 cmdline: proc.cmd().iter().map(|s| s.to_string_lossy().to_string()).collect(),
+178 +                 cmdline: proc.cmd().iter().map(|s| s.to_string().to_string()).collect(),
+    |
+
+error[E0277]: the `?` operator can only be applied to values that implement `Try`
+  --> src\lib.rs:51:59
+   |
+51 |     let ollama_manager = Arc::new(tokio::sync::Mutex::new(OllamaManager::new().await?));
+   |                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `?` operator cannot be applied to type `OllamaManager`
+   |
+help: the nightly-only, unstable trait `Try` is not implemented for `OllamaManager`
+  --> src\ollama_manager.rs:95:1
+   |
+95 | pub struct OllamaManager {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0277]: `SystemMonitor` is not a future
+  --> src\lib.rs:53:80
+   |
+53 |     let system_monitor = Arc::new(tokio::sync::Mutex::new(SystemMonitor::new().await?));
+   |                                                           -------------------- ^^^^^ `SystemMonitor` is not a future
+   |                                                           |
+   |                                                           this call returns `SystemMonitor`
+   |
+help: the trait `futures_util::Future` is not implemented for `SystemMonitor`
+  --> src\system_monitor.rs:75:1
+   |
+75 | pub struct SystemMonitor {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: SystemMonitor must be a future or must implement `IntoFuture` to be awaited
+   = note: required for `SystemMonitor` to implement `std::future::IntoFuture`
+help: remove the `.await`
+   |
+53 -     let system_monitor = Arc::new(tokio::sync::Mutex::new(SystemMonitor::new().await?));
+53 +     let system_monitor = Arc::new(tokio::sync::Mutex::new(SystemMonitor::new()?));
+   |
+
+error[E0277]: async commands that contain references as inputs must return a `Result`
+  --> src\commands.rs:67:35
+   |
+67 | pub async fn greet(name: &str) -> String {
+   |                                   ^^^^^^ the trait `commands::_::AsyncCommandMustReturnResult` is not implemented for `std::string::String`
+   |
+help: the trait `commands::_::AsyncCommandMustReturnResult` is implemented for `Result<A, B>`
+  --> src\commands.rs:67:35
+   |
+67 | pub async fn greet(name: &str) -> String {
+   |                                   ^^^^^^
+   = note: required for the cast from `&std::string::String` to `&dyn commands::_::AsyncCommandMustReturnResult`
+
+error[E0277]: the trait bound `AutoStartManager: Clone` is not satisfied
+  --> src\lib.rs:29:5
+   |
+23 | #[derive(Clone)]
+   |          ----- in this derive macro expansion
+...
+29 |     pub auto_start: AutoStartManager,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Clone` is not implemented for `AutoStartManager`
+   |
+help: consider annotating `AutoStartManager` with `#[derive(Clone)]`
+  --> src\auto_start.rs:12:1
+   |
+12 + #[derive(Clone)]
+13 | pub struct AutoStartManager {
+   |
+
+warning: variable does not need to be mutable
+   --> src\ollama_sidecar.rs:427:19
+    |
+427 |         if let Ok(mut running) = self.is_running.try_lock() {
+    |                   ----^^^^^^^
+    |                   |
+    |                   help: remove this `mut`
+
+Some errors have detailed explanations: E0277, E0308, E0425, E0432, E0599.
+For more information about an error, try `rustc --explain E0277`.
+warning: `jarvis-omega` (lib) generated 10 warnings
+error: could not compile `jarvis-omega` (lib) due to 13 previous errors; 10 warnings emitted
