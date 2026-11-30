@@ -149,10 +149,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Build Tauri (Windows)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches
+        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -216,10 +216,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Build Tauri (Linux)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches
+        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -267,10 +267,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Build Tauri (macOS)
-        run: npx --prefix frontend tauri build --ignore-version-mismatches
+        run: npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
