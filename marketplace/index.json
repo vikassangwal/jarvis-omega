@@ -1,27 +1,7 @@
 {
   "version": "1.0.0",
-  "updated": "2026-01-15T00:00:00Z",
+  "updated": "2026-12-01T21:28:13+05:30",
   "plugins": [
-    {
-      "name": "slack-notifications",
-      "display_name": "Slack Notifications",
-      "description": "Send formatted notifications to Slack channels on task completion, errors, and custom events",
-      "version": "1.0.0",
-      "author": "JARVIS-OMEGA Team",
-      "license": "MIT",
-      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
-      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
-      "categories": ["notifications", "communication"],
-      "keywords": ["slack", "notifications", "webhook", "alerts"],
-      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/slack-notifications/manifest.json",
-      "downloads": 0,
-      "rating": 0,
-      "verified": true,
-      "compatibility": {
-        "min_version": "1.0.0",
-        "max_version": "2.0.0"
-      }
-    },
     {
       "name": "github-integration",
       "display_name": "GitHub Integration",
@@ -31,8 +11,17 @@
       "license": "MIT",
       "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/github-integration",
       "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/github-integration",
-      "categories": ["development", "git"],
-      "keywords": ["github", "issues", "pr", "releases", "projects"],
+      "categories": [
+        "development",
+        "git"
+      ],
+      "keywords": [
+        "github",
+        "issues",
+        "pr",
+        "releases",
+        "projects"
+      ],
       "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/github-integration/manifest.json",
       "downloads": 0,
       "rating": 0,
@@ -51,8 +40,17 @@
       "license": "MIT",
       "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/notion-sync",
       "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/notion-sync",
-      "categories": ["productivity", "sync"],
-      "keywords": ["notion", "database", "sync", "tasks", "docs"],
+      "categories": [
+        "productivity",
+        "sync"
+      ],
+      "keywords": [
+        "notion",
+        "database",
+        "sync",
+        "tasks",
+        "docs"
+      ],
       "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/notion-sync/manifest.json",
       "downloads": 0,
       "rating": 0,
@@ -71,8 +69,17 @@
       "license": "MIT",
       "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/jira-integration",
       "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/jira-integration",
-      "categories": ["project-management", "agile"],
-      "keywords": ["jira", "atlassian", "sprint", "epic", "board"],
+      "categories": [
+        "project-management",
+        "agile"
+      ],
+      "keywords": [
+        "jira",
+        "atlassian",
+        "sprint",
+        "epic",
+        "board"
+      ],
       "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/jira-integration/manifest.json",
       "downloads": 0,
       "rating": 0,
@@ -91,9 +98,48 @@
       "license": "MIT",
       "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/docker-manager",
       "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/docker-manager",
-      "categories": ["devops", "infrastructure"],
-      "keywords": ["docker", "containers", "compose", "images", "volumes"],
+      "categories": [
+        "devops",
+        "infrastructure"
+      ],
+      "keywords": [
+        "docker",
+        "containers",
+        "compose",
+        "images",
+        "volumes"
+      ],
       "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/docker-manager/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    },
+    {
+      "name": "slack-notifications",
+      "display_name": "slack-notifications",
+      "description": "Send structured Slack alerts, channel messages, and task digests via incoming webhooks or Bot API",
+      "version": "1.0.0",
+      "author": "JARVIS OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
+      "categories": [
+        "communication",
+        "notifications",
+        "integration"
+      ],
+      "keywords": [
+        "slack",
+        "notifications",
+        "alerts",
+        "webhook",
+        "messaging"
+      ],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/slack-notifications/manifest.json",
       "downloads": 0,
       "rating": 0,
       "verified": true,
