@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html as html_lib
 import json
 import logging
 import re
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -22,6 +24,11 @@ try:
     import aiohttp
 except ImportError:
     aiohttp = None  # type: ignore[assignment]
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None  # type: ignore[assignment]
 
 from agents.base_agent import BaseAgent, AgentConfig, AgentContext
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -366,7 +373,7 @@ Output Format:
         results.extend(ddg_results)
 
         # Try Brave Search if API key available
-        brave_key = get_settings().get("brave_api_key") if hasattr(get_settings(), 'brave_api_key') else None
+        brave_key = getattr(get_settings(), "brave_api_key", None)
         if brave_key:
             brave_results = await self._search_brave(query, max_results, brave_key)
             results.extend(brave_results)
@@ -379,6 +386,21 @@ Output Format:
 
         return results[:max_results]
 
+    @staticmethod
+    def _strip_html_tags(raw_html: str) -> str:
+        """Strip HTML scripts, styles, and tags with entity unescaping fallback."""
+        cleaned = re.sub(
+            r"<(script|style|noscript|nav|footer|header|aside)\b[^>]*>.*?</\1>",
+            " ",
+            raw_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        cleaned = re.sub(r"<br\s*/?>|</(?:p|div|li|tr|h[1-6])>", "\n", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = html_lib.unescape(cleaned)
+        lines = [re.sub(r"\s+", " ", line).strip() for line in cleaned.splitlines()]
+        return "\n".join(line for line in lines if line)
+
     async def _search_duckduckgo(self, query: str, max_results: int) -> list[SearchResult]:
         """Search DuckDuckGo via HTML."""
         if not self._session:
@@ -389,25 +411,38 @@ Output Format:
             headers = {"User-Agent": "Mozilla/5.0 (compatible; VEGA/1.0)"}
 
             async with self._session.get(url, headers=headers) as resp:
-                html = await resp.text()
-
-            soup = BeautifulSoup(html, "html.parser")
+                page_html = await resp.text()
 
             results = []
-            for result in soup.select('.result__body')[:max_results]:
-                title_el = result.select_one('.result__title')
-                snippet_el = result.select_one('.result__snippet')
-                url_el = result.select_one('.result__url')
+            if BeautifulSoup is not None:
+                soup = BeautifulSoup(page_html, "html.parser")
+                for result in soup.select(".result__body")[:max_results]:
+                    title_el = result.select_one(".result__title")
+                    snippet_el = result.select_one(".result__snippet")
+                    url_el = result.select_one(".result__url")
 
-                if title_el:
-                    title = title_el.get_text(strip=True)
-                    snippet = snippet_el.get_text(strip=True) if snippet_el else ""
-                    url = url_el.get_text(strip=True) if url_el else ""
+                    if title_el:
+                        title = title_el.get_text(strip=True)
+                        snippet = snippet_el.get_text(strip=True) if snippet_el else ""
+                        res_url = url_el.get_text(strip=True) if url_el else ""
 
+                        results.append(SearchResult(
+                            title=title,
+                            url=res_url,
+                            snippet=snippet,
+                            source="duckduckgo",
+                            relevance_score=0.8,
+                        ))
+            else:
+                link_pattern = re.compile(
+                    r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                    re.IGNORECASE | re.DOTALL,
+                )
+                for href, raw_title in link_pattern.findall(page_html)[:max_results]:
                     results.append(SearchResult(
-                        title=title,
-                        url=url,
-                        snippet=snippet,
+                        title=self._strip_html_tags(raw_title),
+                        url=html_lib.unescape(href),
+                        snippet="",
                         source="duckduckgo",
                         relevance_score=0.8,
                     ))
@@ -452,35 +487,39 @@ Output Format:
     # CONTENT FETCHING & ANALYSIS
     # -------------------------------------------------------------------------
 
-    async def _fetch_page(self, url: str) -> str | None:
-        """Fetch and extract main content from URL."""
-        if not self._session:
+    async def _fetch_raw_html(self, url: str) -> str | None:
+        """Fetch raw HTML from URL."""
+        if not url or not self._session:
             return None
 
         try:
             async with self._session.get(url, timeout=15) as resp:
                 if resp.status != 200:
                     return None
-                html = await resp.text()
-
-            # Extract main content
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, 'html.parser')
-
-            # Remove script/style
-            for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'aside', 'noscript']):
-                tag.decompose()
-
-            # Get text
-            text = soup.get_text(separator='\n', strip=True)
-
-            # Clean up
-            lines = [line.strip() for line in text.split('\n') if line.strip()]
-            return '\n'.join(lines[:500])  # Limit length
-
+                return await resp.text()
         except Exception as e:
             logger.error(f"Fetch page error for {url}: {e}")
             return None
+
+    def _extract_text_from_html(self, raw_html: str) -> str:
+        """Extract clean readable text from HTML with BeautifulSoup or regex fallback."""
+        if BeautifulSoup is not None:
+            soup = BeautifulSoup(raw_html, "html.parser")
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
+                tag.decompose()
+            text = soup.get_text(separator="\n", strip=True)
+        else:
+            text = self._strip_html_tags(raw_html)
+
+        lines = [line.strip() for line in text.split("\n") if line.strip()]
+        return "\n".join(lines[:500])
+
+    async def _fetch_page(self, url: str) -> str | None:
+        """Fetch and extract main content from URL."""
+        raw_html = await self._fetch_raw_html(url)
+        if raw_html is None:
+            return None
+        return self._extract_text_from_html(raw_html)
 
     async def _fetch_documents(self, results: list[SearchResult]) -> list[Document]:
         """Fetch full content for search results."""
@@ -734,16 +773,82 @@ Return as JSON list of strings."""
         content = await self._fetch_page(url)
         return {"url": url, "content": content, "success": content is not None}
 
+    def _select_html_fallback(self, raw_html: str, selector: str) -> list[str]:
+        """Extract text for basic CSS selectors (tag, .class, tag.class, #id, tag#id) without bs4."""
+        sel = selector.strip()
+        m_id = re.fullmatch(r"([a-zA-Z][a-zA-Z0-9]*)?#([a-zA-Z0-9_-]+)", sel)
+        if m_id:
+            tag = m_id.group(1) or r"[a-zA-Z][a-zA-Z0-9]*"
+            elem_id = re.escape(m_id.group(2))
+            pat = re.compile(
+                rf"<({tag})\b[^>]*\bid\s*=\s*['\"]{elem_id}['\"][^>]*>(.*?)</\1>",
+                re.IGNORECASE | re.DOTALL,
+            )
+            return [t for t in (self._strip_html_tags(g[1]) for g in pat.findall(raw_html)) if t]
+
+        m_cls = re.fullmatch(r"([a-zA-Z][a-zA-Z0-9]*)?\.([a-zA-Z0-9_-]+)", sel)
+        if m_cls:
+            tag = m_cls.group(1) or r"[a-zA-Z][a-zA-Z0-9]*"
+            cls_name = re.escape(m_cls.group(2))
+            pat = re.compile(
+                rf"<({tag})\b[^>]*\bclass\s*=\s*['\"][^'\"]*\b{cls_name}\b[^'\"]*['\"][^>]*>(.*?)</\1>",
+                re.IGNORECASE | re.DOTALL,
+            )
+            return [t for t in (self._strip_html_tags(g[1]) for g in pat.findall(raw_html)) if t]
+
+        if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*", sel):
+            pat = re.compile(rf"<{sel}\b[^>]*>(.*?)</{sel}>", re.IGNORECASE | re.DOTALL)
+            return [t for t in (self._strip_html_tags(m) for m in pat.findall(raw_html)) if t]
+
+        return []
+
     async def _tool_extract_content(self, params: dict) -> dict:
         url = params.get("url", "")
-        selector = params.get("selector", "")
+        selector = (params.get("selector") or "").strip()
 
-        content = await self._fetch_page(url)
-        if not content:
+        if not url:
+            return {"success": False, "error": "URL required"}
+
+        raw_html = await self._fetch_raw_html(url)
+        if raw_html is None:
+            if not selector:
+                content = await self._fetch_page(url)
+                if content:
+                    return {"success": True, "url": url, "content": content}
             return {"success": False, "error": "Failed to fetch"}
 
-        # If selector provided, would parse with BeautifulSoup
-        return {"success": True, "content": content}
+        if selector:
+            if BeautifulSoup is not None:
+                try:
+                    soup = BeautifulSoup(raw_html, "html.parser")
+                    elements = soup.select(selector)
+                    matches = [el.get_text(separator=" ", strip=True) for el in elements if el.get_text(strip=True)]
+                    return {
+                        "success": True,
+                        "url": url,
+                        "selector": selector,
+                        "matches": matches,
+                        "content": "\n".join(matches),
+                        "count": len(matches),
+                    }
+                except Exception as e:
+                    return {"success": False, "error": f"Invalid selector '{selector}': {e}"}
+
+            matches = self._select_html_fallback(raw_html, selector)
+            if matches or re.fullmatch(r"(?:[a-zA-Z][a-zA-Z0-9]*)?(?:[.#][a-zA-Z0-9_-]+)|[a-zA-Z][a-zA-Z0-9]*", selector):
+                return {
+                    "success": True,
+                    "url": url,
+                    "selector": selector,
+                    "matches": matches,
+                    "content": "\n".join(matches),
+                    "count": len(matches),
+                }
+
+            fallback_text = self._extract_text_from_html(raw_html)
+            return {"success": True, "url": url, "selector": selector, "matches": [fallback_text] if fallback_text else [], "content": fallback_text}
+
+        return {"success": True, "url": url, "content": self._extract_text_from_html(raw_html)}
 
     async def _tool_analyze_document(self, params: dict) -> dict:
         content = params.get("content", "")
@@ -845,12 +950,85 @@ Explanation with citations."""
             "confidence": report.confidence,
         }
 
+    def _format_citation(self, idx: int, src: Any, style: str, access_date: str) -> str:
+        """Format a single citation entry in APA, MLA, IEEE, or BibTeX style."""
+        if isinstance(src, SearchResult):
+            data = {"title": src.title, "url": src.url, "source": src.source}
+        elif isinstance(src, dict):
+            data = src
+        else:
+            text = str(src)
+            data = {"title": text, "url": text if text.startswith(("http://", "https://")) else ""}
+
+        title = str(data.get("title") or "Untitled").strip()
+        url = str(data.get("url") or data.get("link") or "").strip()
+        raw_author = data.get("author") or data.get("authors") or data.get("publisher") or data.get("source") or "Unknown Author"
+        if isinstance(raw_author, list):
+            author = ", ".join(str(a).strip() for a in raw_author if str(a).strip()) or "Unknown Author"
+        else:
+            author = str(raw_author).strip() or "Unknown Author"
+        publisher = str(data.get("publisher") or data.get("site") or data.get("source") or "").strip()
+
+        raw_year = str(data.get("year") or data.get("date") or data.get("published") or "").strip()
+        year_match = re.search(r"\b(19|20)\d{2}\b", raw_year)
+        year = year_match.group(0) if year_match else (raw_year if raw_year else "n.d.")
+
+        if style == "apa":
+            pub_part = f" {publisher}." if publisher and publisher != author else ""
+            url_part = f" Retrieved {access_date}, from {url}" if url else ""
+            return f"{author} ({year}). {title}.{pub_part}{url_part}"
+
+        if style == "mla":
+            pub_part = f" {publisher}," if publisher and publisher != author else ""
+            url_part = f", {url}" if url else ""
+            return f'{author}. "{title}."{pub_part} {year}{url_part}. Accessed {access_date}.'
+
+        if style == "ieee":
+            pub_part = f" {publisher}," if publisher and publisher != author else ""
+            url_part = f" [Online]. Available: {url}" if url else ""
+            return f'[{idx}] {author}, "{title},"{pub_part} {year}.{url_part}'
+
+        # bibtex
+        bib_year = year if year != "n.d." else str(datetime.now().year)
+        author_slug = re.sub(r"[^a-zA-Z0-9]", "", author.split()[0].lower()) or "ref"
+        cite_key = f"{author_slug}{bib_year}_{idx}"
+        fields = [
+            f"  author = {{{author}}}",
+            f"  title = {{{title}}}",
+            f"  year = {{{bib_year}}}",
+        ]
+        if publisher:
+            fields.append(f"  publisher = {{{publisher}}}")
+        if url:
+            fields.append(f"  howpublished = {{\\url{{{url}}}}}")
+        fields.append(f"  note = {{Accessed: {access_date}}}")
+        return f"@misc{{{cite_key},\n" + ",\n".join(fields) + "\n}"
+
     async def _tool_cite_sources(self, params: dict) -> dict:
         sources = params.get("sources", [])
-        style = params.get("style", "apa")
+        style = (params.get("style") or "apa").strip().lower()
+        supported_styles = {"apa", "mla", "ieee", "bibtex"}
 
-        # Would format citations
-        return {"formatted": "Citation formatting not fully implemented", "style": style}
+        if style not in supported_styles:
+            return {
+                "success": False,
+                "error": f"Unsupported citation style '{style}'. Supported: {', '.join(sorted(supported_styles))}",
+                "style": style,
+            }
+
+        access_date = datetime.now().strftime("%Y-%m-%d")
+        citations = [
+            self._format_citation(idx, src, style, access_date)
+            for idx, src in enumerate(sources, 1)
+        ]
+        separator = "\n\n" if style == "bibtex" else "\n"
+        return {
+            "success": True,
+            "style": style,
+            "citations": citations,
+            "formatted": separator.join(citations),
+            "count": len(citations),
+        }
 
     # -------------------------------------------------------------------------
     # EXPORTS

@@ -1,11 +1,84 @@
 /*
 JARVIS OMEGA - Voice Hook
 =========================
-Custom hook for voice interaction management (STT, TTS, wake word).
+Custom hook for voice interaction management (STT, TTS, mic RMS metering).
 */
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useEffect, useCallback, useRef } from 'react'
 import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
+import { getVoiceApi } from '@/services/voiceApi'
+
+interface SpeechRecognitionResultItem {
+  transcript: string
+  confidence: number
+}
+
+interface SpeechRecognitionResultEntry {
+  isFinal: boolean
+  length: number
+  [index: number]: SpeechRecognitionResultItem
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  results: {
+    length: number
+    [index: number]: SpeechRecognitionResultEntry
+  }
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string
+  message?: string
+}
+
+interface SpeechRecognitionLike extends EventTarget {
+  lang: string
+  continuous: boolean
+  interimResults: boolean
+  maxAlternatives: number
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+  abort: () => void
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor
+    webkitSpeechRecognition?: SpeechRecognitionCtor
+  }
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null
+}
+
+function normalizeRecognitionLang(lang?: string): string {
+  if (!lang) return 'en-US'
+  if (lang.includes('-')) return lang
+  const map: Record<string, string> = {
+    en: 'en-US',
+    hi: 'hi-IN',
+    es: 'es-ES',
+    fr: 'fr-FR',
+    de: 'de-DE',
+    ja: 'ja-JP',
+    zh: 'zh-CN',
+  }
+  return map[lang.toLowerCase()] || lang
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
 
 interface UseVoiceReturn {
   isListening: boolean
@@ -20,53 +93,67 @@ interface UseVoiceReturn {
 }
 
 export function useVoice(): UseVoiceReturn {
-  const { isListening, isSpeaking, isProcessing, voiceVolume, setListening, setSpeaking, setVoiceVolume } = useVegaStore(
-    (state) => ({ isListening: state.isListening, isSpeaking: state.isSpeaking, isProcessing: state.isProcessing, voiceVolume: state.voiceVolume, setListening: state.setListening, setSpeaking: state.setSpeaking, setVoiceVolume: state.setVoiceVolume })
-  )
+  const {
+    isListening,
+    isSpeaking,
+    isProcessing,
+    voiceVolume,
+    setListening,
+    setSpeaking,
+    setProcessing,
+    setVoiceVolume,
+  } = useVegaStore((state) => ({
+    isListening: state.isListening,
+    isSpeaking: state.isSpeaking,
+    isProcessing: state.isProcessing,
+    voiceVolume: state.voiceVolume,
+    setListening: state.setListening,
+    setSpeaking: state.setSpeaking,
+    setProcessing: state.setProcessing,
+    setVoiceVolume: state.setVoiceVolume,
+  }))
   const { settings } = useSettingsStore()
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const mediaStreamRef = useRef<MediaStream | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const streamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
-  const processorRef = useRef<ScriptProcessorNode | null>(null)
+  const analyserRef = useRef<AnalyserNode | null>(null)
+  const meterRafRef = useRef<number | null>(null)
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const currentAudioRef = useRef<HTMLAudioElement | null>(null)
+  const currentAudioUrlRef = useRef<string | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const silenceThresholdRef = useRef(0.01)
-  const silenceDurationRef = useRef(1500) // ms
+  const silenceThresholdRef = useRef(0.015)
+  const silenceDurationRef = useRef(1800)
+  const transcriptDispatchedRef = useRef(false)
+  const recognitionErroredRef = useRef(false)
   const isListeningRef = useRef(isListening)
   isListeningRef.current = isListening
-  const [isSupported, setIsSupported] = useState(false)
-  const isSupportedRef = useRef(false)
 
-  // Check browser support
-  useEffect(() => {
-    const supported = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
-    isSupportedRef.current = supported
-    setIsSupported(supported)
-  }, [])
-
-  // Initialize audio context
   const initAudioContext = useCallback(() => {
     if (!audioContextRef.current) {
-      audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)()
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      audioContextRef.current = new AudioCtx()
+    }
+    if (audioContextRef.current.state === 'suspended') {
+      void audioContextRef.current.resume().catch(() => {})
     }
     return audioContextRef.current
   }, [])
 
-  const stopListening = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop()
-    }
+  const dispatchTranscript = useCallback((text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    transcriptDispatchedRef.current = true
+    window.dispatchEvent(new CustomEvent('jarvis:voice-transcript', { detail: { text: trimmed } }))
+  }, [])
 
-    if (processorRef.current) {
-      processorRef.current.onaudioprocess = null
-      processorRef.current.disconnect()
-      processorRef.current = null
-    }
-    if (streamSourceRef.current) {
-      streamSourceRef.current.disconnect()
-      streamSourceRef.current = null
+  const stopListening = useCallback(() => {
+    if (meterRafRef.current !== null) {
+      cancelAnimationFrame(meterRafRef.current)
+      meterRafRef.current = null
     }
 
     if (silenceTimerRef.current) {
@@ -74,167 +161,353 @@ export function useVoice(): UseVoiceReturn {
       silenceTimerRef.current = null
     }
 
-    if (mediaRecorderRef.current?.stream) {
-      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop())
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current
+      recognitionRef.current = null
+      rec.onresult = null
+      rec.onerror = null
+      rec.onend = null
+      try {
+        rec.stop()
+      } catch {
+        // Ignore already-stopped recognition
+      }
     }
 
-    setListening(false)
-  }, [setListening])
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop()
+      } catch {
+        // Ignore already-stopped recorder
+      }
+    }
 
-  // Start listening
+    if (analyserRef.current) {
+      analyserRef.current.disconnect()
+      analyserRef.current = null
+    }
+
+    if (streamSourceRef.current) {
+      streamSourceRef.current.disconnect()
+      streamSourceRef.current = null
+    }
+
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop())
+      mediaStreamRef.current = null
+    }
+
+    setVoiceVolume(0)
+    setListening(false)
+  }, [setListening, setVoiceVolume])
+
   const startListening = useCallback(async () => {
-    if (isListeningRef.current || !isSupportedRef.current) return
+    if (isListeningRef.current) return
+
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor()
+    const hasMediaCapture = Boolean(
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function'
+    )
+
+    if (!SpeechRecognitionCtor && !hasMediaCapture) {
+      useVegaStore.getState().addNotification({
+        type: 'warning',
+        title: 'Voice Input Unavailable',
+        message: 'Speech recognition and microphone capture are not supported in this browser.',
+      })
+      return
+    }
+
+    transcriptDispatchedRef.current = false
+    recognitionErroredRef.current = false
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          sampleRate: 16000,
-          channelCount: 1,
-        }
-      })
+      // 1. Set up microphone stream + AnalyserNode for RMS volume metering & fallback recording
+      if (hasMediaCapture) {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        })
+        mediaStreamRef.current = stream
 
-      const audioContext = initAudioContext()
-      const source = audioContext.createMediaStreamSource(stream)
-      const processor = audioContext.createScriptProcessor(4096, 1, 1)
-      streamSourceRef.current = source
-      processorRef.current = processor
+        const audioContext = initAudioContext()
+        const source = audioContext.createMediaStreamSource(stream)
+        const analyser = audioContext.createAnalyser()
+        analyser.fftSize = 512
+        analyser.smoothingTimeConstant = 0.8
+        source.connect(analyser)
 
-      // Silence detection
-      processor.onaudioprocess = (e) => {
-        const inputData = e.inputBuffer.getChannelData(0)
-        let sum = 0
-        for (let i = 0; i < inputData.length; i++) {
-          sum += inputData[i] * inputData[i]
-        }
-        const rms = Math.sqrt(sum / inputData.length)
+        streamSourceRef.current = source
+        analyserRef.current = analyser
 
-        if (rms > silenceThresholdRef.current) {
-          if (silenceTimerRef.current) {
-            clearTimeout(silenceTimerRef.current)
-            silenceTimerRef.current = null
+        const timeData = new Uint8Array(analyser.fftSize)
+        const updateMeter = () => {
+          if (!analyserRef.current) return
+          analyserRef.current.getByteTimeDomainData(timeData)
+          let sum = 0
+          for (let i = 0; i < timeData.length; i++) {
+            const sample = (timeData[i] - 128) / 128
+            sum += sample * sample
           }
-        } else if (!silenceTimerRef.current) {
-          silenceTimerRef.current = setTimeout(() => {
+          const rms = Math.sqrt(sum / timeData.length)
+          setVoiceVolume(Math.min(1, rms * 4))
+
+          if (rms > silenceThresholdRef.current) {
+            if (silenceTimerRef.current) {
+              clearTimeout(silenceTimerRef.current)
+              silenceTimerRef.current = null
+            }
+          } else if (!silenceTimerRef.current) {
+            silenceTimerRef.current = setTimeout(() => {
+              stopListening()
+            }, silenceDurationRef.current)
+          }
+
+          meterRafRef.current = requestAnimationFrame(updateMeter)
+        }
+        meterRafRef.current = requestAnimationFrame(updateMeter)
+
+        // Record audio so we can fall back to POST /api/voice/transcribe if browser STT is unavailable or fails
+        if (typeof MediaRecorder !== 'undefined') {
+          const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : MediaRecorder.isTypeSupported('audio/webm')
+              ? 'audio/webm'
+              : ''
+          const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
+          mediaRecorderRef.current = recorder
+          audioChunksRef.current = []
+
+          recorder.ondataavailable = (event) => {
+            if (event.data.size > 0) {
+              audioChunksRef.current.push(event.data)
+            }
+          }
+
+          recorder.onstop = async () => {
+            const chunks = audioChunksRef.current
+            audioChunksRef.current = []
+            if (transcriptDispatchedRef.current || chunks.length === 0) return
+
+            // Only send to backend STT when browser SpeechRecognition is unavailable or failed
+            if (SpeechRecognitionCtor && !recognitionErroredRef.current) return
+
+            const blob = new Blob(chunks, { type: mimeType || 'audio/webm' })
+            if (blob.size === 0) return
+
+            setProcessing(true)
+            try {
+              const buffer = await blob.arrayBuffer()
+              const audioBase64 = arrayBufferToBase64(buffer)
+              const result = await getVoiceApi().transcribe({
+                audio_base64: audioBase64,
+                mime_type: blob.type || 'audio/webm',
+                language: settings.language || 'en',
+              })
+
+              if (result.ok && result.text?.trim()) {
+                dispatchTranscript(result.text)
+              } else {
+                useVegaStore.getState().addNotification({
+                  type: 'warning',
+                  title: 'Speech Recognition Unavailable',
+                  message:
+                    result.error ||
+                    'Could not transcribe voice input. Please use Chrome/Edge or configure backend STT.',
+                })
+              }
+            } catch (err) {
+              useVegaStore.getState().addNotification({
+                type: 'warning',
+                title: 'Speech Transcription Failed',
+                message: err instanceof Error ? err.message : 'Unable to reach voice transcription endpoint.',
+              })
+            } finally {
+              setProcessing(false)
+            }
+          }
+
+          recorder.start(150)
+        }
+      }
+
+      // 2. Start browser Web Speech API when available
+      if (SpeechRecognitionCtor) {
+        const recognition = new SpeechRecognitionCtor()
+        recognition.lang = normalizeRecognitionLang(settings.language)
+        recognition.continuous = true
+        recognition.interimResults = false
+        recognition.maxAlternatives = 1
+
+        recognition.onresult = (event) => {
+          const transcripts: string[] = []
+          for (let i = 0; i < event.results.length; i++) {
+            const entry = event.results[i]
+            if (entry.isFinal && entry[0]?.transcript) {
+              transcripts.push(entry[0].transcript)
+            }
+          }
+          const combined = transcripts.join(' ').trim()
+          if (combined) {
+            dispatchTranscript(combined)
             stopListening()
-          }, silenceDurationRef.current)
+          }
         }
-      }
 
-      source.connect(processor)
-      processor.connect(audioContext.destination)
-
-      // Also record for STT using supported MIME type
-      const mimeType = typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : undefined
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
-      mediaRecorderRef.current = recorder
-      audioChunksRef.current = []
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          audioChunksRef.current.push(e.data)
+        recognition.onerror = (event) => {
+          if (event.error !== 'aborted') {
+            recognitionErroredRef.current = true
+            console.warn('[Voice] SpeechRecognition error:', event.error)
+          }
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            if (!mediaRecorderRef.current) {
+              useVegaStore.getState().addNotification({
+                type: 'warning',
+                title: 'Speech Recognition Blocked',
+                message: `Browser speech recognition error: ${event.error}`,
+              })
+            }
+          }
         }
+
+        recognition.onend = () => {
+          if (recognitionRef.current === recognition && isListeningRef.current) {
+            stopListening()
+          }
+        }
+
+        recognitionRef.current = recognition
+        recognition.start()
       }
 
-      recorder.onstop = async () => {
-        const _blob = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' })
-        void _blob
-      }
-
-      recorder.start(100)
       setListening(true)
     } catch (error) {
       console.error('[Voice] Failed to start listening:', error)
-    }
-  }, [initAudioContext, setListening, stopListening])
-
-  // Speak text using TTS
-  const speak = useCallback(async (text: string, _options?: { emotion?: string; priority?: number }) => {
-    if (!text.trim()) return
-
-    setSpeaking(true)
-    const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
-    const ttsUrl = isTauri ? 'http://127.0.0.1:8080/api/voice/synthesize' : '/api/voice/synthesize'
-
-    try {
-      const response = await fetch(ttsUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          voice: settings.voiceId || 'en-US-AriaNeural',
-          speed: settings.voiceSpeed,
-        }),
+      stopListening()
+      useVegaStore.getState().addNotification({
+        type: 'error',
+        title: 'Microphone Access Failed',
+        message: error instanceof Error ? error.message : 'Unable to access microphone.',
       })
-
-      if (!response.ok) throw new Error('TTS request failed')
-
-      const data = await response.json()
-      if (!data.audio_base64) throw new Error('No audio returned')
-      const binary = atob(data.audio_base64)
-      const bytes = new Uint8Array(binary.length)
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-      const audioBlob = new Blob([bytes], { type: 'audio/mp3' })
-      const audioUrl = URL.createObjectURL(audioBlob)
-      const audio = new Audio(audioUrl)
-      currentAudioRef.current = audio
-      audio.volume = settings.voiceVolume
-
-      audio.onended = () => {
-        URL.revokeObjectURL(audioUrl)
-        if (currentAudioRef.current === audio) currentAudioRef.current = null
-        setSpeaking(false)
-      }
-
-      audio.onerror = () => {
-        URL.revokeObjectURL(audioUrl)
-        if (currentAudioRef.current === audio) currentAudioRef.current = null
-        setSpeaking(false)
-      }
-
-      await audio.play()
-    } catch (error) {
-      console.error('[Voice] Speech synthesis failed:', error)
-
-      // Fallback to browser SpeechSynthesis
-      if ('speechSynthesis' in window) {
-        const utterance = new SpeechSynthesisUtterance(text)
-        utterance.rate = settings.voiceSpeed || 1.0
-        utterance.pitch = 1 + (settings.voicePitch || 0) / 10
-        utterance.volume = settings.voiceVolume
-        utterance.onend = () => setSpeaking(false)
-        utterance.onerror = () => setSpeaking(false)
-        speechSynthesis.speak(utterance)
-      } else {
-        setSpeaking(false)
-      }
     }
-  }, [settings, setSpeaking])
+  }, [dispatchTranscript, initAudioContext, setListening, setProcessing, setVoiceVolume, settings.language, stopListening])
 
   const cancelSpeech = useCallback(() => {
     if (currentAudioRef.current) {
       currentAudioRef.current.pause()
       currentAudioRef.current = null
     }
-    if ('speechSynthesis' in window) {
-      speechSynthesis.cancel()
+    if (currentAudioUrlRef.current) {
+      URL.revokeObjectURL(currentAudioUrlRef.current)
+      currentAudioUrlRef.current = null
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
     }
     setSpeaking(false)
   }, [setSpeaking])
 
-  const setVolume = useCallback((volume: number) => {
-    setVoiceVolume(Math.max(0, Math.min(1, volume)))
-  }, [setVoiceVolume])
+  const speakWithBrowserFallback = useCallback(
+    (text: string) => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+        const utterance = new SpeechSynthesisUtterance(text)
+        utterance.lang = normalizeRecognitionLang(settings.language)
+        utterance.rate = settings.voiceSpeed || 1.0
+        utterance.pitch = Math.max(0.5, Math.min(2, 1 + (settings.voicePitch || 0) / 10))
+        utterance.volume = Math.max(0, Math.min(1, settings.voiceVolume ?? 1))
+        utterance.onend = () => setSpeaking(false)
+        utterance.onerror = () => setSpeaking(false)
+        window.speechSynthesis.speak(utterance)
+      } else {
+        setSpeaking(false)
+      }
+    },
+    [setSpeaking, settings.language, settings.voicePitch, settings.voiceSpeed, settings.voiceVolume]
+  )
 
-  // Cleanup on unmount
+  const speak = useCallback(
+    async (text: string, _options?: { emotion?: string; priority?: number }) => {
+      if (!text.trim()) return
+
+      cancelSpeech()
+      setSpeaking(true)
+
+      try {
+        const data = await getVoiceApi().synthesize({
+          text,
+          language: settings.language || 'en',
+          voice: settings.voiceId || 'en-US-AriaNeural',
+          speed: settings.voiceSpeed,
+          pitch: settings.voicePitch,
+          volume: settings.voiceVolume,
+          engine: settings.voiceProvider,
+        })
+
+        if (!data.audio_base64) {
+          throw new Error('No audio returned from synthesis service')
+        }
+
+        const binary = atob(data.audio_base64)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i)
+        }
+
+        const audioBlob = new Blob([bytes], { type: 'audio/wav' })
+        const audioUrl = URL.createObjectURL(audioBlob)
+        const audio = new Audio(audioUrl)
+        currentAudioRef.current = audio
+        currentAudioUrlRef.current = audioUrl
+        audio.volume = Math.max(0, Math.min(1, settings.voiceVolume ?? 1))
+
+        const cleanupAudio = () => {
+          if (currentAudioUrlRef.current === audioUrl) {
+            URL.revokeObjectURL(audioUrl)
+            currentAudioUrlRef.current = null
+          }
+          if (currentAudioRef.current === audio) {
+            currentAudioRef.current = null
+          }
+          setSpeaking(false)
+        }
+
+        audio.onended = cleanupAudio
+        audio.onerror = () => {
+          cleanupAudio()
+          speakWithBrowserFallback(text)
+        }
+
+        await audio.play()
+      } catch (error) {
+        console.warn('[Voice] Backend TTS failed, falling back to browser speechSynthesis:', error)
+        speakWithBrowserFallback(text)
+      }
+    },
+    [cancelSpeech, setSpeaking, settings.language, settings.voiceId, settings.voicePitch, settings.voiceProvider, settings.voiceSpeed, settings.voiceVolume, speakWithBrowserFallback]
+  )
+
+  const setVolume = useCallback(
+    (volume: number) => {
+      setVoiceVolume(Math.max(0, Math.min(1, volume)))
+    },
+    [setVoiceVolume]
+  )
+
   useEffect(() => {
     return () => {
       stopListening()
       cancelSpeech()
+      if (audioContextRef.current) {
+        void audioContextRef.current.close().catch(() => {})
+        audioContextRef.current = null
+      }
     }
   }, [stopListening, cancelSpeech])
 

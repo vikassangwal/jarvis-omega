@@ -11,6 +11,7 @@ import ast
 import contextlib
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import subprocess
@@ -218,7 +219,11 @@ Output: Complete, production-ready tool code with tests and documentation."""
         logger.info("ToolsmithAgent initialized")
 
     async def _agent_shutdown(self) -> None:
-        await self._save_tools()
+        save_tools = getattr(self, "_save_tools", None)
+        if callable(save_tools):
+            res = save_tools()
+            if inspect.isawaitable(res):
+                await res
 
     # -------------------------------------------------------------------------
     # TOOL REGISTRATION
@@ -466,6 +471,41 @@ Return JSON list of test cases:
     async def _test_tool_from_text(self, task: str) -> dict:
         return {"error": "Use test_tool tool with tool_id"}
 
+    async def _invoke_tool_func(self, func: Any, params: dict, timeout: int = 10) -> Any:
+        """Invoke a generated tool function supporting both dict-param and kwargs signatures."""
+        sig = inspect.signature(func)
+        param_names = [
+            p.name for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ]
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+        if not params and not param_names:
+            call_res = func()
+        elif has_var_kw or (
+            param_names
+            and set(params.keys()).issubset(set(param_names))
+            and not (len(param_names) == 1 and param_names[0] in ("params", "parameters") and param_names[0] not in params)
+        ):
+            call_res = func(**params)
+        elif len(param_names) == 1:
+            call_res = func(params)
+        else:
+            call_res = func(**params)
+
+        if inspect.isawaitable(call_res):
+            return await asyncio.wait_for(call_res, timeout=timeout)
+        return call_res
+
+    @staticmethod
+    def _matches_expected_output(actual: Any, expected: Any) -> bool:
+        """Compare actual tool output against expected output."""
+        if actual == expected:
+            return True
+        if isinstance(expected, dict) and isinstance(actual, dict) and expected:
+            return all(k in actual and actual[k] == v for k, v in expected.items())
+        return False
+
     async def _test_tool(self, tool_id: str) -> dict:
         """Test a generated tool."""
         tool = self._generated_tools.get(tool_id)
@@ -483,6 +523,12 @@ Return JSON list of test cases:
 
         for test_case in test_cases:
             start = time.time()
+            case_name = test_case.get("name", "unnamed") if isinstance(test_case, dict) else getattr(test_case, "name", "unnamed")
+            params = test_case.get("input_params", {}) if isinstance(test_case, dict) else getattr(test_case, "input_params", {})
+            expected_output = test_case.get("expected_output") if isinstance(test_case, dict) else getattr(test_case, "expected_output", None)
+            expected_error = test_case.get("expected_error") if isinstance(test_case, dict) else getattr(test_case, "expected_error", None)
+            timeout = test_case.get("timeout", 10) if isinstance(test_case, dict) else getattr(test_case, "timeout", 10)
+
             try:
                 spec_mod = importlib.util.spec_from_file_location(tool.module_name, tool.file_path)
                 if not spec_mod or not spec_mod.loader:
@@ -493,24 +539,60 @@ Return JSON list of test cases:
                 if not callable(func):
                     raise AttributeError(f"Function '{tool.spec.name}' not found in {tool.file_path}")
 
-                params = test_case.input_params if hasattr(test_case, "input_params") else {}
-                res = func(params) if not asyncio.iscoroutinefunction(func) else await func(params)
+                res = await self._invoke_tool_func(func, params if isinstance(params, dict) else {}, timeout=timeout)
                 execution_time = time.time() - start
 
-                passed += 1
-                results.append({
-                    "test": test_case.name,
-                    "passed": True,
-                    "output": res,
-                    "execution_time": execution_time,
-                })
+                if expected_error:
+                    if isinstance(res, dict) and res.get("error") and str(expected_error).lower() in str(res["error"]).lower():
+                        passed += 1
+                        results.append({"test": case_name, "passed": True, "output": res, "execution_time": execution_time})
+                    else:
+                        results.append({
+                            "test": case_name,
+                            "passed": False,
+                            "output": res,
+                            "error": f"Expected error '{expected_error}', got output {res!r}",
+                            "execution_time": execution_time,
+                        })
+                elif expected_output is not None and not self._matches_expected_output(res, expected_output):
+                    results.append({
+                        "test": case_name,
+                        "passed": False,
+                        "output": res,
+                        "error": f"Expected output {expected_output!r}, got {res!r}",
+                        "execution_time": execution_time,
+                    })
+                else:
+                    passed += 1
+                    results.append({
+                        "test": case_name,
+                        "passed": True,
+                        "output": res,
+                        "execution_time": execution_time,
+                    })
 
             except Exception as e:
-                results.append({
-                    "test": test_case.name,
-                    "passed": False,
-                    "error": str(e),
-                })
+                execution_time = time.time() - start
+                if expected_error and str(expected_error).lower() in str(e).lower():
+                    passed += 1
+                    results.append({
+                        "test": case_name,
+                        "passed": True,
+                        "error": str(e),
+                        "execution_time": execution_time,
+                    })
+                else:
+                    error_msg = (
+                        f"Expected error '{expected_error}', got '{e}'"
+                        if expected_error
+                        else str(e)
+                    )
+                    results.append({
+                        "test": case_name,
+                        "passed": False,
+                        "error": error_msg,
+                        "execution_time": execution_time,
+                    })
 
         tool.test_results = results
         tool.test_passed = passed == len(test_cases)

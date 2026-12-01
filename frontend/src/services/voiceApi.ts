@@ -4,8 +4,23 @@
  * Frontend service to communicate with backend voice system
  */
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8080'
-const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:8080'
+const isTauriEnv =
+  typeof window !== 'undefined' &&
+  Boolean((window as any).__TAURI__ || (window as any).__TAURI_INTERNALS__)
+
+const API_BASE =
+  import.meta.env.VITE_API_URL || (isTauriEnv ? 'http://127.0.0.1:8080' : '')
+
+function resolveWsBase(): string {
+  if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL
+  if (isTauriEnv || typeof window === 'undefined' || !window.location.host) {
+    return 'ws://127.0.0.1:8080'
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}`
+}
+
+const WS_BASE = resolveWsBase()
 
 // =============================================================================
 // TYPES
@@ -96,6 +111,27 @@ export interface VoiceStatus {
   }
 }
 
+export interface VoiceEnginesResponse {
+  primary_engine: string
+  fallback_engines: string[]
+  available_engines: string[]
+  supported_languages: number
+}
+
+export interface TranscribeRequest {
+  audio_base64: string
+  mime_type?: string
+  language?: string
+}
+
+export interface TranscribeResponse {
+  ok: boolean
+  text: string
+  engine?: string
+  language?: string
+  error?: string
+}
+
 // =============================================================================
 // API CLIENT
 // =============================================================================
@@ -138,12 +174,12 @@ class VoiceApiClient {
 
   // Voice Profiles
   async getProfiles(language?: string): Promise<VoiceProfile[]> {
-    const params = language ? `?language=${language}` : ''
+    const params = language ? `?language=${encodeURIComponent(language)}` : ''
     return this.request<VoiceProfile[]>(`/profiles${params}`)
   }
 
   async getProfile(voiceId: string): Promise<VoiceProfile> {
-    return this.request<VoiceProfile>(`/profiles/${voiceId}`)
+    return this.request<VoiceProfile>(`/profiles/${encodeURIComponent(voiceId)}`)
   }
 
   async searchProfiles(params: {
@@ -168,10 +204,10 @@ class VoiceApiClient {
   }
 
   async getPreset(presetId: string): Promise<VoicePreset> {
-    return this.request<VoicePreset>(`/presets/${presetId}`)
+    return this.request<VoicePreset>(`/presets/${encodeURIComponent(presetId)}`)
   }
 
-  // Synthesis
+  // Synthesis & Transcription
   async synthesize(request: SynthesizeRequest): Promise<SynthesizeResponse> {
     return this.request<SynthesizeResponse>('/synthesize', {
       method: 'POST',
@@ -179,10 +215,27 @@ class VoiceApiClient {
     })
   }
 
-  async synthesizeWithProfile(text: string, profileId: string, options: Partial<SynthesizeRequest> = {}): Promise<SynthesizeResponse> {
-    return this.request<SynthesizeResponse>(`/synthesize/profile/${profileId}`, {
+  async synthesizeWithProfile(
+    text: string,
+    profileId: string,
+    options: Partial<SynthesizeRequest> = {}
+  ): Promise<SynthesizeResponse> {
+    const searchParams = new URLSearchParams({ text })
+    if (options.language) searchParams.set('language', options.language)
+    if (options.speed !== undefined) searchParams.set('speed', String(options.speed))
+    if (options.pitch !== undefined) searchParams.set('pitch', String(options.pitch))
+    if (options.volume !== undefined) searchParams.set('volume', String(options.volume))
+
+    return this.request<SynthesizeResponse>(
+      `/synthesize/profile/${encodeURIComponent(profileId)}?${searchParams.toString()}`,
+      { method: 'POST' }
+    )
+  }
+
+  async transcribe(request: TranscribeRequest): Promise<TranscribeResponse> {
+    return this.request<TranscribeResponse>('/transcribe', {
       method: 'POST',
-      body: JSON.stringify({ text, ...options }),
+      body: JSON.stringify(request),
     })
   }
 
@@ -199,13 +252,13 @@ class VoiceApiClient {
   }
 
   async setPreset(presetId: string): Promise<{ success: boolean }> {
-    return this.request<{ success: boolean }>(`/settings/preset/${presetId}`, {
+    return this.request<{ success: boolean }>(`/settings/preset/${encodeURIComponent(presetId)}`, {
       method: 'POST',
     })
   }
 
   async setProfile(profileId: string): Promise<{ success: boolean }> {
-    return this.request<{ success: boolean }>(`/settings/profile/${profileId}`, {
+    return this.request<{ success: boolean }>(`/settings/profile/${encodeURIComponent(profileId)}`, {
       method: 'POST',
     })
   }
@@ -216,8 +269,8 @@ class VoiceApiClient {
   }
 
   // TTS Engines
-  async getEngines(): Promise<string[]> {
-    return this.request<string[]>('/engines')
+  async getEngines(): Promise<VoiceEnginesResponse> {
+    return this.request<VoiceEnginesResponse>('/engines')
   }
 
   // Health
@@ -237,7 +290,7 @@ class VoiceApiClient {
     }
 
     this.manualDisconnect = false
-    this.ws = new WebSocket(`${this.wsUrl}/ws/voice`)
+    this.ws = new WebSocket(`${this.wsUrl}/api/voice/ws`)
 
     this.ws.onopen = () => {
       console.log('[VoiceAPI] WebSocket connected')
@@ -325,8 +378,6 @@ class VoiceApiClient {
   // -------------------------------------------------------------------------
 
   private audioContext: AudioContext | null = null
-  private audioQueue: AudioBuffer[] = []
-  private isPlaying = false
 
   private getAudioContext(): AudioContext {
     if (!this.audioContext) {
@@ -335,7 +386,7 @@ class VoiceApiClient {
     return this.audioContext
   }
 
-  async playAudioBase64(base64: string, sampleRate: number = 24000): Promise<void> {
+  async playAudioBase64(base64: string, _sampleRate: number = 24000): Promise<void> {
     const binaryString = atob(base64)
     const bytes = new Uint8Array(binaryString.length)
     for (let i = 0; i < binaryString.length; i++) {

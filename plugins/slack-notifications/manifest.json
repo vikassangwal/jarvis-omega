@@ -1,0 +1,35 @@
+{
+  "name": "slack-notifications",
+  "version": "1.0.0",
+  "description": "Send structured Slack alerts, channel messages, and task digests via incoming webhooks or Bot API",
+  "author": "JARVIS OMEGA Team",
+  "license": "MIT",
+  "keywords": ["slack", "notifications", "alerts", "webhook", "messaging"],
+  "categories": ["communication", "notifications", "integration"],
+  "type": "integration",
+  "entry_point": "main.py",
+  "permissions": [
+    "network:access",
+    "config:read",
+    "config:write"
+  ],
+  "tools": [
+    "slack_send_message",
+    "slack_send_alert"
+  ],
+  "agents": [],
+  "hooks": [],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "webhook_url": {
+        "type": "string",
+        "description": "Slack Incoming Webhook URL"
+      },
+      "default_channel": {
+        "type": "string",
+        "default": "#jarvis-alerts"
+      }
+    }
+  }
+}

@@ -1,30 +1,62 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useVegaStore } from '@stores/vegaStore'
+import { useVegaStore, type ChatMessage } from '@stores/vegaStore'
 import { useWebSocket } from '@hooks/useWebSocket'
-import { Send, X, Loader2, Bot, Check } from 'lucide-react'
+import { useVoice } from '@hooks/useVoice'
+import { Send, X, Loader2, Bot, Check, Volume2, VolumeX, AlertTriangle, ShieldAlert } from 'lucide-react'
 
-interface Message {
-  id: string
-  role: 'user' | 'assistant' | 'system'
-  content: string
-  timestamp: number
-  streaming?: boolean
-  metadata?: Record<string, any>
+function extractErrorMessage(err: unknown, fallback = 'Request failed. Please try again.'): string {
+  if (err instanceof Error && err.message) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
+
+function extractReplyText(payload: unknown): string {
+  if (typeof payload === 'string') return payload
+  if (!payload || typeof payload !== 'object') return ''
+  const record = payload as Record<string, unknown>
+  if (typeof record.error === 'string' && record.error.trim()) {
+    throw new Error(record.error)
+  }
+  if (typeof record.response === 'string') return record.response
+  if (typeof record.content === 'string') return record.content
+  if (typeof record.message === 'string') return record.message
+  return ''
 }
 
 export function ChatPanel() {
-  const { messages, addMessage, clearMessages, isStreaming, setStreaming } = useVegaStore(
-    (state) => ({
-      messages: state.messages,
-      addMessage: state.addMessage,
-      clearMessages: state.clearMessages,
-      isStreaming: state.isStreaming,
-      setStreaming: state.setStreaming,
-    })
-  )
-  const { isConnected, send } = useWebSocket()
+  const {
+    messages,
+    addMessage,
+    updateMessage,
+    clearMessages,
+    isStreaming,
+    setStreaming,
+    pendingApproval,
+  } = useVegaStore((state) => ({
+    messages: state.messages,
+    addMessage: state.addMessage,
+    updateMessage: state.updateMessage,
+    clearMessages: state.clearMessages,
+    isStreaming: state.isStreaming,
+    setStreaming: state.setStreaming,
+    pendingApproval: state.pendingApproval,
+  }))
+  const { isConnected, send, sendApprovalResponse } = useWebSocket()
+  const { speak, cancelSpeech, isSpeaking } = useVoice()
   const [input, setInput] = useState('')
   const [isComposing, setIsComposing] = useState(false)
+  const [errorAlert, setErrorAlert] = useState<string | null>(null)
+  const [approvalBusy, setApprovalBusy] = useState(false)
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jarvis-voice-reply') === 'true'
+    } catch {
+      return false
+    }
+  })
+  const voiceReplyRef = useRef(voiceReplyEnabled)
+  voiceReplyRef.current = voiceReplyEnabled
+
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -32,27 +64,39 @@ export function ChatPanel() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  const handleSubmit = useCallback(async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!input.trim() || isComposing || isStreaming) return
+  const sendPrompt = useCallback(async (rawText: string) => {
+    const text = rawText.trim()
+    if (!text || isStreaming) return
 
-    const text = input.trim()
-    setInput('')
-
-    const userMessage = {
+    setErrorAlert(null)
+    addMessage({
       id: crypto.randomUUID(),
-      role: 'user' as const,
+      role: 'user',
       content: text,
       timestamp: Date.now(),
-    }
-    addMessage(userMessage)
+    })
     setStreaming(true)
+
+    const assistantId = crypto.randomUUID()
 
     try {
       let replyText = ''
       if (isConnected) {
-        const res = await send('chat', { message: text, stream: false })
-        replyText = res?.response ?? (typeof res === 'string' ? res : JSON.stringify(res, null, 2))
+        const res = await send('chat', { message: text, message_id: assistantId, stream: true })
+        const extracted = extractReplyText(res)
+        const storeMsg = useVegaStore.getState().messages.find((m) => m.id === assistantId)
+        replyText = extracted || storeMsg?.content || ''
+        if (storeMsg) {
+          updateMessage(assistantId, replyText || 'No response received.', false)
+        } else {
+          addMessage({
+            id: assistantId,
+            role: 'assistant',
+            content: replyText || 'No response received.',
+            timestamp: Date.now(),
+            streaming: false,
+          })
+        }
       } else {
         const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
         const chatUrl = isTauri ? 'http://127.0.0.1:8080/api/v1/chat' : '/api/v1/chat'
@@ -61,35 +105,104 @@ export function ChatPanel() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: text, stream: false }),
         })
+        const data = await resp.json().catch(() => null)
         if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`)
+          const msg =
+            (data && typeof data === 'object' && (data.error || data.detail)) ||
+            `Chat request failed (HTTP ${resp.status})`
+          throw new Error(String(msg))
         }
-        const data = await resp.json()
-        replyText = data?.response ?? data?.error ?? JSON.stringify(data, null, 2)
+        replyText = extractReplyText(data)
+        if (!replyText) {
+          throw new Error('No response received from JARVIS.')
+        }
+        addMessage({
+          id: assistantId,
+          role: 'assistant',
+          content: replyText,
+          timestamp: Date.now(),
+          streaming: false,
+        })
       }
 
-      addMessage({
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: replyText || 'No response received.',
-        timestamp: Date.now(),
-      })
+      if (voiceReplyRef.current && replyText) {
+        void speak(replyText)
+      }
     } catch (err) {
-      addMessage({
-        id: crypto.randomUUID(),
-        role: 'system',
-        content: `Error: ${err instanceof Error ? err.message : String(err)}`,
-        timestamp: Date.now(),
-      })
+      const msg = extractErrorMessage(err)
+      const existing = useVegaStore.getState().messages.find((m) => m.id === assistantId)
+      if (existing) {
+        updateMessage(assistantId, existing.content, false)
+      }
+      setErrorAlert(msg)
     } finally {
       setStreaming(false)
     }
-  }, [input, isComposing, isStreaming, isConnected, send, addMessage, setStreaming])
+  }, [isStreaming, isConnected, send, addMessage, updateMessage, setStreaming, speak])
+
+  useEffect(() => {
+    const handleCustomPrompt = (event: Event) => {
+      const detail = (event as CustomEvent<any>).detail
+      const text =
+        typeof detail === 'string'
+          ? detail
+          : detail?.prompt ?? detail?.text ?? detail?.transcript ?? detail?.message ?? ''
+      if (typeof text !== 'string' || !text.trim()) return
+      if (detail && typeof detail === 'object' && detail.autoSend === false) {
+        setInput(text.trim())
+        return
+      }
+      void sendPrompt(text)
+    }
+
+    window.addEventListener('jarvis:quick-prompt', handleCustomPrompt)
+    window.addEventListener('jarvis:voice-transcript', handleCustomPrompt)
+    return () => {
+      window.removeEventListener('jarvis:quick-prompt', handleCustomPrompt)
+      window.removeEventListener('jarvis:voice-transcript', handleCustomPrompt)
+    }
+  }, [sendPrompt])
+
+  const handleSubmit = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!input.trim() || isComposing || isStreaming) return
+
+    const text = input.trim()
+    setInput('')
+    await sendPrompt(text)
+  }, [input, isComposing, isStreaming, sendPrompt])
+
+  const handleApproval = async (approved: boolean) => {
+    if (!pendingApproval || approvalBusy) return
+    setApprovalBusy(true)
+    try {
+      await sendApprovalResponse(pendingApproval.approval_id, approved)
+    } catch (err) {
+      setErrorAlert(extractErrorMessage(err, 'Failed to submit approval response.'))
+    } finally {
+      setApprovalBusy(false)
+    }
+  }
+
+  const toggleVoiceReply = () => {
+    setVoiceReplyEnabled((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('jarvis-voice-reply', String(next))
+      } catch {
+        // Ignore storage errors
+      }
+      if (!next && isSpeaking) {
+        cancelSpeech()
+      }
+      return next
+    })
+  }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      handleSubmit(e as unknown as React.FormEvent)
+      void handleSubmit(e as unknown as React.FormEvent)
     }
   }
 
@@ -105,6 +218,7 @@ export function ChatPanel() {
   }
 
   const clearChat = () => {
+    setErrorAlert(null)
     clearMessages()
   }
 
@@ -123,6 +237,21 @@ export function ChatPanel() {
         </div>
         <div className="flex items-center gap-2">
           <button
+            type="button"
+            onClick={toggleVoiceReply}
+            className={`p-2 rounded-lg transition-colors ${
+              voiceReplyEnabled
+                ? 'bg-vega-accent/20 text-vega-accent'
+                : 'hover:bg-white/5 text-vega-accent/60 hover:text-vega-accent'
+            }`}
+            title={voiceReplyEnabled ? 'Voice reply enabled' : 'Voice reply disabled'}
+            aria-label={voiceReplyEnabled ? 'Disable voice reply' : 'Enable voice reply'}
+            aria-pressed={voiceReplyEnabled}
+          >
+            {voiceReplyEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
             onClick={clearChat}
             className="p-2 rounded-lg hover:bg-white/5 transition-colors text-vega-accent/60 hover:text-vega-accent"
             title="Clear chat"
@@ -151,15 +280,74 @@ export function ChatPanel() {
               <MessageBubble
                 key={message.id}
                 message={message}
-                onCopy={(text) => navigator.clipboard.writeText(text)}
+                onCopy={copyToClipboard}
               />
             ))}
-            {isStreaming && (
+            {isStreaming && !messages.some((m) => m.streaming) && (
               <StreamingIndicator />
             )}
           </div>
         )}
       </div>
+
+      {/* Inline Approval Request Banner */}
+      {pendingApproval && (
+        <div
+          role="alert"
+          className="mx-4 mb-2 p-3 rounded-xl bg-vega-amber/15 border border-vega-amber/40 flex items-center justify-between gap-3 animate-slide-up"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert className="w-5 h-5 text-vega-amber flex-shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wider text-vega-amber">
+                Approval Required
+              </p>
+              <p className="text-sm text-white break-words">
+                {pendingApproval.message || pendingApproval.task}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <button
+              type="button"
+              disabled={approvalBusy}
+              onClick={() => void handleApproval(true)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-vega-green/20 text-vega-green border border-vega-green/40 hover:bg-vega-green/30 transition-colors disabled:opacity-50"
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              disabled={approvalBusy}
+              onClick={() => void handleApproval(false)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-vega-red/20 text-vega-red border border-vega-red/40 hover:bg-vega-red/30 transition-colors disabled:opacity-50"
+            >
+              Deny
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Error Alert Banner */}
+      {errorAlert && (
+        <div
+          role="alert"
+          className="mx-4 mb-2 px-3 py-2 rounded-xl bg-vega-red/15 border border-vega-red/40 text-vega-red flex items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span className="truncate">{errorAlert}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorAlert(null)}
+            className="p-1 rounded hover:bg-vega-red/20"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Input Area */}
       <div className="p-4 border-t border-vega-border/50">
@@ -196,14 +384,7 @@ export function ChatPanel() {
 // =============================================================================
 
 interface MessageBubbleProps {
-  message: {
-    id: string
-    role: 'user' | 'assistant' | 'system'
-    content: string
-    timestamp: number
-    streaming?: boolean
-    metadata?: Record<string, any>
-  }
+  message: ChatMessage
   onCopy: (text: string) => void
 }
 
@@ -211,7 +392,6 @@ function MessageBubble({ message, onCopy }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false)
   const isUser = message.role === 'user'
   const isAssistant = message.role === 'assistant'
-  const isSystem = message.role === 'system'
 
   const formatTime = (ts: number) => {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })

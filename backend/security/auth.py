@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from config import get_settings
+
+logger = logging.getLogger("jarvis.security.auth")
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -41,7 +44,18 @@ class AuthManager:
 
     def __init__(self, secret: str | None = None, api_key: str | None = None):
         cfg = get_settings()
-        self._secret = secret or cfg.jwt_secret or os.getenv("JWT_SECRET", "") or secrets.token_urlsafe(32)
+        raw_secret = secret or cfg.jwt_secret or os.getenv("JWT_SECRET", "")
+        if cfg.environment == "production" and not raw_secret:
+            raise RuntimeError(
+                "JWT_SECRET must be set in production environment."
+            )
+        if not raw_secret:
+            if cfg.environment == "development":
+                logger.warning(
+                    "JWT_SECRET not set in development; using ephemeral random secret."
+                )
+            raw_secret = secrets.token_urlsafe(32)
+        self._secret = raw_secret
         self._api_key = api_key or cfg.api_key or os.getenv("JARVIS_API_KEY", "")
 
     def issue_token(

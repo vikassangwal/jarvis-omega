@@ -51,27 +51,36 @@ export interface SystemMetrics {
   net_packets_recv?: number
   net_errors?: number
   net_drop?: number
-  interfaces?: Record<string, { is_up?: boolean; speed?: number; bytes_recv?: number; bytes_sent?: number }>
+  interfaces?: Record<string, { addresses?: Array<{ family: string; address: string }>; is_up?: boolean; speed?: number; bytes_recv?: number; bytes_sent?: number }>
   battery_percent?: number | null
   battery_plugged?: boolean | null
   battery_time_left?: number | null
   process_count?: number
-  top_processes?: Array<{ pid: number; name: string; cpu_percent?: number; memory_percent?: number; status: string }>
+  top_processes?: Array<{ pid: number; name: string; username?: string; cpu_percent?: number; memory_percent?: number; status?: string; started?: number; cmdline?: string[] }>
   gpu_percent?: number | null
   gpu_memory_percent?: number | null
   gpu_temp_c?: number | null
   custom_metrics?: Record<string, unknown>
 }
 
+export interface PendingApproval {
+  approval_id: string
+  task: string
+  message: string
+  timeout?: number
+  timestamp?: number
+}
+
 export interface Notification {
   id: string
-  type: 'info' | 'warning' | 'error' | 'success'
+  type: 'info' | 'warning' | 'error' | 'success' | 'security'
   title: string
   message: string
   timestamp: number
   read: boolean
   acknowledged?: boolean
   source?: string
+  data?: Record<string, unknown>
   metadata?: Record<string, unknown>
   actions?: Array<{ label: string; action: () => void; variant?: 'primary' | 'danger' | 'secondary' }>
   action?: { label: string; handler: () => void }
@@ -93,11 +102,13 @@ export interface Task {
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'blocked'
   priority: 'low' | 'medium' | 'high' | 'urgent'
   agent?: string
+  assignee?: string
   dueDate?: number | string
   tags?: string[]
   createdAt: number
   updatedAt: number
   progress?: number
+  agentResult?: string | null
 }
 
 interface VEGAState {
@@ -123,6 +134,7 @@ interface VEGAState {
   // Chat
   messages: ChatMessage[]
   isStreaming: boolean
+  pendingApproval: PendingApproval | null
 
   // Tasks
   tasks: Task[]
@@ -169,18 +181,22 @@ interface VEGAState {
 
   // Chat actions
   addMessage: (message: ChatMessage) => void
-  updateMessage: (id: string, content: string) => void
+  updateMessage: (id: string, content: string, streaming?: boolean) => void
+  appendToMessage: (id: string, chunk: string) => void
   setStreaming: (streaming: boolean) => void
   clearMessages: () => void
+  setPendingApproval: (approval: PendingApproval | null) => void
 
   // Task actions
+  setTasks: (tasks: Task[]) => void
   addTask: (task: Task) => void
   updateTask: (id: string, updates: Partial<Task>) => void
   removeTask: (id: string) => void
   setSelectedTask: (task: Task | null) => void
 
   // Notification actions
-  addNotification: (notification: Omit<Notification, 'id' | 'timestamp' | 'read'>) => void
+  setNotifications: (notifications: Notification[]) => void
+  addNotification: (notification: Omit<Notification, 'id' | 'timestamp' | 'read'> & { id?: string; timestamp?: number; read?: boolean }) => void
   markNotificationRead: (id: string) => void
   markAsRead: (id: string) => void
   markAllAsRead: () => void
@@ -227,12 +243,16 @@ const initialState: Omit<
   | 'updateSystemMetrics'
   | 'addMessage'
   | 'updateMessage'
+  | 'appendToMessage'
   | 'setStreaming'
   | 'clearMessages'
+  | 'setPendingApproval'
+  | 'setTasks'
   | 'addTask'
   | 'updateTask'
   | 'removeTask'
   | 'setSelectedTask'
+  | 'setNotifications'
   | 'addNotification'
   | 'markNotificationRead'
   | 'markAsRead'
@@ -274,6 +294,7 @@ const initialState: Omit<
   systemMetrics: null,
   messages: [],
   isStreaming: false,
+  pendingApproval: null,
   tasks: [],
   selectedTask: null,
   notifications: [],
@@ -296,8 +317,11 @@ const initialState: Omit<
   reducedMotion: false,
 }
 
+const countUnread = (notifications: Notification[]) =>
+  notifications.reduce((count, n) => count + (n.read ? 0 : 1), 0)
+
 export const useVegaStore = create<VEGAState>()(
-  subscribeWithSelector((set, get) => ({
+  subscribeWithSelector((set) => ({
     ...initialState,
 
     // Connection
@@ -342,15 +366,27 @@ export const useVegaStore = create<VEGAState>()(
       messages: [...state.messages, message]
     })),
 
-    updateMessage: (id, content) => set((state) => ({
-      messages: state.messages.map(m => m.id === id ? { ...m, content } : m)
+    updateMessage: (id, content, streaming) => set((state) => ({
+      messages: state.messages.map(m =>
+        m.id === id ? { ...m, content, ...(streaming !== undefined ? { streaming } : {}) } : m
+      )
+    })),
+
+    appendToMessage: (id, chunk) => set((state) => ({
+      messages: state.messages.map(m =>
+        m.id === id ? { ...m, content: m.content + chunk, streaming: true } : m
+      )
     })),
 
     setStreaming: (streaming) => set({ isStreaming: streaming }),
 
     clearMessages: () => set({ messages: [] }),
 
+    setPendingApproval: (approval) => set({ pendingApproval: approval }),
+
     // Tasks
+    setTasks: (tasks) => set({ tasks }),
+
     addTask: (task) => set((state) => ({
       tasks: [task, ...state.tasks]
     })),
@@ -368,28 +404,34 @@ export const useVegaStore = create<VEGAState>()(
     setSelectedTask: (task) => set({ selectedTask: task }),
 
     // Notifications
-    addNotification: (notification) => set((state) => ({
-      notifications: [
-        { ...notification, id: crypto.randomUUID(), timestamp: Date.now(), read: false },
-        ...state.notifications.slice(0, 99)
-      ],
-      unreadCount: state.unreadCount + 1
-    })),
+    setNotifications: (notifications) => set({
+      notifications,
+      unreadCount: countUnread(notifications),
+    }),
+
+    addNotification: (notification) => set((state) => {
+      const id = notification.id || crypto.randomUUID()
+      const item: Notification = {
+        ...notification,
+        id,
+        timestamp: notification.timestamp ?? Date.now(),
+        read: notification.read ?? false,
+      }
+      const next = [item, ...state.notifications.filter(n => n.id !== id)].slice(0, 100)
+      return {
+        notifications: next,
+        unreadCount: countUnread(next),
+      }
+    }),
 
     markNotificationRead: (id) => set((state) => {
       const next = state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
-      return {
-        notifications: next,
-        unreadCount: next.filter(n => !n.read).length,
-      }
+      return { notifications: next, unreadCount: countUnread(next) }
     }),
 
     markAsRead: (id) => set((state) => {
       const next = state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
-      return {
-        notifications: next,
-        unreadCount: next.filter(n => !n.read).length,
-      }
+      return { notifications: next, unreadCount: countUnread(next) }
     }),
 
     markAllAsRead: () => set((state) => ({
@@ -399,16 +441,13 @@ export const useVegaStore = create<VEGAState>()(
 
     acknowledgeNotification: (id) => set((state) => {
       const next = state.notifications.map(n => n.id === id ? { ...n, acknowledged: true, read: true } : n)
-      return {
-        notifications: next,
-        unreadCount: next.filter(n => !n.read).length,
-      }
+      return { notifications: next, unreadCount: countUnread(next) }
     }),
 
-    dismissNotification: (id) => set((state) => ({
-      notifications: state.notifications.filter(n => n.id !== id),
-      unreadCount: state.notifications.filter(n => n.id !== id && !n.read).length,
-    })),
+    dismissNotification: (id) => set((state) => {
+      const next = state.notifications.filter(n => n.id !== id)
+      return { notifications: next, unreadCount: countUnread(next) }
+    }),
 
     clearNotifications: () => set({ notifications: [], unreadCount: 0 }),
 

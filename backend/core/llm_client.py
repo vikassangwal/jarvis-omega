@@ -15,6 +15,7 @@ from typing import Any, AsyncGenerator, Optional
 import httpx
 
 from config import get_settings
+from .inference_providers import InferenceManager, get_inference_manager
 
 logger = logging.getLogger("jarvis.core.llm_client")
 
@@ -91,6 +92,7 @@ class OllamaClient:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
+        local_only: bool = False,
     ) -> str:
         """Single-prompt text generation."""
         messages: list[dict[str, str]] = []
@@ -102,7 +104,48 @@ class OllamaClient:
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            local_only=local_only,
         )
+
+    def _resolve_manager_model(self, model: str | None) -> str | None:
+        """Resolve model alias for non-Ollama InferenceManager providers."""
+        if not model or model == "default":
+            return None
+        cfg = get_settings()
+        local_defaults = {
+            cfg.ollama.default_model,
+            "llama3.2:latest",
+            "llama3.2:3b",
+            "qwen2.5:14b",
+            "codellama:latest",
+        }
+        if model in cfg.agents:
+            agent_model = cfg.agents[model].get("model")
+            if agent_model and agent_model not in local_defaults:
+                return agent_model
+            return None
+        return model
+
+    def _should_route_via_manager(self, local_only: bool) -> tuple[InferenceManager | None, bool]:
+        """Determine whether the request should route through InferenceManager."""
+        if local_only:
+            return None, False
+        manager = get_inference_manager()
+        active_id = getattr(manager, "active_provider_id", None)
+        active_provider = manager.get_active_provider()
+        if active_id and active_id != "ollama":
+            return manager, True
+        if active_provider is not None and active_provider.id != "ollama" and active_provider.enabled:
+            return manager, True
+        return manager, False
+
+    @staticmethod
+    def _first_non_ollama_provider(manager: InferenceManager) -> str | None:
+        """Return the highest-priority enabled non-Ollama provider ID, if any."""
+        for info in manager.list_providers(include_status=False):
+            if info.get("id") != "ollama" and info.get("enabled", True):
+                return info["id"]
+        return None
 
     async def chat(
         self,
@@ -110,8 +153,23 @@ class OllamaClient:
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        local_only: bool = False,
     ) -> str:
-        """Non-streaming chat completion via Ollama (with optional OpenAI fallback)."""
+        """Non-streaming chat completion via active provider or local Ollama with fallback."""
+        manager, route_via_manager = self._should_route_via_manager(local_only)
+        mgr_err: Exception | None = None
+        if route_via_manager and manager is not None:
+            try:
+                return await manager.complete(
+                    messages,
+                    model=self._resolve_manager_model(model),
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception as err:
+                mgr_err = err
+                logger.warning(f"Active provider '{manager.active_provider_id}' failed, falling back to Ollama: {mgr_err}")
+
         if not self._available_models_cache:
             await self.list_models()
         resolved_model = self.resolve_model(model)
@@ -137,11 +195,26 @@ class OllamaClient:
                     return data["response"]
                 raise LLMClientError(f"Unexpected Ollama response format: {data}")
         except Exception as ollama_err:
+            if not local_only and manager is not None and not route_via_manager:
+                fallback_id = self._first_non_ollama_provider(manager)
+                if fallback_id:
+                    try:
+                        return await manager.complete(
+                            messages,
+                            model=self._resolve_manager_model(model),
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            provider_id=fallback_id,
+                        )
+                    except Exception as fb_err:
+                        logger.warning(f"InferenceManager fallback '{fallback_id}' failed: {fb_err}")
+
             cfg = get_settings()
             if self.openai_api_key and cfg.security.cloud_api_allowed:
                 return await self._openai_chat(messages, resolved_model, temperature, max_tokens)
+            active_msg = f"Active provider '{manager.active_provider_id}' error: {mgr_err}; " if mgr_err else ""
             raise LLMClientError(
-                f"Ollama request failed ({self.host}, model={resolved_model}): {ollama_err}"
+                f"{active_msg}Ollama fallback failed ({self.host}, model={resolved_model}): {ollama_err}"
             ) from ollama_err
 
     async def chat_stream(
@@ -150,8 +223,29 @@ class OllamaClient:
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        local_only: bool = False,
     ) -> AsyncGenerator[str, None]:
-        """Streaming chat completion via Ollama."""
+        """Streaming chat completion via active provider or local Ollama with fallback."""
+        manager, route_via_manager = self._should_route_via_manager(local_only)
+        mgr_err: Exception | None = None
+        if route_via_manager and manager is not None:
+            yielded = False
+            try:
+                async for chunk in manager.stream(
+                    messages,
+                    model=self._resolve_manager_model(model),
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                ):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as err:
+                mgr_err = err
+                if yielded:
+                    raise LLMClientError(f"Provider stream interrupted: {mgr_err}") from mgr_err
+                logger.warning(f"Active streaming provider '{manager.active_provider_id}' failed, falling back to Ollama: {mgr_err}")
+
         if not self._available_models_cache:
             await self.list_models()
         resolved_model = self.resolve_model(model)
@@ -183,13 +277,34 @@ class OllamaClient:
                         if data.get("done"):
                             break
         except Exception as ollama_err:
+            if not local_only and manager is not None and not route_via_manager:
+                fallback_id = self._first_non_ollama_provider(manager)
+                if fallback_id:
+                    yielded_fb = False
+                    try:
+                        async for chunk in manager.stream(
+                            messages,
+                            model=self._resolve_manager_model(model),
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            provider_id=fallback_id,
+                        ):
+                            yielded_fb = True
+                            yield chunk
+                        return
+                    except Exception as fb_err:
+                        if yielded_fb:
+                            raise LLMClientError(f"Fallback stream interrupted: {fb_err}") from fb_err
+                        logger.warning(f"InferenceManager stream fallback '{fallback_id}' failed: {fb_err}")
+
             cfg = get_settings()
             if self.openai_api_key and cfg.security.cloud_api_allowed:
                 text = await self._openai_chat(messages, resolved_model, temperature, max_tokens)
                 yield text
                 return
+            active_msg = f"Active provider '{manager.active_provider_id}' error: {mgr_err}; " if mgr_err else ""
             raise LLMClientError(
-                f"Ollama stream failed ({self.host}, model={resolved_model}): {ollama_err}"
+                f"{active_msg}Ollama stream fallback failed ({self.host}, model={resolved_model}): {ollama_err}"
             ) from ollama_err
 
     async def generate_stream(
@@ -199,6 +314,7 @@ class OllamaClient:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
+        local_only: bool = False,
     ) -> AsyncGenerator[str, None]:
         messages: list[dict[str, str]] = []
         if system:
@@ -209,6 +325,7 @@ class OllamaClient:
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            local_only=local_only,
         ):
             yield chunk
 

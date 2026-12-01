@@ -15,9 +15,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import Enum
 from typing import Any, AsyncGenerator, Callable, Optional
 
@@ -302,23 +303,24 @@ Always think step-by-step. Be concise but thorough in delegation."""
         context: AgentContext,
     ) -> AsyncGenerator[str, None]:
         """Stream orchestration response."""
-        yield f"🔍 Analyzing task: {task[:100]}...\n\n"
-
-        # Check approval
         if self._requires_human_approval(task):
-            yield "⏳ Requesting human approval...\n"
+            yield "Requesting human approval...\n"
             approved = await self._request_human_approval(task, context)
             if not approved:
-                yield "❌ Task rejected by human.\n"
+                yield "Task rejected by human.\n"
                 return
-            yield "✅ Approved. Proceeding...\n\n"
 
-        # Plan
-        yield "📋 Creating task plan...\n"
         plan = await self._create_task_plan(task, context)
-        yield f"📋 Plan: {plan.strategy.value} with {len(plan.subtasks)} steps\n\n"
 
-        # Execute with streaming
+        # Keep direct conversational orchestrator responses clean without debug prefixes
+        is_direct_orchestrator = (
+            plan.strategy == RoutingStrategy.DIRECT
+            and len(plan.subtasks) == 1
+            and plan.subtasks[0].get("agent") == "orchestrator"
+        )
+        if not is_direct_orchestrator:
+            yield f"Plan: {plan.strategy.value} ({len(plan.subtasks)} steps)\n\n"
+
         async for chunk in self._execute_plan_stream(plan, context):
             yield chunk
 
@@ -330,10 +332,12 @@ Always think step-by-step. Be concise but thorough in delegation."""
         """Create execution plan using planner LLM."""
         task_id = str(uuid.uuid4())
 
-        # Simple heuristic planning (replace with LLM planning for complex tasks)
-        if self._is_simple_task(task):
-            # Direct routing
-            agent_name = self.registry.find_agent_for_task(task)
+        agent_name = self.registry.find_agent_for_task(task)
+
+        # Route direct/simple tasks (and plain conversation) directly without forcing tool execution
+        if self._is_simple_task(task) or (
+            agent_name == "orchestrator" and len(task) < 400 and " and " not in task.lower()
+        ):
             plan = TaskPlan(
                 task_id=task_id,
                 original_task=task,
@@ -370,6 +374,7 @@ Always think step-by-step. Be concise but thorough in delegation."""
 Task: {task}
 
 Available agents:
+- orchestrator: general conversation, greetings, direct Q&A, explanations
 - executor: code, terminal, files, browser, OS automation
 - researcher: web search, documents, analysis, synthesis
 - creative: images, video, music, writing, design
@@ -379,10 +384,9 @@ Available agents:
 
 Respond with JSON:
 {{
-  "strategy": "sequential|parallel|hierarchical",
+  "strategy": "direct|sequential|parallel|hierarchical",
   "subtasks": [
-    {{"agent": "executor", "task": "specific task", "depends_on": []}},
-    ...
+    {{"agent": "orchestrator", "task": "specific task", "depends_on": []}}
   ]
 }}"""
 
@@ -524,8 +528,6 @@ Respond with JSON:
                 yield chunk
             return
 
-        yield f"🤖 Delegating to **{agent_name}**: {task[:100]}...\n\n"
-
         agent = self.registry.get_agent(agent_name)
         if not agent:
             if self.llm_client:
@@ -534,7 +536,7 @@ Respond with JSON:
                 async for chunk in stream:
                     yield chunk
                 return
-            yield f"❌ Agent '{agent_name}' not available\n"
+            yield f"Agent '{agent_name}' not available\n"
             return
 
         self._orchestrator_stats["tasks_delegated"] += 1
@@ -544,7 +546,7 @@ Respond with JSON:
                 yield chunk
         else:
             result = await agent.process_task(task, context)
-            yield str(result)
+            yield self._extract_response_text(result)
 
     async def _execute_sequential(
         self,
@@ -571,9 +573,9 @@ Respond with JSON:
             self._orchestrator_stats["tasks_delegated"] += 1
             result = await agent.process_task(task, context)
             results[agent_name] = result
-            previous_result = result
+            previous_result = self._extract_response_text(result)
 
-        return self._synthesize_results(results, plan)
+        return await self._synthesize_results(results, plan)
 
     async def _execute_sequential_stream(
         self,
@@ -587,14 +589,14 @@ Respond with JSON:
             agent_name = subtask["agent"]
             task = subtask["task"]
 
-            yield f"🔄 **Step {i+1}/{len(plan.subtasks)}** → **{agent_name}**\n"
+            yield f"Step {i+1}/{len(plan.subtasks)} -> {agent_name}\n"
 
             if previous_result:
                 task = f"{task}\n\nPrevious result: {previous_result}"
 
             agent = self.registry.get_agent(agent_name)
             if not agent:
-                yield f"❌ Agent '{agent_name}' not available\n\n"
+                yield f"Agent '{agent_name}' not available\n\n"
                 continue
 
             self._orchestrator_stats["tasks_delegated"] += 1
@@ -604,15 +606,15 @@ Respond with JSON:
                 async for chunk in agent.process_task_stream(task, context):
                     chunks.append(chunk)
                     yield chunk
-                result = "".join(chunks)
+                result_text = "".join(chunks)
             else:
                 result = await agent.process_task(task, context)
-                yield str(result) + "\n\n"
+                result_text = self._extract_response_text(result)
+                yield result_text + "\n\n"
 
-            previous_result = result if isinstance(result, str) else str(result)
+            previous_result = result_text
 
-        # Final synthesis
-        yield "\n---\n✅ **Sequence complete**\n"
+        yield "\n---\nSequence complete\n"
 
     async def _execute_parallel(
         self,
@@ -646,7 +648,7 @@ Respond with JSON:
             else:
                 result_map[agent_name] = result
 
-        return self._synthesize_results(result_map, plan)
+        return await self._synthesize_results(result_map, plan)
 
     async def _execute_parallel_stream(
         self,
@@ -691,51 +693,200 @@ Respond with JSON:
     # RESULT SYNTHESIS
     # -------------------------------------------------------------------------
 
-    def _synthesize_results(self, results: dict[str, Any], plan: TaskPlan) -> Any:
+    def _serialize_result(self, value: Any) -> Any:
+        """Convert dataclasses and custom objects into JSON-serializable structures."""
+        if is_dataclass(value) and not isinstance(value, type):
+            return asdict(value)
+        if hasattr(value, "__dict__"):
+            return vars(value)
+        return str(value)
+
+    def _extract_response_text(self, result: Any) -> str:
+        """Extract a clean, human-readable string from an agent result, dict, or ExecutionResult."""
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result
+
+        # ExecutionResult or similar dataclass/object with stdout/stderr/success
+        if hasattr(result, "stdout") and hasattr(result, "success"):
+            if result.success:
+                stdout = (getattr(result, "stdout", "") or "").strip()
+                if stdout:
+                    return stdout
+                stderr = (getattr(result, "stderr", "") or "").strip()
+                if stderr:
+                    return stderr
+                return f"Completed (exit code {getattr(result, 'return_code', 0)})"
+            err = getattr(result, "error", None) or getattr(result, "stderr", None)
+            if err:
+                return str(err).strip()
+            return f"Execution failed (exit code {getattr(result, 'return_code', 1)})"
+
+        # ResearchReport or similar object
+        if hasattr(result, "executive_summary"):
+            parts = [str(result.executive_summary).strip()]
+            for section in getattr(result, "sections", []) or []:
+                if isinstance(section, dict):
+                    title = section.get("title", "")
+                    content = section.get("content", "")
+                    if title or content:
+                        parts.append(f"## {title}\n{content}".strip())
+            return "\n\n".join(p for p in parts if p)
+
+        if isinstance(result, dict):
+            for key in ("response", "content", "message", "summary", "analysis"):
+                val = result.get(key)
+                if val is not None and val != "":
+                    return val if isinstance(val, str) else self._extract_response_text(val)
+
+            if "stdout" in result or "return_code" in result:
+                if result.get("success", True):
+                    stdout = str(result.get("stdout") or "").strip()
+                    if stdout:
+                        return stdout
+                if result.get("error"):
+                    return str(result["error"]).strip()
+                if result.get("stderr"):
+                    return str(result["stderr"]).strip()
+
+            if result.get("error"):
+                return f"Error: {result['error']}"
+            if result.get("reason") and result.get("status"):
+                return f"{result['status']}: {result['reason']}"
+            if "result" in result and result["result"] is not None:
+                return self._extract_response_text(result["result"])
+
+            return json.dumps(result, indent=2, default=self._serialize_result)
+
+        return str(result)
+
+    async def _synthesize_results(self, results: dict[str, Any], plan: TaskPlan) -> Any:
         """Synthesize results from multiple agents."""
         if len(results) == 1:
             return list(results.values())[0]
 
-        synthesis = f"Task: {plan.original_task}\n\n"
-        synthesis += "Results from specialist agents:\n\n"
-
+        fallback_parts = [f"Task: {plan.original_task}", "", "Results from specialist agents:", ""]
         for agent_name, result in results.items():
-            synthesis += f"--- {agent_name.upper()} ---\n"
+            fallback_parts.append(f"--- {agent_name.upper()} ---")
             if isinstance(result, dict) and "error" in result:
-                synthesis += f"❌ Error: {result['error']}\n"
+                fallback_parts.append(f"Error: {result['error']}")
             else:
-                synthesis += f"{result}\n"
-            synthesis += "\n"
+                fallback_parts.append(self._extract_response_text(result))
+            fallback_parts.append("")
+        fallback_synthesis = "\n".join(fallback_parts).strip()
 
-        # If we have LLM, do intelligent synthesis
         if self.llm_client:
             try:
+                serialized = json.dumps(results, indent=2, default=self._serialize_result)
                 synth_prompt = f"""Synthesize these agent results into a coherent response:
 
 Original task: {plan.original_task}
 
 Results:
-{json.dumps(results, indent=2)}
+{serialized}
 
 Provide a unified, well-structured response."""
-                # This would call LLM
-                pass
-            except Exception:
-                pass
+                synthesized = await self._call_llm([
+                    {"role": "system", "content": "Synthesize specialist agent results into a clear, unified response."},
+                    {"role": "user", "content": synth_prompt},
+                ])
+                if isinstance(synthesized, str) and synthesized.strip():
+                    return synthesized
+            except Exception as e:
+                logger.warning(f"LLM result synthesis failed, using fallback: {e}")
 
-        return synthesis
+        return fallback_synthesis
 
     # -------------------------------------------------------------------------
     # HUMAN-IN-THE-LOOP
     # -------------------------------------------------------------------------
 
+    def _has_active_hud_clients(self) -> bool:
+        """Return True if at least one HUD WebSocket client is connected."""
+        ws_mgr = self.websocket_manager
+        if not ws_mgr:
+            return False
+        conn_mgr = getattr(ws_mgr, "connection_manager", ws_mgr)
+        if hasattr(conn_mgr, "get_room_members"):
+            return len(conn_mgr.get_room_members("hud")) > 0
+        if hasattr(conn_mgr, "rooms") and isinstance(conn_mgr.rooms, dict):
+            return len(conn_mgr.rooms.get("hud", ())) > 0
+        if hasattr(conn_mgr, "get_connection_count"):
+            return conn_mgr.get_connection_count() > 0
+        if hasattr(conn_mgr, "active_connections"):
+            return len(conn_mgr.active_connections) > 0
+        return False
+
+    async def _broadcast_ws(self, message: dict, room: str = "hud") -> None:
+        """Broadcast a message via WebSocketManager or its ConnectionManager."""
+        if not self.websocket_manager:
+            return
+        if hasattr(self.websocket_manager, "broadcast"):
+            await self.websocket_manager.broadcast(message, room=room)
+        elif hasattr(self.websocket_manager, "connection_manager") and hasattr(
+            self.websocket_manager.connection_manager, "broadcast"
+        ):
+            await self.websocket_manager.connection_manager.broadcast(message, room=room)
+
     def _requires_human_approval(self, task: str) -> bool:
-        """Check if task requires human approval."""
+        """Check if task requires human approval (only for explicit destructive commands when HUD is active)."""
         if not self.orchestrator_config.enable_human_in_loop:
             return False
 
-        task_lower = task.lower()
-        return any(keyword in task_lower for keyword in self.orchestrator_config.human_approval_required)
+        # Never block for 300s when no HUD WebSocket clients are connected to approve
+        if not self._has_active_hud_clients():
+            return False
+
+        task_stripped = task.strip()
+        if not task_stripped:
+            return False
+        task_lower = task_stripped.lower()
+
+        # Passive conversational questions / informational requests must never trigger approval
+        passive_prefixes = (
+            "what ", "what's ", "why ", "how ", "when ", "where ", "who ", "which ",
+            "explain ", "describe ", "define ", "summarize ", "compare ", "tell me ",
+            "can you explain", "could you explain", "would you explain",
+            "is there ", "are there ", "do you ", "does ", "did ", "should i ",
+        )
+        if task_lower.startswith(passive_prefixes):
+            return False
+        if task_stripped.endswith("?") and not re.match(
+            r"^(please\s+)?(delete|remove|erase|wipe|purge|destroy|drop|kill|terminate|shutdown|reboot|format)\b",
+            task_lower,
+        ):
+            return False
+
+        # Require explicit destructive execution command patterns
+        destructive_pattern = re.compile(
+            r"\b(?:"
+            r"delete|erase|wipe|purge|destroy|truncate|format|uninstall|"
+            r"rm\s+-[rf]+|rmdir|del\s+|"
+            r"drop\s+(?:table|database|schema)|"
+            r"kill\s+(?:process|pid|-9)|terminate\s+process|"
+            r"shutdown|poweroff|reboot|"
+            r"transfer\s+(?:money|funds)|make\s+payment|withdraw\s+funds|"
+            r"revoke\s+(?:access|identity|permission)|grant\s+admin|"
+            r"modify\s+system|system_modification"
+            r")\b",
+            re.IGNORECASE,
+        )
+        if destructive_pattern.search(task_lower):
+            return True
+
+        # Also respect custom configured keywords only when paired with an explicit execution verb
+        exec_verb_pattern = re.compile(
+            r"\b(?:run|execute|perform|apply|modify|change|update|remove|delete|send|transfer|deploy|call)\b",
+            re.IGNORECASE,
+        )
+        if exec_verb_pattern.search(task_lower):
+            for kw in self.orchestrator_config.human_approval_required:
+                kw_clean = kw.strip().lower()
+                if kw_clean and re.search(rf"\b{re.escape(kw_clean)}\b", task_lower):
+                    return True
+
+        return False
 
     async def _request_human_approval(self, task: str, context: AgentContext) -> bool:
         """Request human approval for sensitive task."""
@@ -753,15 +904,14 @@ Provide a unified, well-structured response."""
             })
 
         # Broadcast to HUD
-        if self.websocket_manager:
-            await self.websocket_manager.broadcast({
-                "type": "approval_request",
-                "payload": {
-                    "approval_id": approval_id,
-                    "task": task,
-                    "message": f"Approval required for: {task}",
-                },
-            }, room="hud")
+        await self._broadcast_ws({
+            "type": "approval_request",
+            "payload": {
+                "approval_id": approval_id,
+                "task": task,
+                "message": f"Approval required for: {task}",
+            },
+        }, room="hud")
 
         self._orchestrator_stats["human_approvals"] += 1
 
@@ -828,11 +978,10 @@ Provide a unified, well-structured response."""
         message = parameters.get("message", "")
         room = parameters.get("room", "hud")
 
-        if self.websocket_manager:
-            await self.websocket_manager.broadcast({
-                "type": "orchestrator_broadcast",
-                "payload": {"message": message},
-            }, room=room)
+        await self._broadcast_ws({
+            "type": "orchestrator_broadcast",
+            "payload": {"message": message},
+        }, room=room)
 
         return {"status": "broadcast_sent"}
 
@@ -864,12 +1013,15 @@ Provide a unified, well-structured response."""
         )
 
         if stream:
-            return self.process_task_stream(message, agent_context)
+            return self.chat_stream(message, ctx)
 
         result = await self.process_task(message, agent_context)
+        response_text = self._extract_response_text(result)
         if isinstance(result, dict):
-            return {"conversation_id": conv_id, **result}
-        return {"conversation_id": conv_id, "response": str(result)}
+            return {"conversation_id": conv_id, **result, "response": response_text}
+        if is_dataclass(result) and not isinstance(result, type):
+            return {"conversation_id": conv_id, **asdict(result), "response": response_text}
+        return {"conversation_id": conv_id, "response": response_text}
 
     async def execute_task(self, agent_name: str, task: str, context: dict | None = None) -> dict[str, Any]:
         """Execute a task directly on a named agent (or orchestrator)."""
@@ -890,17 +1042,18 @@ Provide a unified, well-structured response."""
         res = await agent.process_task(task, agent_context)
         return {"status": "success", "agent": agent_name, "result": res}
 
-    async def chat_stream(self, message: str, context: dict) -> AsyncGenerator[str, None]:
+    async def chat_stream(self, message: str, context: dict | None = None) -> AsyncGenerator[str, None]:
         """Streaming chat."""
+        ctx = context or {}
         agent_context = AgentContext(
-            conversation_id=context.get("conversation_id", str(uuid.uuid4())),
-            user_id=context.get("user_id"),
-            session_id=context.get("session_id"),
-            metadata=context,
+            conversation_id=ctx.get("conversation_id", str(uuid.uuid4())),
+            user_id=ctx.get("user_id"),
+            session_id=ctx.get("session_id"),
+            metadata=ctx,
         )
 
         async for chunk in self.process_task_stream(message, agent_context):
-            yield chunk
+            yield chunk if isinstance(chunk, str) else self._extract_response_text(chunk)
 
     # -------------------------------------------------------------------------
     # COMMAND HANDLING (from WebSocket)

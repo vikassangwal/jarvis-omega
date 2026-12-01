@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
+import wave
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -147,8 +149,22 @@ class HealthResponse(BaseModel):
 async def get_or_init_tts():
     """Get or initialize TTS engine."""
     tts = get_tts_engine()
-    # Initialize if needed
+    if hasattr(tts, "initialize") and not getattr(tts, "_initialized", False):
+        await tts.initialize()
     return tts
+
+
+def _ensure_wav_bytes(audio_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
+    """Wrap raw PCM bytes in a RIFF/WAV header so browsers can decode/play reliably."""
+    if not audio_bytes or audio_bytes[:4] in (b"RIFF", b"ID3\x03", b"OggS") or audio_bytes[:2] == b"\xff\xfb":
+        return audio_bytes
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_bytes)
+    return buf.getvalue()
 
 
 async def get_or_init_voice_manager():
@@ -329,8 +345,11 @@ async def synthesize(request: SynthesizeRequest):
         if len(result.audio) == 0:
             raise HTTPException(status_code=500, detail="No audio generated")
 
-        # Convert audio to base64
-        audio_bytes = result.to_bytes()
+        # Convert audio to browser-playable WAV bytes
+        audio_bytes = _ensure_wav_bytes(
+            result.to_bytes(),
+            sample_rate=getattr(result, "sample_rate", 24000) or 24000,
+        )
         audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
 
         return SynthesizeResponse(
@@ -376,7 +395,10 @@ async def synthesize_with_profile(
         if len(result.audio) == 0:
             raise HTTPException(status_code=500, detail="No audio generated")
 
-        audio_bytes = result.to_bytes()
+        audio_bytes = _ensure_wav_bytes(
+            result.to_bytes(),
+            sample_rate=getattr(result, "sample_rate", 24000) or 24000,
+        )
         audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
 
         return SynthesizeResponse(
@@ -452,7 +474,7 @@ async def update_settings(update: VoiceSettingsUpdate):
         if update.tts_engine is not None:
             config.tts_engine = update.tts_engine
 
-        return await get_settings()
+        return await get_voice_settings()
     except Exception as e:
         logger.error(f"Failed to update settings: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -661,4 +683,65 @@ async def voice_websocket(websocket: WebSocket):
         logger.error(f"Voice WebSocket error: {e}")
     finally:
         if is_listening:
-            await manager.stop_listening()
+            await manager.stop()
+
+
+class TranscribeRequest(BaseModel):
+    audio_base64: str = Field(..., min_length=1)
+    mime_type: str = "audio/webm"
+    language: str = "en"
+
+
+@router.post("/transcribe")
+async def transcribe_audio(request: TranscribeRequest) -> dict[str, Any]:
+    """Transcribe base64 audio to text using available backend STT engine."""
+    import tempfile
+    from pathlib import Path
+
+    try:
+        raw_b64 = request.audio_base64.split(",", 1)[-1]
+        audio_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}")
+
+    ext = ".wav" if "wav" in request.mime_type.lower() else ".webm"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = Path(tmp.name)
+
+        # Try faster-whisper if installed
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            segments, info = model.transcribe(str(tmp_path), language=request.language or None)
+            text = " ".join(seg.text.strip() for seg in segments).strip()
+            return {"ok": True, "text": text, "engine": "faster-whisper", "language": getattr(info, "language", request.language)}
+        except ImportError:
+            pass
+
+        # Try SpeechRecognition (only natively handles WAV/AIFF/FLAC without ffmpeg)
+        if ext == ".wav":
+            try:
+                import speech_recognition as sr  # type: ignore
+
+                rec = sr.Recognizer()
+                with sr.AudioFile(str(tmp_path)) as source:
+                    audio_data = rec.record(source)
+                text = rec.recognize_google(audio_data, language=request.language or "en-US")
+                return {"ok": True, "text": text, "engine": "speech_recognition", "language": request.language}
+            except ImportError:
+                pass
+            except Exception as stt_exc:
+                return {"ok": False, "text": "", "error": f"SpeechRecognition failed: {stt_exc}"}
+
+        return {
+            "ok": False,
+            "text": "",
+            "error": "No backend STT engine available (use browser SpeechRecognition or install faster-whisper)",
+        }
+    finally:
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)

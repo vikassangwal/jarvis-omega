@@ -1,92 +1,23 @@
-import { useState, useEffect, useMemo } from 'react'
-import { useVegaStore } from '@stores/vegaStore'
-import { useSettingsStore } from '@stores/settingsStore'
-import { Cpu, HardDrive, MemoryStick, Wifi, Battery, Zap, AlertTriangle, TrendingUp, TrendingDown, Minimize, Maximize } from 'lucide-react'
+import { useState, useEffect, useRef } from 'react'
+import { useVegaStore, type SystemMetrics } from '@stores/vegaStore'
+import { Cpu, HardDrive, MemoryStick, Wifi, Battery, Zap, TrendingUp, TrendingDown, Minimize, Maximize } from 'lucide-react'
 
-interface SystemMetrics {
-  cpu_percent: number
-  cpu_per_core: number[]
-  cpu_freq_mhz: number
-  load_avg: [number, number, number]
-  memory_total: number
-  memory_available: number
-  memory_used: number
-  memory_percent: number
-  swap_percent: number
-  disk_total: number
-  disk_used: number
-  disk_free: number
-  disk_percent: number
-  disk_io_read_mb: number
-  disk_io_write_mb: number
-  net_bytes_sent: number
-  net_bytes_recv: number
-  net_packets_sent: number
-  net_packets_recv: number
-  net_errors: number
-  net_drop: number
-  interfaces: Record<string, { addresses: Array<{ family: string; address: string }>; is_up: boolean; speed: number }>
-  battery_percent: number | null
-  battery_plugged: boolean | null
-  battery_time_left: number | null
-  process_count: number
-  top_processes: Array<{ pid: number; name: string; username: string; cpu_percent: number; memory_percent: number; status: string; started: number; cmdline: string[] }>
-  gpu_percent: number | null
-  gpu_memory_percent: number | null
-  gpu_temp_c: number | null
-  custom_metrics: Record<string, number>
-}
-
-export function SystemPanel() {
-  const { systemMetrics: storeMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
-  const systemMetrics = storeMetrics || getEmptyMetrics()
-  const { settings } = useSettingsStore()
-  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
-    cpu: true,
-    memory: true,
-    disk: true,
-    network: true,
-    gpu: true,
-    battery: true,
-    processes: false,
-  })
-
-  const metrics = useMemo(() => systemMetrics || getEmptyMetrics(), [systemMetrics])
-
-  const formatBytes = (bytes: number) => {
-    if (bytes === 0) return '0 B'
-    const k = 1024
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-    const i = Math.floor(Math.log(bytes) / Math.log(k))
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
-  }
-
-  const formatFreq = (mhz: number) => {
-    return mhz >= 1000 ? `${(mhz / 1000).toFixed(1)} GHz` : `${Math.round(mhz)} MHz`
-  }
-
-  const getUsageColor = (percent: number) => {
-    if (percent >= 90) return 'text-vega-red'
-    if (percent >= 75) return 'text-vega-amber'
-    if (percent >= 50) return 'text-vega-gold'
-    return 'text-vega-green'
-  }
-
-  const getUsageBg = (percent: number) => {
-    if (percent >= 90) return 'bg-vega-red/20'
-    if (percent >= 75) return 'bg-vega-amber/20'
-    if (percent >= 50) return 'bg-vega-gold/20'
-    return 'bg-vega-green/20'
-  }
-
-  const MetricCard = ({ label, value, unit = '', icon: Icon, color = 'text-vega-accent', trend }: {
-    label: string
-    value: string | number
-    unit?: string
-    icon: React.ReactNode
-    color?: string
-    trend?: 'up' | 'down' | 'stable'
-  }) => (
+function MetricCard({
+  label,
+  value,
+  unit = '',
+  icon: Icon,
+  color = 'text-vega-accent',
+  trend,
+}: {
+  label: string
+  value: string | number
+  unit?: string
+  icon: React.ReactNode
+  color?: string
+  trend?: 'up' | 'down' | 'stable'
+}) {
+  return (
     <div className="glass-panel p-4 rounded-xl">
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
@@ -107,6 +38,95 @@ export function SystemPanel() {
       </div>
     </div>
   )
+}
+
+export function SystemPanel() {
+  const { systemMetrics: storeMetrics, updateSystemMetrics } = useVegaStore((state) => ({
+    systemMetrics: state.systemMetrics,
+    updateSystemMetrics: state.updateSystemMetrics,
+  }))
+  const systemMetrics = storeMetrics || getEmptyMetrics()
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
+    cpu: true,
+    memory: true,
+    disk: true,
+    network: true,
+    gpu: true,
+    battery: true,
+    processes: false,
+  })
+  const prevSampleRef = useRef<SystemMetrics | null>(null)
+  const [trends, setTrends] = useState<Record<'cpu' | 'memory' | 'disk' | 'gpu', 'up' | 'down' | 'stable'>>({
+    cpu: 'stable',
+    memory: 'stable',
+    disk: 'stable',
+    gpu: 'stable',
+  })
+  const [netRates, setNetRates] = useState<{ down: number; up: number }>({ down: 0, up: 0 })
+
+  useEffect(() => {
+    let cancelled = false
+    const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
+    const sysUrl = isTauri ? 'http://127.0.0.1:8080/api/v1/system' : '/api/v1/system'
+
+    fetch(sysUrl)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || typeof data !== 'object') return
+        const rawTs = data.timestamp
+        const ts = typeof rawTs === 'number' ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : Date.now()
+        const cpu = data.cpu_percent ?? 0
+        const memory = data.memory_percent ?? 0
+        const disk = data.disk_percent ?? 0
+        updateSystemMetrics({
+          ...data,
+          cpu,
+          memory,
+          disk,
+          network: {
+            up: data.net_bytes_sent ?? 0,
+            down: data.net_bytes_recv ?? 0,
+          },
+          battery:
+            data.battery_percent != null
+              ? { level: data.battery_percent, charging: Boolean(data.battery_plugged) }
+              : undefined,
+          timestamp: ts,
+        })
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [updateSystemMetrics])
+
+  useEffect(() => {
+    if (!storeMetrics) return
+    const prev = prevSampleRef.current
+    if (prev && storeMetrics.timestamp !== prev.timestamp) {
+      setTrends({
+        cpu: computeTrend(storeMetrics.cpu_percent ?? storeMetrics.cpu, prev.cpu_percent ?? prev.cpu),
+        memory: computeTrend(storeMetrics.memory_percent ?? storeMetrics.memory, prev.memory_percent ?? prev.memory),
+        disk: computeTrend(storeMetrics.disk_percent ?? storeMetrics.disk, prev.disk_percent ?? prev.disk),
+        gpu: computeTrend(storeMetrics.gpu_percent ?? null, prev.gpu_percent ?? null),
+      })
+
+      const dtSec = (storeMetrics.timestamp - prev.timestamp) / 1000
+      if (dtSec > 0) {
+        const rxDiff = (storeMetrics.net_bytes_recv ?? 0) - (prev.net_bytes_recv ?? 0)
+        const txDiff = (storeMetrics.net_bytes_sent ?? 0) - (prev.net_bytes_sent ?? 0)
+        setNetRates({
+          down: rxDiff >= 0 ? rxDiff / dtSec : 0,
+          up: txDiff >= 0 ? txDiff / dtSec : 0,
+        })
+      }
+    }
+    prevSampleRef.current = storeMetrics
+  }, [storeMetrics])
+
+  const getTrend = (metric: 'cpu' | 'memory' | 'disk' | 'gpu'): 'up' | 'down' | 'stable' => trends[metric]
+  const freqParts = formatFreq(systemMetrics.cpu_freq_mhz || 0).split(' ')
 
   return (
     <div className="flex flex-col h-full glass-panel overflow-hidden">
@@ -161,8 +181,8 @@ export function SystemPanel() {
                 />
                 <MetricCard
                   label="Frequency"
-                  value={systemMetrics?.cpu_freq_mhz ? `${(systemMetrics.cpu_freq_mhz / 1000).toFixed(1)}` : '0'}
-                  unit="GHz"
+                  value={freqParts[0]}
+                  unit={freqParts[1]}
                   icon={<Zap className="w-4 h-4" />}
                   color="text-vega-gold"
                 />
@@ -347,13 +367,13 @@ export function SystemPanel() {
                   <div className="grid grid-cols-4 gap-4">
                     <MetricCard
                       label="Download"
-                      value={`${formatBytes(systemMetrics?.net_bytes_recv || 0)}/s`}
+                      value={`${formatBytes(netRates.down)}/s`}
                       icon={<Wifi className="w-4 h-4" />}
                       color="text-vega-green"
                     />
                     <MetricCard
                       label="Upload"
-                      value={`${formatBytes(systemMetrics?.net_bytes_sent || 0)}/s`}
+                      value={`${formatBytes(netRates.up)}/s`}
                       icon={<Wifi className="w-4 h-4" />}
                       color="text-vega-accent"
                     />
@@ -529,23 +549,26 @@ export function SystemPanel() {
                         </tr>
                       </thead>
                       <tbody>
-                        {systemMetrics.top_processes?.slice(0, 10).map((proc, i) => (
-                          <tr key={proc.pid} className="border-b border-vega-border/30 hover:bg-vega-panel/30">
-                            <td className="px-3 py-2 font-mono text-vega-accent/70">{proc.pid}</td>
-                            <td className="px-3 py-2 max-w-[200px] truncate">{proc.name}</td>
-                            <td className="px-3 py-2 text-right font-mono">{proc.cpu_percent?.toFixed(1) || 0}%</td>
-                            <td className="px-3 py-2 text-right">{proc.memory_percent?.toFixed(1) || 0}%</td>
-                            <td className="px-3 py-2">
-                              <span className={`px-2 py-0.5 rounded text-xs ${
-                                proc.status === 'running' ? 'bg-vega-green/20 text-vega-green' :
-                                proc.status === 'sleeping' ? 'bg-vega-accent/20 text-vega-accent' :
-                                'bg-vega-amber/20 text-vega-amber'
-                              }`}>
-                                {proc.status}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
+                        {systemMetrics.top_processes?.slice(0, 10).map((proc) => {
+                          const procStatus = proc.status || 'running'
+                          return (
+                            <tr key={proc.pid} className="border-b border-vega-border/30 hover:bg-vega-panel/30">
+                              <td className="px-3 py-2 font-mono text-vega-accent/70">{proc.pid}</td>
+                              <td className="px-3 py-2 max-w-[200px] truncate">{proc.name}</td>
+                              <td className="px-3 py-2 text-right font-mono">{proc.cpu_percent?.toFixed(1) || 0}%</td>
+                              <td className="px-3 py-2 text-right">{proc.memory_percent?.toFixed(1) || 0}%</td>
+                              <td className="px-3 py-2">
+                                <span className={`px-2 py-0.5 rounded text-xs ${
+                                  procStatus === 'running' ? 'bg-vega-green/20 text-vega-green' :
+                                  procStatus === 'sleeping' ? 'bg-vega-accent/20 text-vega-accent' :
+                                  'bg-vega-amber/20 text-vega-amber'
+                                }`}>
+                                  {procStatus}
+                                </span>
+                              </td>
+                            </tr>
+                          )
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -560,7 +583,8 @@ export function SystemPanel() {
 // Helper functions
 function getEmptyMetrics(): SystemMetrics {
   return {
-    cpu_percent: 0, cpu_per_core: [], cpu_freq_mhz: 0, load_avg: [0,0,0],
+    cpu: 0, memory: 0, disk: 0, network: { up: 0, down: 0 }, timestamp: 0,
+    cpu_percent: 0, cpu_per_core: [], cpu_freq_mhz: 0, load_avg: [0, 0, 0],
     memory_total: 0, memory_available: 0, memory_used: 0, memory_percent: 0, swap_percent: 0,
     disk_total: 0, disk_used: 0, disk_free: 0, disk_percent: 0,
     disk_io_read_mb: 0, disk_io_write_mb: 0,
@@ -575,10 +599,10 @@ function getEmptyMetrics(): SystemMetrics {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
+  if (!bytes || bytes <= 0) return '0 B'
   const k = 1024
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)))
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
 }
 
@@ -593,7 +617,11 @@ function getUsageColor(percent: number): string {
   return 'text-vega-green'
 }
 
-function getTrend(_metric: string): 'up' | 'down' | 'stable' {
+function computeTrend(current: number | null | undefined, previous: number | null | undefined): 'up' | 'down' | 'stable' {
+  if (typeof current !== 'number' || typeof previous !== 'number') return 'stable'
+  const delta = current - previous
+  if (delta > 0.2) return 'up'
+  if (delta < -0.2) return 'down'
   return 'stable'
 }
 

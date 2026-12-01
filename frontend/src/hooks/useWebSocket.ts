@@ -5,7 +5,7 @@ Native WebSocket client matching FastAPI /ws endpoint with shared connection,
 automatic reconnection, request/response correlation, and store integration.
 */
 import { useEffect, useState, useCallback } from 'react'
-import { useVegaStore } from '@stores/vegaStore'
+import { useVegaStore, type VisionDetection } from '@stores/vegaStore'
 import type { WSMessage } from '@/types/protocol'
 
 type ConnectionQuality = 'excellent' | 'good' | 'poor' | 'disconnected'
@@ -23,6 +23,7 @@ interface UseWebSocketReturn {
   connect: () => void
   disconnect: () => void
   send: (type: string, payload?: any, requestId?: string) => Promise<any>
+  sendApprovalResponse: (approvalId: string, approved: boolean) => Promise<any>
   on: (event: string, handler: Handler) => () => void
   emit: (type: string, payload?: any) => void
 }
@@ -79,6 +80,65 @@ function dispatchHandlers(event: string, payload: any) {
   })
 }
 
+function normalizeTimestampMs(ts: unknown): number {
+  if (typeof ts !== 'number' || Number.isNaN(ts)) return Date.now()
+  return ts < 1e12 ? ts * 1000 : ts
+}
+
+const VALID_DETECTION_TYPES = new Set<VisionDetection['type']>([
+  'object',
+  'face',
+  'gesture',
+  'hand',
+  'pose',
+  'text',
+  'screen',
+  'screen_ui',
+])
+
+function normalizeVisionDetection(
+  raw: any,
+  frameMeta: { width?: number; height?: number; latency_ms?: number; timestamp?: unknown }
+): VisionDetection {
+  const rawType = raw?.type === 'scene' ? 'screen' : raw?.type
+  const type: VisionDetection['type'] = VALID_DETECTION_TYPES.has(rawType) ? rawType : 'object'
+
+  let bbox = { x: 0, y: 0, width: 0, height: 0 }
+  if (Array.isArray(raw?.bbox)) {
+    bbox = {
+      x: Number(raw.bbox[0] ?? 0),
+      y: Number(raw.bbox[1] ?? 0),
+      width: Number(raw.bbox[2] ?? 0),
+      height: Number(raw.bbox[3] ?? 0),
+    }
+  } else if (raw?.bbox && typeof raw.bbox === 'object') {
+    bbox = {
+      x: Number(raw.bbox.x ?? 0),
+      y: Number(raw.bbox.y ?? 0),
+      width: Number(raw.bbox.width ?? 0),
+      height: Number(raw.bbox.height ?? 0),
+    }
+  }
+
+  const metadata: Record<string, any> = {
+    ...(raw?.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}),
+    ...(frameMeta.width !== undefined ? { width: frameMeta.width } : {}),
+    ...(frameMeta.height !== undefined ? { height: frameMeta.height } : {}),
+    ...(frameMeta.latency_ms !== undefined ? { latency_ms: frameMeta.latency_ms } : {}),
+  }
+
+  return {
+    id: String(raw?.id || crypto.randomUUID()),
+    type,
+    label: String(raw?.label || type),
+    confidence: typeof raw?.confidence === 'number' ? raw.confidence : 1.0,
+    bbox,
+    metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+    source: raw?.source === 'screen' ? 'screen' : 'webcam',
+    timestamp: normalizeTimestampMs(raw?.timestamp ?? frameMeta.timestamp),
+  }
+}
+
 function connectSocket() {
   if (sharedSocket && (sharedSocket.readyState === WebSocket.OPEN || sharedSocket.readyState === WebSocket.CONNECTING)) {
     return
@@ -103,6 +163,7 @@ function connectSocket() {
       }, 30000)
 
       ws.send(JSON.stringify({ type: 'get_state', requestId: `init-${Date.now()}`, payload: {} }))
+      ws.send(JSON.stringify({ type: 'subscribe', requestId: `sub-vision-${Date.now()}`, payload: { room: 'vision' } }))
     }
 
     ws.onmessage = (evt) => {
@@ -149,30 +210,156 @@ function connectSocket() {
         }
       }
 
+      if (type === 'chat_chunk') {
+        const p: any = payload || {}
+        const msgId: string | undefined = p.message_id
+        const chunkText = String(p.chunk ?? p.content ?? '')
+        if (msgId) {
+          const store = useVegaStore.getState()
+          const existing = store.messages.find((m) => m.id === msgId)
+          if (existing) {
+            if (chunkText) {
+              store.appendToMessage(msgId, chunkText)
+            }
+          } else {
+            store.addMessage({
+              id: msgId,
+              role: 'assistant',
+              content: chunkText,
+              timestamp: Date.now(),
+              streaming: true,
+            })
+          }
+          store.setStreaming(true)
+        }
+      }
+
+      if (type === 'chat_complete') {
+        const p: any = payload || {}
+        const msgId: string | undefined = p.message_id
+        const finalContent = typeof p.content === 'string'
+          ? p.content
+          : typeof p.response === 'string'
+          ? p.response
+          : ''
+        const store = useVegaStore.getState()
+        if (msgId) {
+          const existing = store.messages.find((m) => m.id === msgId)
+          if (existing) {
+            store.updateMessage(msgId, finalContent || existing.content, false)
+          } else if (finalContent) {
+            store.addMessage({
+              id: msgId,
+              role: 'assistant',
+              content: finalContent,
+              timestamp: Date.now(),
+              streaming: false,
+            })
+          }
+        }
+        store.setStreaming(false)
+      }
+
+      if (type === 'vision_result' || type === 'vision_detection') {
+        const p: any = payload || {}
+        const store = useVegaStore.getState()
+        const frameMeta = {
+          width: typeof p.width === 'number' ? p.width : undefined,
+          height: typeof p.height === 'number' ? p.height : undefined,
+          latency_ms: typeof p.latency_ms === 'number' ? p.latency_ms : undefined,
+          timestamp: p.timestamp,
+        }
+        const rawDetections = Array.isArray(p.detections)
+          ? p.detections
+          : p.label || p.type
+          ? [p]
+          : []
+        rawDetections.forEach((raw: any) => {
+          store.addDetection(normalizeVisionDetection(raw, frameMeta))
+        })
+      }
+
+      if (type === 'approval_request') {
+        const p: any = payload || {}
+        useVegaStore.getState().setPendingApproval({
+          approval_id: String(p.approval_id || ''),
+          task: String(p.task || ''),
+          message: String(p.message || `Approval required for: ${p.task || 'action'}`),
+          timeout: typeof p.timeout === 'number' ? p.timeout : 300,
+          timestamp: Date.now(),
+        })
+      }
+
       if (type === 'system_metrics') {
         const p: any = payload || {}
+        const cpuPercent = p.cpu_percent ?? p.cpu ?? 0
+        const memoryPercent = p.memory_percent ?? p.memory ?? 0
+        const diskPercent = p.disk_percent ?? p.disk ?? 0
         useVegaStore.getState().updateSystemMetrics({
-          ...p,
-          cpu: p.cpu_percent ?? p.cpu ?? 0,
-          memory: p.memory_percent ?? p.memory ?? 0,
-          disk: p.disk_percent ?? p.disk ?? 0,
+          cpu: cpuPercent,
+          memory: memoryPercent,
+          disk: diskPercent,
           network: p.network ?? {
             up: p.net_bytes_sent ?? 0,
             down: p.net_bytes_recv ?? 0,
           },
+          gpu: p.gpu_percent != null
+            ? {
+                usage: p.gpu_percent,
+                memory: p.gpu_memory_percent ?? 0,
+                temp: p.gpu_temp_c ?? 0,
+              }
+            : p.gpu,
           battery: p.battery_percent != null
             ? { level: p.battery_percent, charging: Boolean(p.battery_plugged) }
             : p.battery,
-          timestamp: p.timestamp ?? Date.now(),
+          cpu_percent: cpuPercent,
+          cpu_per_core: Array.isArray(p.cpu_per_core) ? p.cpu_per_core : [],
+          cpu_freq_mhz: p.cpu_freq_mhz ?? 0,
+          load_avg: p.load_avg,
+          memory_total: p.memory_total ?? 0,
+          memory_available: p.memory_available ?? 0,
+          memory_used: p.memory_used ?? 0,
+          memory_percent: memoryPercent,
+          swap_percent: p.swap_percent ?? 0,
+          disk_total: p.disk_total ?? 0,
+          disk_used: p.disk_used ?? 0,
+          disk_free: p.disk_free ?? 0,
+          disk_percent: diskPercent,
+          disk_io_read_mb: p.disk_io_read_mb,
+          disk_io_write_mb: p.disk_io_write_mb,
+          net_bytes_sent: p.net_bytes_sent ?? 0,
+          net_bytes_recv: p.net_bytes_recv ?? 0,
+          net_packets_sent: p.net_packets_sent ?? 0,
+          net_packets_recv: p.net_packets_recv ?? 0,
+          net_errors: p.net_errors ?? 0,
+          net_drop: p.net_drop ?? 0,
+          interfaces: p.interfaces,
+          battery_percent: p.battery_percent ?? null,
+          battery_plugged: p.battery_plugged ?? null,
+          battery_time_left: p.battery_time_left ?? null,
+          process_count: p.process_count ?? 0,
+          top_processes: Array.isArray(p.top_processes) ? p.top_processes : [],
+          gpu_percent: p.gpu_percent ?? null,
+          gpu_memory_percent: p.gpu_memory_percent ?? null,
+          gpu_temp_c: p.gpu_temp_c ?? null,
+          custom_metrics: p.custom_metrics,
+          timestamp: normalizeTimestampMs(p.timestamp),
         })
       }
 
       if (type === 'notification') {
-        const p: any = payload
+        const p: any = payload || {}
         useVegaStore.getState().addNotification({
-          type: p.level || 'info',
+          id: p.id,
+          type: p.level || p.type || 'info',
           title: p.title || 'Notification',
           message: p.message || '',
+          timestamp: normalizeTimestampMs(p.timestamp),
+          source: p.source || 'system',
+          data: p.data,
+          metadata: p.metadata ?? p.data,
+          actions: Array.isArray(p.actions) ? p.actions : undefined,
         })
       }
 
@@ -297,12 +484,24 @@ export function useWebSocket(): UseWebSocketReturn {
     })
   }, [])
 
+  const sendApprovalResponse = useCallback(async (approvalId: string, approved: boolean) => {
+    try {
+      return await send('approval_response', { approval_id: approvalId, approved })
+    } finally {
+      const current = useVegaStore.getState().pendingApproval
+      if (current?.approval_id === approvalId) {
+        useVegaStore.getState().setPendingApproval(null)
+      }
+    }
+  }, [send])
+
   return {
     isConnected,
     connectionQuality,
     connect,
     disconnect,
     send,
+    sendApprovalResponse,
     on,
     emit,
   }

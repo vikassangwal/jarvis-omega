@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 import time
@@ -119,6 +120,7 @@ class AppState:
         self.llm_client = None
         self.voice_engine = None
         self.vision_engine = None
+        self.circuit_breakers: dict[str, Any] = {}
         self.background_tasks: set[asyncio.Task] = set()
         self.shutdown_event = asyncio.Event()
 
@@ -419,43 +421,50 @@ class WebSocketManager:
         if not message_text:
             return {"error": "Message is required"}
 
-        if stream:
-            full_text = ""
-            async for chunk in app_state.orchestrator.chat_stream(message_text, context):
-                full_text += chunk
+        try:
+            if stream:
+                full_text = ""
+                async for chunk in app_state.orchestrator.chat_stream(message_text, context):
+                    full_text += chunk
+                    await self.connection_manager.send_personal_message(client_id, {
+                        "type": "chat_chunk",
+                        "payload": {
+                            "message_id": message_id,
+                            "chunk": chunk,
+                            "content": chunk,
+                            "done": False,
+                        },
+                    })
                 await self.connection_manager.send_personal_message(client_id, {
-                    "type": "chat_chunk",
+                    "type": "chat_complete",
                     "payload": {
                         "message_id": message_id,
-                        "chunk": chunk,
-                        "done": False,
+                        "content": full_text,
+                        "response": full_text,
+                        "done": True,
                     },
                 })
+                return {"status": "streamed", "message_id": message_id, "response": full_text}
+
+            result = await app_state.orchestrator.chat(message_text, context, stream=False)
+            content = result.get("response") if isinstance(result, dict) and "response" in result else result
+            if not isinstance(content, str):
+                import json as _json
+                content = _json.dumps(content, default=str)
+
             await self.connection_manager.send_personal_message(client_id, {
-                "type": "chat_complete",
+                "type": "chat_response",
                 "payload": {
                     "message_id": message_id,
-                    "content": full_text,
-                    "done": True,
+                    "content": content,
+                    "raw": result,
                 },
             })
-            return {"status": "streamed", "message_id": message_id, "response": full_text}
-
-        result = await app_state.orchestrator.chat(message_text, context, stream=False)
-        content = result.get("response") if isinstance(result, dict) and "response" in result else result
-        if not isinstance(content, str):
-            import json as _json
-            content = _json.dumps(content, default=str)
-
-        await self.connection_manager.send_personal_message(client_id, {
-            "type": "chat_response",
-            "payload": {
-                "message_id": message_id,
-                "content": content,
-                "raw": result,
-            },
-        })
-        return {"status": "ok", "message_id": message_id, "response": content, "raw": result}
+            return {"status": "ok", "message_id": message_id, "response": content, "raw": result}
+        except Exception as exc:
+            err_msg = f"Chat error: {exc}"
+            logger.error(err_msg)
+            return {"error": str(exc), "message_id": message_id}
 
     async def _handle_approval_response(self, client_id: str, payload: dict) -> dict:
         if not app_state.orchestrator:
@@ -498,9 +507,12 @@ class WebSocketManager:
         return {"error": "Voice engine not initialized"}
 
     async def _handle_vision_frame(self, client_id: str, payload: dict) -> dict:
-        if app_state.vision_engine:
-            return await app_state.vision_engine.process_frame(payload)
-        return {"error": "Vision engine not initialized"}
+        result = await _analyze_vision_payload(payload)
+        await self.connection_manager.broadcast({
+            "type": "vision_result",
+            "payload": result,
+        }, room="vision")
+        return result
 
     async def broadcast_agent_status(self, agent: str, status: str, data: dict | None = None) -> None:
         await self.connection_manager.broadcast({
@@ -569,13 +581,32 @@ async def startup() -> None:
         await app_state.memory_manager.initialize()
         logger.info("✅ Memory manager initialized")
 
-        # Initialize tool registry & LLM client
+        # Initialize tool registry, LLM client, circuit breakers & inference manager
         from tools.tool_registry import get_tool_registry
         from core.llm_client import get_llm_client
+        from core.circuit_breaker import (
+            get_ollama_circuit_breaker,
+            get_database_circuit_breaker,
+            get_redis_circuit_breaker,
+            get_neo4j_circuit_breaker,
+            get_chromadb_circuit_breaker,
+        )
 
         app_state.tool_registry = get_tool_registry(register_builtin=True)
         app_state.llm_client = get_llm_client()
-        logger.info("✅ Tool registry & LLM client initialized")
+        app_state.circuit_breakers = {
+            "ollama": get_ollama_circuit_breaker(),
+            "database": get_database_circuit_breaker(),
+            "redis": get_redis_circuit_breaker(),
+            "neo4j": get_neo4j_circuit_breaker(),
+            "chromadb": get_chromadb_circuit_breaker(),
+        }
+        try:
+            from core.inference_providers import get_inference_manager
+            get_inference_manager()
+        except Exception as ie:
+            logger.warning(f"Inference manager init deferred: {ie}")
+        logger.info("✅ Tool registry, LLM client & circuit breakers initialized")
 
         # Initialize orchestrator (multi-agent brain)
         from agents.orchestrator import Orchestrator
@@ -698,25 +729,192 @@ async def shutdown() -> None:
     logger.info("👋 JARVIS OMEGA shutdown complete")
 
 
+def _collect_system_metrics(interval: float = 0.2) -> dict[str, Any]:
+    """Collect real OS CPU, memory, disk, network, battery, and process telemetry via psutil."""
+    import psutil
+
+    cpu_percent = float(psutil.cpu_percent(interval=interval))
+    try:
+        cpu_per_core = [float(c) for c in psutil.cpu_percent(interval=None, percpu=True)]
+    except Exception:
+        cpu_per_core = []
+    try:
+        freq = psutil.cpu_freq()
+        cpu_freq_mhz = round(float(freq.current), 1) if freq and freq.current else 0.0
+    except Exception:
+        cpu_freq_mhz = 0.0
+
+    vm = psutil.virtual_memory()
+    try:
+        swap_percent = float(psutil.swap_memory().percent)
+    except Exception:
+        swap_percent = 0.0
+
+    disk_root = os.path.abspath(os.sep)
+    du = psutil.disk_usage(disk_root)
+
+    try:
+        net = psutil.net_io_counters()
+        net_sent = int(net.bytes_sent)
+        net_recv = int(net.bytes_recv)
+        net_pkts_sent = int(net.packets_sent)
+        net_pkts_recv = int(net.packets_recv)
+    except Exception:
+        net_sent = net_recv = net_pkts_sent = net_pkts_recv = 0
+
+    try:
+        batt = psutil.sensors_battery()
+        battery_percent = round(float(batt.percent), 1) if batt is not None else None
+        battery_plugged = bool(batt.power_plugged) if batt is not None else None
+        battery_time_left = (
+            int(batt.secsleft)
+            if batt is not None and batt.secsleft not in (None, psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN)
+            else None
+        )
+    except Exception:
+        battery_percent = None
+        battery_plugged = None
+        battery_time_left = None
+
+    top_processes: list[dict[str, Any]] = []
+    process_count = 0
+    try:
+        procs = list(psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]))
+        process_count = len(procs)
+        ranked = sorted(
+            (p.info for p in procs if p.info.get("name")),
+            key=lambda info: (info.get("cpu_percent") or 0.0) + (info.get("memory_percent") or 0.0),
+            reverse=True,
+        )[:8]
+        for info in ranked:
+            top_processes.append({
+                "pid": info["pid"],
+                "name": info["name"],
+                "cpu_percent": round(float(info.get("cpu_percent") or 0.0), 1),
+                "memory_percent": round(float(info.get("memory_percent") or 0.0), 1),
+            })
+    except Exception:
+        pass
+
+    return {
+        "cpu_percent": round(cpu_percent, 1),
+        "cpu_per_core": cpu_per_core,
+        "cpu_freq_mhz": cpu_freq_mhz,
+        "memory_percent": round(float(vm.percent), 1),
+        "memory_total": int(vm.total),
+        "memory_used": int(vm.used),
+        "memory_available": int(vm.available),
+        "swap_percent": round(swap_percent, 1),
+        "disk_percent": round(float(du.percent), 1),
+        "disk_total": int(du.total),
+        "disk_used": int(du.used),
+        "disk_free": int(du.free),
+        "net_bytes_sent": net_sent,
+        "net_bytes_recv": net_recv,
+        "net_packets_sent": net_pkts_sent,
+        "net_packets_recv": net_pkts_recv,
+        "battery_percent": battery_percent,
+        "battery_plugged": battery_plugged,
+        "battery_time_left": battery_time_left,
+        "process_count": process_count,
+        "top_processes": top_processes,
+        "timestamp": time.time(),
+    }
+
+
+def _data_dir() -> Path:
+    data_root = getattr(get_settings(), "data_dir", None) or (Path(__file__).parent / "data")
+    p = Path(data_root)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _load_json_list(filename: str) -> list[dict[str, Any]]:
+    path = _data_dir() / filename
+    if not path.exists():
+        return []
+    try:
+        import json as _json
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_json_list(filename: str, items: list[dict[str, Any]]) -> None:
+    import json as _json
+    path = _data_dir() / filename
+    path.write_text(_json.dumps(items, indent=2), encoding="utf-8")
+
+
+async def _analyze_vision_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Analyze a base64 image frame via VisionEngine if enabled or lightweight image inspector."""
+    started = time.perf_counter()
+    if app_state.vision_engine:
+        normalized = dict(payload)
+        if "frame_data" in normalized and "frame" not in normalized:
+            normalized["frame"] = normalized["frame_data"]
+        return await app_state.vision_engine.process_frame(normalized)
+
+    raw_b64 = payload.get("frame_data") or payload.get("frame") or payload.get("image_base64") or ""
+    source = payload.get("source", "webcam")
+    width = int(payload.get("width") or 0)
+    height = int(payload.get("height") or 0)
+    detections: list[dict[str, Any]] = []
+
+    if raw_b64:
+        import base64 as _b64
+        encoded = raw_b64.split(",", 1)[-1]
+        img_bytes = _b64.b64decode(encoded)
+        mean_luma = None
+        try:
+            import io as _io
+            from PIL import Image, ImageStat  # type: ignore
+
+            with Image.open(_io.BytesIO(img_bytes)) as img:
+                width, height = img.size
+                gray = img.convert("L")
+                mean_luma = round(float(ImageStat.Stat(gray).mean[0]), 1)
+        except Exception:
+            pass
+
+        label = f"{source} frame ({width}x{height})" if width and height else f"{source} frame ({len(img_bytes)} B)"
+        if mean_luma is not None:
+            lighting = "dark" if mean_luma < 50 else ("bright" if mean_luma > 200 else "normal")
+            label = f"{label} · luma {mean_luma} ({lighting})"
+
+        detections.append({
+            "id": f"det_{int(time.time() * 1000)}",
+            "type": "scene",
+            "label": label,
+            "confidence": 1.0,
+            "bbox": [0.05, 0.05, 0.9, 0.9] if width and height else None,
+            "timestamp": time.time(),
+            "source": source,
+            "metadata": {"width": width, "height": height, "bytes": len(img_bytes), "mean_luma": mean_luma},
+        })
+
+    return {
+        "detections": detections,
+        "width": width,
+        "height": height,
+        "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        "timestamp": time.time(),
+    }
+
+
 async def proactive_monitor() -> None:
     """Background proactive monitoring task."""
     while not app_state.shutdown_event.is_set():
         try:
-            import psutil
-            metrics = {
-                "cpu_percent": psutil.cpu_percent(interval=1),
-                "memory_percent": psutil.virtual_memory().percent,
-                "disk_percent": psutil.disk_usage(os.path.abspath(os.sep)).percent,
-                "battery_percent": psutil.sensors_battery().percent if psutil.sensors_battery() else None,
-                "timestamp": time.time(),
-            }
+            metrics = await asyncio.to_thread(_collect_system_metrics, 0.3)
 
             if app_state.websocket_manager:
                 await app_state.websocket_manager.broadcast_system_metrics(metrics)
 
             await check_anomalies(metrics)
 
-            await asyncio.sleep(30)
+            await asyncio.sleep(3)
 
         except asyncio.CancelledError:
             break
@@ -807,7 +1005,7 @@ async def health_check() -> dict[str, Any]:
     checks = {
         "status": "healthy",
         "version": "1.0.0",
-        "environment": "production",
+        "environment": get_settings().environment,
         "uptime_seconds": round(app_state.uptime, 2),
         "components": {},
     }
@@ -936,20 +1134,25 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 @app.get("/api/v1/status", tags=["Status"])
 async def get_status() -> dict[str, Any]:
     """Get system status."""
+    registered_agents = (
+        ["orchestrator", *list(app_state.orchestrator.registry.agents.keys())]
+        if app_state.orchestrator
+        else []
+    )
     return {
         "name": "JARVIS OMEGA",
         "version": "1.0.0",
         "environment": get_settings().environment,
         "uptime_seconds": round(app_state.uptime, 2),
         "features": {
-            "voice": True,
-            "vision": True,
-            "memory": True,
-            "proactive": True,
-            "tools": True,
-            "plugins": True,
+            "voice": app_state.voice_engine is not None,
+            "vision": app_state.vision_engine is not None,
+            "memory": app_state.memory_manager is not None,
+            "proactive": any(not t.done() for t in app_state.background_tasks),
+            "tools": app_state.tool_registry is not None,
+            "inference": True,
         },
-        "agents": ["orchestrator", "executor", "researcher", "creative", "guardian", "planner", "toolsmith"],
+        "agents": registered_agents,
         "websocket_connections": app_state.websocket_manager.connection_manager.get_connection_count() if app_state.websocket_manager else 0,
     }
 
@@ -1065,14 +1268,189 @@ async def chat(request: Request) -> dict[str, Any]:
             content={"error": "Orchestrator not initialized"},
         )
 
-    if stream:
-        async def event_stream():
-            async for chunk in app_state.orchestrator.chat_stream(message, context):
-                yield chunk
-        return StreamingResponse(event_stream(), media_type="text/plain")
+    try:
+        if stream:
+            async def event_stream():
+                async for chunk in app_state.orchestrator.chat_stream(message, context):
+                    yield chunk
+            return StreamingResponse(event_stream(), media_type="text/plain")
 
-    result = await app_state.orchestrator.chat(message, context, stream=False)
+        result = await app_state.orchestrator.chat(message, context, stream=False)
+        return result
+    except Exception as exc:
+        logger.error(f"POST /api/v1/chat failed: {exc}")
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"error": str(exc)},
+        )
+
+
+@app.get("/api/v1/system", tags=["System"])
+async def get_system_metrics_snapshot(request: Request) -> dict[str, Any]:
+    """Return an immediate snapshot of full OS telemetry."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    return await asyncio.to_thread(_collect_system_metrics, 0.1)
+
+
+@app.post("/api/v1/vision/analyze", tags=["Vision"])
+async def analyze_vision_frame(request: Request) -> dict[str, Any]:
+    """Analyze a camera/screen frame sent from VisionPanel."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    body = await request.json()
+    result = await _analyze_vision_payload(body)
+    if app_state.websocket_manager:
+        await app_state.websocket_manager.connection_manager.broadcast(
+            {"type": "vision_result", "payload": result},
+            room="vision",
+        )
     return result
+
+
+@app.get("/api/v1/tasks", tags=["Tasks"])
+async def list_tasks(request: Request) -> dict[str, Any]:
+    """List persisted user/agent tasks."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    return {"tasks": _load_json_list("tasks.json")}
+
+
+@app.post("/api/v1/tasks", tags=["Tasks"])
+async def create_task(request: Request) -> dict[str, Any]:
+    """Create and persist a task."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    import uuid as _uuid
+    body = await request.json()
+    title = (body.get("title") or "").strip()
+    if not title:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "Task title is required"})
+    now_ms = int(time.time() * 1000)
+    task_item = {
+        "id": body.get("id") or f"task_{_uuid.uuid4().hex[:10]}",
+        "title": title,
+        "description": body.get("description") or "",
+        "priority": body.get("priority") or "medium",
+        "status": body.get("status") or "todo",
+        "dueDate": body.get("dueDate"),
+        "tags": body.get("tags") or [],
+        "assignee": body.get("assignee"),
+        "createdAt": body.get("createdAt") or now_ms,
+        "updatedAt": now_ms,
+        "agentResult": body.get("agentResult"),
+    }
+    tasks = _load_json_list("tasks.json")
+    tasks.insert(0, task_item)
+    _save_json_list("tasks.json", tasks)
+    return {"task": task_item}
+
+
+@app.patch("/api/v1/tasks/{task_id}", tags=["Tasks"])
+async def update_task_item(task_id: str, request: Request) -> dict[str, Any]:
+    """Update a persisted task."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    body = await request.json()
+    tasks = _load_json_list("tasks.json")
+    for idx, t in enumerate(tasks):
+        if t.get("id") == task_id:
+            updated = {**t, **{k: v for k, v in body.items() if k != "id"}, "updatedAt": int(time.time() * 1000)}
+            tasks[idx] = updated
+            _save_json_list("tasks.json", tasks)
+            return {"task": updated}
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Task '{task_id}' not found"})
+
+
+@app.delete("/api/v1/tasks/{task_id}", tags=["Tasks"])
+async def delete_task_item(task_id: str, request: Request) -> dict[str, Any]:
+    """Delete a persisted task."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    tasks = _load_json_list("tasks.json")
+    filtered = [t for t in tasks if t.get("id") != task_id]
+    if len(filtered) == len(tasks):
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Task '{task_id}' not found"})
+    _save_json_list("tasks.json", filtered)
+    return {"status": "deleted", "id": task_id}
+
+
+@app.post("/api/v1/tasks/{task_id}/run", tags=["Tasks"])
+async def run_task_with_agent(task_id: str, request: Request) -> dict[str, Any]:
+    """Execute a saved task using the JARVIS Orchestrator."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    tasks = _load_json_list("tasks.json")
+    target = next((t for t in tasks if t.get("id") == task_id), None)
+    if not target:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Task '{task_id}' not found"})
+    if not app_state.orchestrator:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"error": "Orchestrator not initialized"})
+
+    prompt = f"{target.get('title', '')}\n{target.get('description', '')}".strip()
+    try:
+        res = await app_state.orchestrator.chat(prompt, {"task_id": task_id}, stream=False)
+        text = res.get("response") if isinstance(res, dict) and "response" in res else str(res)
+        target["status"] = "completed"
+        target["agentResult"] = text
+        target["updatedAt"] = int(time.time() * 1000)
+        _save_json_list("tasks.json", tasks)
+        return {"task": target, "result": res}
+    except Exception as exc:
+        target["status"] = "failed"
+        target["agentResult"] = f"Error: {exc}"
+        target["updatedAt"] = int(time.time() * 1000)
+        _save_json_list("tasks.json", tasks)
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"task": target, "error": str(exc)})
+
+
+@app.get("/api/v1/notifications", tags=["Notifications"])
+async def list_notifications(request: Request) -> dict[str, Any]:
+    """List persisted notifications."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    return {"notifications": _load_json_list("notifications.json")}
+
+
+@app.patch("/api/v1/notifications/{notification_id}/read", tags=["Notifications"])
+async def mark_notification_read_api(notification_id: str, request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    items = _load_json_list("notifications.json")
+    for n in items:
+        if n.get("id") == notification_id:
+            n["read"] = True
+            _save_json_list("notifications.json", items)
+            return {"notification": n}
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": "Notification not found"})
+
+
+@app.post("/api/v1/notifications/read-all", tags=["Notifications"])
+async def mark_all_notifications_read_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    items = _load_json_list("notifications.json")
+    for n in items:
+        n["read"] = True
+    _save_json_list("notifications.json", items)
+    return {"status": "ok"}
+
+
+@app.delete("/api/v1/notifications", tags=["Notifications"])
+async def clear_notifications_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    _save_json_list("notifications.json", [])
+    return {"status": "cleared"}
+
+
+@app.delete("/api/v1/notifications/{notification_id}", tags=["Notifications"])
+async def delete_notification_api(notification_id: str, request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    items = _load_json_list("notifications.json")
+    _save_json_list("notifications.json", [n for n in items if n.get("id") != notification_id])
+    return {"status": "deleted", "id": notification_id}
 
 
 @app.get("/api/v1/memory/search", tags=["Memory"])
@@ -1156,6 +1534,109 @@ async def execute_tool(request: Request) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"error": str(e)},
         )
+
+
+@app.get("/api/v1/circuit-breakers", tags=["Status"])
+async def get_circuit_breakers_status() -> dict[str, Any]:
+    """Inspect health/state of all external dependency circuit breakers."""
+    from core.circuit_breaker import get_circuit_breaker_registry
+    return {"circuit_breakers": get_circuit_breaker_registry().get_all_status()}
+
+
+# =============================================================================
+# UNIVERSAL INFERENCE / THIRD-PARTY API ROUTES
+# =============================================================================
+
+@app.get("/api/v1/inference/presets", tags=["Inference"])
+async def list_inference_presets() -> dict[str, Any]:
+    """List built-in provider presets (OpenAI, Anthropic, Gemini, OpenRouter, Groq, Custom URL, etc.)."""
+    from core.inference_providers import get_inference_manager
+    mgr = get_inference_manager()
+    return {"presets": mgr.list_presets()}
+
+
+@app.get("/api/v1/inference/providers", tags=["Inference"])
+async def list_inference_providers(request: Request) -> dict[str, Any]:
+    """List all configured inference providers (with masked API keys) and active selection."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    mgr = get_inference_manager()
+    return {
+        "active_provider": mgr.active_provider_id,
+        "providers": mgr.list_providers(include_status=True),
+    }
+
+
+@app.post("/api/v1/inference/providers", tags=["Inference"])
+async def upsert_inference_provider(request: Request) -> dict[str, Any]:
+    """Add or update any third-party inference or custom HTTP API configuration."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    body = await request.json()
+    activate = bool(body.pop("activate", True))
+    try:
+        mgr = get_inference_manager()
+        provider = mgr.upsert_provider(body)
+        if activate:
+            mgr.set_active(provider.id)
+        return {
+            "status": "saved",
+            "active_provider": mgr.active_provider_id,
+            "provider": provider.to_public_dict(),
+        }
+    except ValueError as e:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(e)})
+
+
+@app.post("/api/v1/inference/providers/test", tags=["Inference"])
+async def test_unsaved_inference_provider(request: Request) -> dict[str, Any]:
+    """Test any inference configuration payload live before or after saving."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    body = await request.json()
+    mgr = get_inference_manager()
+    return await mgr.test_provider(body)
+
+
+@app.post("/api/v1/inference/providers/{provider_id}/test", tags=["Inference"])
+async def test_saved_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    """Test a saved inference provider connection and detect available models."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    mgr = get_inference_manager()
+    if not mgr.get_provider(provider_id):
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Provider '{provider_id}' not found"})
+    return await mgr.test_provider(provider_id)
+
+
+@app.post("/api/v1/inference/providers/{provider_id}/activate", tags=["Inference"])
+async def activate_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    """Switch active runtime inference provider without restart."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    mgr = get_inference_manager()
+    try:
+        provider = mgr.set_active(provider_id)
+        return {"status": "activated", "active_provider": mgr.active_provider_id, "provider": provider.to_public_dict()}
+    except KeyError as e:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": str(e)})
+
+
+@app.delete("/api/v1/inference/providers/{provider_id}", tags=["Inference"])
+async def delete_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    """Remove a configured third-party inference provider."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.inference_providers import get_inference_manager
+    mgr = get_inference_manager()
+    if not mgr.remove_provider(provider_id):
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Provider '{provider_id}' not found"})
+    return {"status": "deleted", "active_provider": mgr.active_provider_id}
 
 
 # =============================================================================

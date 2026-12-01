@@ -1,9 +1,94 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { useVegaStore, type Notification as StoreNotification } from '@stores/vegaStore'
-import { useSettingsStore } from '@stores/settingsStore'
 import { Bell, X, Check, AlertCircle, AlertTriangle, Info, CheckCircle, XCircle, Trash2, Settings, ChevronDown } from 'lucide-react'
 
 type Notification = StoreNotification
+
+interface NotificationPrefs {
+  desktopNotifications: boolean
+  soundAlerts: boolean
+  securityOnly: boolean
+  onlyWhenFocused: boolean
+}
+
+const PREFS_STORAGE_KEY = 'jarvis-notification-prefs'
+
+const DEFAULT_PREFS: NotificationPrefs = {
+  desktopNotifications: false,
+  soundAlerts: false,
+  securityOnly: false,
+  onlyWhenFocused: false,
+}
+
+const getApiBase = () =>
+  typeof window !== 'undefined' &&
+  Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
+    ? 'http://127.0.0.1:8080'
+    : ''
+
+function loadNotificationPrefs(): NotificationPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY)
+    if (!raw) return DEFAULT_PREFS
+    const parsed = JSON.parse(raw)
+    return {
+      desktopNotifications: Boolean(parsed?.desktopNotifications),
+      soundAlerts: Boolean(parsed?.soundAlerts),
+      securityOnly: Boolean(parsed?.securityOnly),
+      onlyWhenFocused: Boolean(parsed?.onlyWhenFocused),
+    }
+  } catch {
+    return DEFAULT_PREFS
+  }
+}
+
+function playAlertTone() {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.value = 880
+    gain.gain.setValueAtTime(0.06, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start()
+    osc.stop(ctx.currentTime + 0.18)
+  } catch {
+    // Ignore audio context restrictions
+  }
+}
+
+function normalizeNotification(raw: any): Notification {
+  const rawType = raw?.level || raw?.type || 'info'
+  const type: Notification['type'] =
+    rawType in TYPE_CONFIG ? (rawType as Notification['type']) : 'info'
+  const rawTs = raw?.timestamp
+  const timestamp =
+    typeof rawTs === 'number' ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : Date.now()
+
+  return {
+    id: String(raw?.id || crypto.randomUUID()),
+    type,
+    title: String(raw?.title || 'Notification'),
+    message: String(raw?.message || ''),
+    timestamp,
+    read: Boolean(raw?.read),
+    acknowledged: Boolean(raw?.acknowledged),
+    source: raw?.source ? String(raw.source) : 'system',
+    data: raw?.data && typeof raw.data === 'object' ? raw.data : undefined,
+    metadata:
+      raw?.metadata && typeof raw.metadata === 'object'
+        ? raw.metadata
+        : raw?.data && typeof raw.data === 'object'
+        ? raw.data
+        : undefined,
+    actions: Array.isArray(raw?.actions) ? raw.actions : undefined,
+  }
+}
 
 interface NotificationStats {
   total: number
@@ -30,22 +115,117 @@ const formatTime = (timestamp: number) => {
 }
 
 export function NotificationPanel() {
-  const { notifications, markAsRead, markAllAsRead, acknowledgeNotification, dismissNotification, clearAll } = useVegaStore(
-    (state) => ({
-      notifications: state.notifications,
-      markAsRead: state.markAsRead,
-      markAllAsRead: state.markAllAsRead,
-      acknowledgeNotification: state.acknowledgeNotification,
-      dismissNotification: state.dismissNotification,
-      clearAll: state.clearAll,
-    })
-  )
-  useSettingsStore()
+  const {
+    notifications,
+    setNotifications,
+    markAsRead,
+    markAllAsRead,
+    acknowledgeNotification,
+    dismissNotification,
+    clearAll,
+  } = useVegaStore((state) => ({
+    notifications: state.notifications,
+    setNotifications: state.setNotifications,
+    markAsRead: state.markAsRead,
+    markAllAsRead: state.markAllAsRead,
+    acknowledgeNotification: state.acknowledgeNotification,
+    dismissNotification: state.dismissNotification,
+    clearAll: state.clearAll,
+  }))
 
   const [filter, setFilter] = useState<'all' | 'unread' | 'unacknowledged'>('all')
   const [groupBy, setGroupBy] = useState<'none' | 'type' | 'source' | 'time'>('time')
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
   const [showSettings, setShowSettings] = useState(false)
+  const [prefs, setPrefs] = useState<NotificationPrefs>(loadNotificationPrefs)
+  const seenIdsRef = useRef<Set<string>>(new Set())
+  const hydratedRef = useRef(false)
+
+  useEffect(() => {
+    let cancelled = false
+    fetch(`${getApiBase()}/api/v1/notifications`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.notifications)) return
+        const normalized = data.notifications.map(normalizeNotification)
+        normalized.forEach((n: Notification) => seenIdsRef.current.add(n.id))
+        hydratedRef.current = true
+        setNotifications(normalized)
+      })
+      .catch(() => {
+        hydratedRef.current = true
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [setNotifications])
+
+  useEffect(() => {
+    if (!hydratedRef.current) {
+      notifications.forEach((n) => seenIdsRef.current.add(n.id))
+      return
+    }
+
+    const newItems = notifications.filter((n) => !seenIdsRef.current.has(n.id))
+    if (newItems.length === 0) return
+    newItems.forEach((n) => seenIdsRef.current.add(n.id))
+
+    if (prefs.onlyWhenFocused && typeof document !== 'undefined' && !document.hasFocus()) {
+      return
+    }
+
+    const eligible = newItems.filter((n) => !prefs.securityOnly || n.type === 'security')
+    if (eligible.length === 0) return
+
+    if (prefs.soundAlerts) {
+      playAlertTone()
+    }
+    if (
+      prefs.desktopNotifications &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      window.Notification.permission === 'granted'
+    ) {
+      eligible.slice(0, 3).forEach((n) => {
+        try {
+          new window.Notification(n.title, { body: n.message })
+        } catch {
+          // Ignore browser notification errors
+        }
+      })
+    }
+  }, [notifications, prefs])
+
+  const updatePref = useCallback((key: keyof NotificationPrefs, value: boolean) => {
+    setPrefs((prev) => {
+      const next = { ...prev, [key]: value }
+      try {
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // Ignore storage errors
+      }
+      return next
+    })
+    if (
+      key === 'desktopNotifications' &&
+      value &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      window.Notification.permission !== 'granted'
+    ) {
+      void window.Notification.requestPermission().catch(() => {})
+    }
+  }, [])
+
+  const savePrefsAndClose = useCallback(() => {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+    } catch {
+      // Ignore storage errors
+    }
+    setShowSettings(false)
+  }, [prefs])
 
   const stats = useMemo(() => {
     const stats: NotificationStats = {
@@ -104,14 +284,37 @@ export function NotificationPanel() {
 
   const handleMarkRead = (id: string) => {
     markAsRead(id)
+    void fetch(`${getApiBase()}/api/v1/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH',
+    }).catch(() => {})
   }
 
   const handleAcknowledge = (id: string) => {
     acknowledgeNotification(id)
+    void fetch(`${getApiBase()}/api/v1/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH',
+    }).catch(() => {})
+  }
+
+  const handleMarkAllRead = () => {
+    markAllAsRead()
+    void fetch(`${getApiBase()}/api/v1/notifications/read-all`, {
+      method: 'POST',
+    }).catch(() => {})
   }
 
   const handleDismiss = (id: string) => {
     dismissNotification(id)
+    void fetch(`${getApiBase()}/api/v1/notifications/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {})
+  }
+
+  const handleClearAll = () => {
+    clearAll()
+    void fetch(`${getApiBase()}/api/v1/notifications`, {
+      method: 'DELETE',
+    }).catch(() => {})
   }
 
   const handleAction = (action: () => void) => {
@@ -153,14 +356,14 @@ export function NotificationPanel() {
           </select>
           <div className="flex items-center gap-1">
             <button
-              onClick={() => markAllAsRead()}
+              onClick={handleMarkAllRead}
               className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
               title="Mark all as read"
             >
               <Check className="w-4 h-4" />
             </button>
             <button
-              onClick={() => clearAll()}
+              onClick={handleClearAll}
               className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-red text-vega-red/60 transition-colors"
               title="Clear all"
             >
@@ -190,32 +393,52 @@ export function NotificationPanel() {
             <div className="space-y-4">
               <div>
                 <label className="flex items-center gap-3 cursor-pointer">
-                  <input type="checkbox" className="w-4 h-4 accent-vega-accent rounded border-vega-border/50" />
+                  <input
+                    type="checkbox"
+                    checked={prefs.desktopNotifications}
+                    onChange={(e) => updatePref('desktopNotifications', e.target.checked)}
+                    className="w-4 h-4 accent-vega-accent rounded border-vega-border/50"
+                  />
                   <span className="text-sm">Desktop notifications</span>
                 </label>
               </div>
               <div>
                 <label className="flex items-center gap-3 cursor-pointer">
-                  <input type="checkbox" className="w-4 h-4 accent-vega-accent rounded border-vega-border/50" />
+                  <input
+                    type="checkbox"
+                    checked={prefs.soundAlerts}
+                    onChange={(e) => updatePref('soundAlerts', e.target.checked)}
+                    className="w-4 h-4 accent-vega-accent rounded border-vega-border/50"
+                  />
                   <span className="text-sm">Sound notifications</span>
                 </label>
               </div>
               <div>
                 <label className="flex items-center gap-3 cursor-pointer">
-                  <input type="checkbox" className="w-4 h-4 accent-vega-accent rounded border-vega-border/50" />
+                  <input
+                    type="checkbox"
+                    checked={prefs.securityOnly}
+                    onChange={(e) => updatePref('securityOnly', e.target.checked)}
+                    className="w-4 h-4 accent-vega-accent rounded border-vega-border/50"
+                  />
                   <span className="text-sm">Security alerts only</span>
                 </label>
               </div>
               <div>
                 <label className="flex items-center gap-3 cursor-pointer">
-                  <input type="checkbox" className="w-4 h-4 accent-vega-accent rounded border-vega-border/50" />
+                  <input
+                    type="checkbox"
+                    checked={prefs.onlyWhenFocused}
+                    onChange={(e) => updatePref('onlyWhenFocused', e.target.checked)}
+                    className="w-4 h-4 accent-vega-accent rounded border-vega-border/50"
+                  />
                   <span className="text-sm">Only when focused</span>
                 </label>
               </div>
             </div>
             <div className="flex justify-end gap-2 mt-6">
               <button onClick={() => setShowSettings(false)} className="btn-secondary">Close</button>
-              <button onClick={() => setShowSettings(false)} className="btn-primary">Save</button>
+              <button onClick={savePrefsAndClose} className="btn-primary">Save</button>
             </div>
           </div>
         </div>
@@ -275,9 +498,7 @@ interface NotificationItemProps {
 }
 
 function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknowledge, onDismiss, onAction }: NotificationItemProps) {
-  const config = TYPE_CONFIG[notification.type]
-  const isUnread = !notification.read
-  const isUnacknowledged = !notification.acknowledged
+  const config = TYPE_CONFIG[notification.type] || TYPE_CONFIG.info
 
   return (
     <div

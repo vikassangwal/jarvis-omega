@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -181,7 +182,7 @@ When user asks you to do something, think: what code/commands achieve this? Then
             await self._browser.close()
 
         # Close sandbox
-        if self._sandbox:
+        if getattr(self, "_sandbox", None) or getattr(self, "_e2b_session", None):
             await self._close_sandbox()
 
     async def _init_sandbox(self) -> None:
@@ -254,9 +255,16 @@ When user asks you to do something, think: what code/commands achieve this? Then
             # File operations
             "file_read": self._tool_file_read,
             "file_write": self._tool_file_write,
-            "file_list": self._tool_file_list,
+            "file_append": self._tool_file_append,
             "file_delete": self._tool_file_delete,
+            "file_list": self._tool_file_list,
             "file_search": self._tool_file_search,
+            "file_copy": self._tool_file_copy,
+            "file_move": self._tool_file_move,
+            "file_info": self._tool_file_info,
+            "file_archive": self._tool_file_archive,
+            "file_extract": self._tool_file_extract,
+            "file_temp": self._tool_file_temp,
         }
 
         for name, func in tools.items():
@@ -344,14 +352,20 @@ Return ONLY a JSON object with:
             json_match = re.search(r'\{.*\}', response, re.DOTALL)
             if json_match:
                 plan = json.loads(json_match.group())
-                return await self._execute_code(plan["language"], plan["code"], context)
+                language = plan.get("language")
+                code = plan.get("code")
+                if language and code:
+                    return await self._execute_code(language, code, context)
 
-            # Fallback: execute as shell
-            return await self._execute_shell(task, context)
+            return {
+                "success": False,
+                "error": "Could not parse executable code plan from LLM response",
+                "response": response,
+            }
 
         except Exception as e:
             logger.error(f"LLM execution error: {e}")
-            return await self._execute_shell(task, context)
+            return {"success": False, "error": str(e)}
 
     async def _llm_execute_stream(
         self,
@@ -375,19 +389,19 @@ Return ONLY a JSON object with:
             yield chunk
 
         # Parse and execute
-        yield "\n\n⚡ Executing...\n\n"
         try:
             import re
             json_match = re.search(r'\{.*\}', full_response, re.DOTALL)
             if json_match:
                 plan = json.loads(json_match.group())
-                async for chunk in self._execute_code_stream(plan["language"], plan["code"], context):
-                    yield chunk
-            else:
-                async for chunk in self._execute_shell_stream(task, context):
-                    yield chunk
+                language = plan.get("language")
+                code = plan.get("code")
+                if language and code:
+                    yield "\n\n⚡ Executing...\n\n"
+                    async for chunk in self._execute_code_stream(language, code, context):
+                        yield chunk
         except Exception as e:
-            yield f"❌ Execution error: {e}\n"
+            yield f"\n❌ Execution error: {e}\n"
 
     # -------------------------------------------------------------------------
     # CODE EXECUTION
@@ -453,7 +467,7 @@ Return ONLY a JSON object with:
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "python3", script_path,
+                sys.executable, script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._working_dir,
@@ -698,22 +712,23 @@ Return ONLY a JSON object with:
         max_size = params.get("max_size", 10 * 1024 * 1024)
 
         try:
-            full_path = _workspace.resolve_path(path)
+            full_path = Path(_workspace.resolve_path(path))
             if not full_path.exists():
                 return {"success": False, "error": "File not found"}
 
-            if path.stat().st_size > max_size:
+            file_size = full_path.stat().st_size
+            if file_size > max_size:
                 return {"success": False, "error": f"File too large (max {max_size} bytes)"}
 
             if encoding == "binary":
-                content = path.read_bytes()
+                content = full_path.read_bytes()
             else:
-                content = path.read_text(encoding=encoding)
+                content = full_path.read_text(encoding=encoding)
 
             return {
                 "success": True,
                 "content": content,
-                "size": path.stat().st_size,
+                "size": file_size,
                 "encoding": encoding,
             }
         except Exception as e:
@@ -726,16 +741,20 @@ Return ONLY a JSON object with:
         mode = params.get("mode", "w")
 
         try:
-            full_path = _workspace.resolve_path(path)
+            full_path = Path(_workspace.resolve_path(path))
             full_path.parent.mkdir(parents=True, exist_ok=True)
-            full_path.write_text(content, encoding=encoding)
-            return {"success": True, "path": str(full_path), "size": len(content)}
+            if mode == "a" and full_path.exists():
+                with open(full_path, "a", encoding=encoding) as f:
+                    f.write(content)
+            else:
+                full_path.write_text(content, encoding=encoding)
+            return {"success": True, "path": str(full_path), "size": full_path.stat().st_size}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
     async def _tool_file_append(self, params: dict) -> dict:
-        params["mode"] = "a"
-        return await file_write(params)
+        append_params = {**params, "mode": "a"}
+        return await self._tool_file_write(append_params)
 
     async def _tool_file_delete(self, params: dict) -> dict:
         path = params.get("path", "")
@@ -827,19 +846,19 @@ Return ONLY a JSON object with:
             return {"success": False, "error": str(e)}
 
     async def _tool_file_copy(self, params: dict) -> dict:
-        src = _workspace.resolve_path(params["src"])
-        dst = _workspace.resolve_path(params["dst"])
-        overwrite = params.get("overwrite", False)
-
-        if not src.exists():
-            return {"success": False, "error": "Source not found"}
-
-        if dst.exists() and not overwrite:
-            return {"success": False, "error": "Destination exists (use overwrite=true)"}
-
-        _workspace.ensure_parent(dst)
-
         try:
+            src = _workspace.resolve_path(params["src"])
+            dst = _workspace.resolve_path(params["dst"])
+            overwrite = params.get("overwrite", False)
+
+            if not src.exists():
+                return {"success": False, "error": "Source not found"}
+
+            if dst.exists() and not overwrite:
+                return {"success": False, "error": "Destination exists (use overwrite=true)"}
+
+            _workspace.ensure_parent(dst)
+
             if src.is_dir():
                 shutil.copytree(src, dst, dirs_exist_ok=overwrite)
             else:
@@ -850,19 +869,19 @@ Return ONLY a JSON object with:
             return {"success": False, "error": str(e)}
 
     async def _tool_file_move(self, params: dict) -> dict:
-        src = _workspace.resolve_path(params["src"])
-        dst = _workspace.resolve_path(params["dst"])
-        overwrite = params.get("overwrite", False)
-
-        if not src.exists():
-            return {"success": False, "error": "Source not found"}
-
-        if dst.exists() and not overwrite:
-            return {"success": False, "error": "Destination exists (use overwrite=true)"}
-
-        _workspace.ensure_parent(dst)
-
         try:
+            src = _workspace.resolve_path(params["src"])
+            dst = _workspace.resolve_path(params["dst"])
+            overwrite = params.get("overwrite", False)
+
+            if not src.exists():
+                return {"success": False, "error": "Source not found"}
+
+            if dst.exists() and not overwrite:
+                return {"success": False, "error": "Destination exists (use overwrite=true)"}
+
+            _workspace.ensure_parent(dst)
+
             shutil.move(str(src), str(dst))
             return {"success": True, "src": str(src), "dst": str(dst)}
         except Exception as e:
@@ -893,13 +912,13 @@ Return ONLY a JSON object with:
             return {"success": False, "error": str(e)}
 
     async def _tool_file_archive(self, params: dict) -> dict:
-        paths = [_workspace.resolve_path(p) for p in params["paths"]]
-        output = _workspace.resolve_path(params["output"])
-        format = params.get("format", "zip")
-
-        _workspace.ensure_parent(output)
-
         try:
+            paths = [_workspace.resolve_path(p) for p in params["paths"]]
+            output = _workspace.resolve_path(params["output"])
+            format = params.get("format", "zip")
+
+            _workspace.ensure_parent(output)
+
             if format == "zip":
                 import zipfile
                 with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -923,16 +942,16 @@ Return ONLY a JSON object with:
             return {"success": False, "error": str(e)}
 
     async def _tool_file_extract(self, params: dict) -> dict:
-        archive = _workspace.resolve_path(params["archive"])
-        output = _workspace.resolve_path(params["output"])
-        format = params.get("format")
-
-        if not archive.exists():
-            return {"success": False, "error": "Archive not found"}
-
-        _workspace.ensure_parent(output)
-
         try:
+            archive = _workspace.resolve_path(params["archive"])
+            output = _workspace.resolve_path(params["output"])
+            format = params.get("format")
+
+            if not archive.exists():
+                return {"success": False, "error": "Archive not found"}
+
+            _workspace.ensure_parent(output)
+
             output_root = output.resolve()
             if format == "zip" or (not format and archive.suffix == ".zip"):
                 import zipfile
@@ -942,7 +961,7 @@ Return ONLY a JSON object with:
                         if not dest.is_relative_to(output_root):
                             return {"success": False, "error": f"Unsafe archive path: {member.filename}"}
                     zf.extractall(output_root)
-            elif format in ["tar.gz", "tgz"] or (not format and archive.suffix in [".tar.gz", ".tgz"]):
+            elif format in ["tar.gz", "tgz"] or (not format and "".join(archive.suffixes[-2:]) in [".tar.gz", ".tgz"] or archive.suffix == ".tgz"):
                 import tarfile
                 with tarfile.open(archive, "r:gz") as tf:
                     for member in tf.getmembers():
@@ -979,20 +998,13 @@ Return ONLY a JSON object with:
     # -------------------------------------------------------------------------
 
     async def _execute_direct_tool(self, task: str, context: AgentContext) -> Any:
-        """Execute direct tool based on task keywords."""
-        task_lower = task.lower()
-
-        # This would parse task and call appropriate tool
-        # Simplified - return guidance
-        return {
-            "message": "Use specific tool calls for direct execution",
-            "available_tools": self.config.tools,
-        }
+        """Route natural-language tool requests through LLM execution."""
+        return await self._llm_execute(task, context)
 
     async def _execute_direct_tool_stream(self, task: str, context: AgentContext) -> AsyncGenerator[str, None]:
-        yield "Use tool calls for direct execution. Available tools:\n"
-        for tool in self.config.tools:
-            yield f"  - {tool}\n"
+        """Stream natural-language tool execution through LLM execution."""
+        async for chunk in self._llm_execute_stream(task, context):
+            yield chunk
 
     # -------------------------------------------------------------------------
     # EXPORTS

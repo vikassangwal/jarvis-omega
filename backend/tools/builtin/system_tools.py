@@ -221,18 +221,18 @@ async def process_kill(params: dict) -> dict:
 
 async def app_open(params: dict) -> dict:
     app = params.get("app", "")
-    args = params.get("args", [])
+    args = params.get("args") or []
 
     if not app:
         return {"success": False, "error": "Application name required"}
 
     try:
         if IS_MACOS:
-            cmd = ["open", "-a", app] + args
+            cmd = ["open", "-a", app] + list(args)
         elif IS_WINDOWS:
-            cmd = ["start", "", app] + args
+            cmd = ["cmd", "/c", "start", "", app] + list(args)
         else:
-            cmd = [app] + args
+            cmd = [app] + list(args)
 
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         return {"success": True, "pid": proc.pid, "message": f"Started {app}"}

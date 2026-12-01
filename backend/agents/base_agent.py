@@ -530,9 +530,21 @@ class BaseAgent(ABC):
         await self._handle_request(message)
 
     async def _handle_tool_result(self, message: AgentMessage) -> None:
-        """Handle tool execution result."""
-        # This would be used for async tool calls
-        pass
+        """Handle incoming tool execution result and record it in tool history."""
+        payload = message.payload if isinstance(message.payload, dict) else {"result": message.payload}
+        entry = {
+            "message_id": message.message_id,
+            "call_id": payload.get("call_id") or message.parent_message_id,
+            "tool": payload.get("tool"),
+            "success": payload.get("success", "error" not in payload),
+            "result": payload.get("result"),
+            "error": payload.get("error"),
+            "execution_time": payload.get("execution_time", 0.0),
+            "source": message.source,
+            "conversation_id": message.conversation_id,
+            "timestamp": message.timestamp,
+        }
+        self._tool_history.append(entry)
 
     # -------------------------------------------------------------------------
     # TASK PROCESSING (Override in subclasses)

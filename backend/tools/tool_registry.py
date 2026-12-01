@@ -16,6 +16,78 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger("jarvis.tools.registry")
 
 
+class ToolValidationError(ValueError):
+    """Raised when tool parameter validation fails."""
+    pass
+
+
+def validate_parameter(value: Any, param: "ToolParameter") -> tuple[bool, str | None]:
+    """Validate a single parameter value against its schema."""
+    if value is None:
+        if param.required:
+            return False, f"Parameter '{param.name}' is required"
+        return True, None
+
+    expected = param.type.lower()
+    if expected in ("integer", "number") and isinstance(value, bool):
+        return False, f"Parameter '{param.name}' expected type '{param.type}', got 'bool'"
+
+    type_map = {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "array": list,
+        "object": dict,
+    }
+    expected_type = type_map.get(expected)
+    if expected_type and not isinstance(value, expected_type):
+        return False, (
+            f"Parameter '{param.name}' expected type '{param.type}', "
+            f"got '{type(value).__name__}'"
+        )
+
+    if param.enum is not None and value not in param.enum:
+        return False, (
+            f"Parameter '{param.name}' value '{value}' not in allowed values: {param.enum}"
+        )
+
+    return True, None
+
+
+def validate_tool_params(
+    params: dict[str, Any],
+    metadata: "ToolMetadata",
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate and sanitize tool parameters against ToolMetadata."""
+    typed_params = [p for p in metadata.parameters if isinstance(p, ToolParameter)]
+    if not typed_params:
+        return dict(params), []
+
+    errors: list[str] = []
+    validated: dict[str, Any] = {}
+
+    for param in typed_params:
+        if param.name in params:
+            value = params[param.name]
+            is_valid, error = validate_parameter(value, param)
+            if not is_valid and error:
+                errors.append(error)
+            else:
+                validated[param.name] = value
+        else:
+            if param.required:
+                errors.append(f"Missing required parameter: '{param.name}'")
+            elif param.default is not None:
+                validated[param.name] = param.default
+
+    known_params = {p.name for p in typed_params}
+    for extra in set(params.keys()) - known_params:
+        errors.append(f"Unexpected parameter: '{extra}'")
+
+    return validated, errors
+
+
 @dataclass
 class ToolParameter:
     """Metadata describing a single tool parameter."""
@@ -130,20 +202,28 @@ class ToolRegistry:
         name: str,
         params: dict[str, Any] | None = None,
         requestor: str | None = None,
+        validate: bool = True,
     ) -> Any:
         entry = self._tools.get(name)
         if not entry:
             raise KeyError(f"Tool '{name}' is not registered")
 
         payload = dict(params or {})
-        # Apply parameter defaults and check required parameters
-        for param in entry.metadata.parameters:
-            if isinstance(param, ToolParameter):
-                if param.name not in payload:
-                    if param.default is not None:
-                        payload[param.name] = param.default
-                    elif param.required:
-                        raise ValueError(f"Tool '{name}' missing required parameter '{param.name}'")
+        if validate:
+            validated_payload, errors = validate_tool_params(payload, entry.metadata)
+            if errors:
+                raise ToolValidationError(
+                    f"Tool '{name}' parameter validation failed: {'; '.join(errors)}"
+                )
+            payload = validated_payload
+        else:
+            for param in entry.metadata.parameters:
+                if isinstance(param, ToolParameter):
+                    if param.name not in payload:
+                        if param.default is not None:
+                            payload[param.name] = param.default
+                        elif param.required:
+                            raise ValueError(f"Tool '{name}' missing required parameter '{param.name}'")
 
         start = time.time()
         entry.call_count += 1
@@ -187,5 +267,8 @@ __all__ = [
     "ToolMetadata",
     "RegisteredTool",
     "ToolRegistry",
+    "ToolValidationError",
+    "validate_parameter",
+    "validate_tool_params",
     "get_tool_registry",
 ]

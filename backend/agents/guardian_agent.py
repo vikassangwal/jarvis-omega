@@ -10,6 +10,9 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
+import os
+import statistics
 import time
 import uuid
 from collections import deque
@@ -148,7 +151,7 @@ class SystemBaseline:
         # Using normal approximation
         z = self.get_zscore(value)
         # Approximate CDF
-        return 0.5 * (1 + np.tanh(z * 0.7))
+        return 0.5 * (1 + math.tanh(z * 0.7))
 
     def is_anomalous(self, value: float, threshold: float = 3.0) -> bool:
         return abs(self.get_zscore(value)) > threshold
@@ -360,8 +363,9 @@ Never compromise security for convenience. When in doubt, deny and alert."""
         await self._initialize_baselines()
 
         # Register with vision engine for face detection callbacks
-        if self.vision_engine:
-            self.vision_engine.pipeline.on_detection(self._on_face_detected)
+        pipeline = getattr(self.vision_engine, "pipeline", None) if self.vision_engine else None
+        if pipeline and hasattr(pipeline, "on_detection"):
+            pipeline.on_detection(self._on_face_detected)
 
         logger.info("GuardianAgent initialized")
 
@@ -812,36 +816,45 @@ Never compromise security for convenience. When in doubt, deny and alert."""
         metrics = {
             "cpu_percent": psutil.cpu_percent(),
             "memory_percent": psutil.virtual_memory().percent,
-            "disk_percent": psutil.disk_usage("/").percent,
+            "disk_percent": psutil.disk_usage(os.path.abspath(os.sep)).percent,
             "process_count": len(psutil.pids()),
         }
 
         for metric, value in metrics.items():
             history = self._metric_history.get(metric)
-            if history:
-                history.append(value)
+            if history is None:
+                history = deque(maxlen=1000)
+                self._metric_history[metric] = history
+            history.append(value)
 
-                # Update baseline
-                if len(history) >= 10:
-                    baseline = self._baselines.get(metric)
-                    if baseline:
-                        baseline.mean = float(np.mean(history))
-                        baseline.std = float(np.std(history))
-                        baseline.min_val = float(np.min(history))
-                        baseline.max_val = float(np.max(history))
-                        baseline.sample_count = len(history)
-                        baseline.updated_at = time.time()
+            # Update baseline
+            if len(history) >= 10:
+                baseline = self._baselines.get(metric)
+                if baseline:
+                    samples = list(history)
+                    if np is not None:
+                        baseline.mean = float(np.mean(samples))
+                        baseline.std = float(np.std(samples))
+                        baseline.min_value = float(np.min(samples))
+                        baseline.max_value = float(np.max(samples))
+                    else:
+                        baseline.mean = float(statistics.fmean(samples))
+                        baseline.std = float(statistics.pstdev(samples))
+                        baseline.min_value = float(min(samples))
+                        baseline.max_value = float(max(samples))
+                    baseline.sample_count = len(samples)
+                    baseline.last_updated = time.time()
 
-                        # Check anomaly
-                        if baseline.std > 0:
-                            z_score = abs(value - baseline.mean) / baseline.std
-                            if z_score > 3.0 * self._anomaly_sensitivity:
-                                await self._create_alert(
-                                    AlertType.SYSTEM_ANOMALY,
-                                    SecurityLevel.MEDIUM,
-                                    f"System Anomaly: {metric}",
-                                    f"{metric} = {value:.1f}% (z-score: {z_score:.1f}, baseline: {baseline.mean:.1f}±{baseline.std:.1f})",
-                                )
+                    # Check anomaly
+                    if baseline.std > 0:
+                        z_score = abs(value - baseline.mean) / baseline.std
+                        if z_score > 3.0 * self._anomaly_sensitivity:
+                            await self._create_alert(
+                                AlertType.SYSTEM_ANOMALY,
+                                SecurityLevel.MEDIUM,
+                                f"System Anomaly: {metric}",
+                                f"{metric} = {value:.1f}% (z-score: {z_score:.1f}, baseline: {baseline.mean:.1f}±{baseline.std:.1f})",
+                            )
 
     # -------------------------------------------------------------------------
     # TOOL IMPLEMENTATIONS
@@ -935,7 +948,7 @@ Never compromise security for convenience. When in doubt, deny and alert."""
         return {
             "cpu": psutil.cpu_percent(),
             "memory": psutil.virtual_memory().percent,
-            "disk": psutil.disk_usage("/").percent,
+            "disk": psutil.disk_usage(os.path.abspath(os.sep)).percent,
             "processes": len(psutil.pids()),
             "timestamp": time.time(),
         }

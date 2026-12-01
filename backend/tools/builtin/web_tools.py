@@ -22,6 +22,7 @@ import logging
 import re
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 try:
@@ -63,6 +64,8 @@ class DuckDuckGoSearch(SearchProvider):
 
     async def search(self, query: str, max_results: int = 10) -> list[SearchResult]:
         try:
+            if BeautifulSoup is None:
+                return []
             url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
             headers = {"User-Agent": "Mozilla/5.0 (compatible; VEGA/1.0)"}
 
@@ -240,6 +243,8 @@ class WebTools:
                 }
 
                 if extract or selectors:
+                    if BeautifulSoup is None:
+                        return {"success": False, "error": "beautifulsoup4 not installed"}
                     soup = BeautifulSoup(html, "html.parser")
 
                     # Remove unwanted elements
@@ -400,6 +405,8 @@ async def extract_content(params: dict) -> dict:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             html = await resp.text()
 
+        if BeautifulSoup is None:
+            return {"success": False, "error": "beautifulsoup4 not installed"}
         soup = BeautifulSoup(html, "html.parser")
 
         # Remove unwanted
