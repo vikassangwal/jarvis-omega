@@ -89,7 +89,7 @@ extra:
       link: https://github.com/vikassangwal/jarvis-omega
     - icon: fontawesome/brands/docker
       link: https://github.com/vikassangwal/jarvis-omega/pkgs/container/jarvis-omega
-    - icon: fontawesome/brands/visual-studio-code
+    - icon: material/microsoft-visual-studio-code
       link: https://marketplace.visualstudio.com/items?itemName=jarvis-omega.jarvis-omega
   analytics:
     provider: google
