@@ -1,0 +1,231 @@
+name: Plugin Marketplace
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_name:
+        description: 'Plugin directory name (e.g., my-plugin)'
+        required: true
+        type: string
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - validate
+          - publish
+          - update
+  push:
+    paths:
+      - 'plugins/**/manifest.json'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  validate:
+    name: Validate Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate plugin manifest
+        run: |
+          python -c "
+          import json, sys, os
+
+          plugin_name = '${{ github.event.inputs.plugin_name }}'
+          if not plugin_name:
+            # Find changed plugin manifests
+            import subprocess
+            result = subprocess.run(['git', 'diff', '--name-only', 'HEAD~1'], capture_output=True, text=True)
+            changed = [f for f in result.stdout.split('\n') if f.startswith('plugins/') and f.endswith('manifest.json')]
+            if not changed:
+              print('No plugin manifests changed')
+              sys.exit(0)
+            plugin_name = changed[0].split('/')[1]
+
+          manifest_path = f'plugins/{plugin_name}/manifest.json'
+          if not os.path.exists(manifest_path):
+            print(f'Manifest not found: {manifest_path}')
+            sys.exit(1)
+
+          with open(manifest_path) as f:
+            manifest = json.load(f)
+
+          # Required fields
+          required = ['name', 'version', 'description', 'author', 'license', 'entry_point', 'permissions', 'tools', 'config_schema']
+          for field in required:
+            if field not in manifest:
+              print(f'Missing required field: {field}')
+              sys.exit(1)
+
+          # Validate permissions
+          valid_permissions = ['network:access', 'file:read', 'file:write', 'process:execute', 'config:read', 'config:write']
+          for perm in manifest['permissions']:
+            if perm not in valid_permissions:
+              print(f'Invalid permission: {perm}')
+              sys.exit(1)
+
+          # Validate config_schema
+          if 'type' not in manifest['config_schema'] or manifest['config_schema']['type'] != 'object':
+            print('config_schema must be an object')
+            sys.exit(1)
+
+          print(f'Plugin {plugin_name} v{manifest[\"version\"]} validated successfully')
+          "
+
+  publish:
+    name: Publish to Marketplace
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'publish'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Update marketplace index
+        run: |
+          python -c "
+          import json, os, sys
+
+          plugin_name = '${{ github.event.inputs.plugin_name }}'
+          manifest_path = f'plugins/{plugin_name}/manifest.json'
+
+          with open(manifest_path) as f:
+            manifest = json.load(f)
+
+          # Load current index
+          index_path = 'marketplace/index.json'
+          with open(index_path) as f:
+            index = json.load(f)
+
+          # Create plugin entry
+          entry = {
+            'name': manifest['name'],
+            'display_name': manifest.get('display_name', manifest['name']),
+            'description': manifest['description'],
+            'version': manifest['version'],
+            'author': manifest['author'],
+            'license': manifest['license'],
+            'repository': manifest.get('repository', f'https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/{plugin_name}'),
+            'homepage': manifest.get('homepage', f'https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/{plugin_name}'),
+            'categories': manifest.get('categories', []),
+            'keywords': manifest.get('keywords', []),
+            'manifest': f'https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/{plugin_name}/manifest.json',
+            'downloads': 0,
+            'rating': 0,
+            'verified': True,
+            'compatibility': {
+              'min_version': '1.0.0',
+              'max_version': '2.0.0'
+            }
+          }
+
+          # Update or add
+          index['plugins'] = [p for p in index['plugins'] if p['name'] != manifest['name']]
+          index['plugins'].append(entry)
+          index['updated'] = '${{ github.event.head_commit.timestamp }}'
+
+          with open(index_path, 'w') as f:
+            json.dump(index, f, indent=2)
+
+          print(f'Updated marketplace index with {plugin_name}')
+          "
+
+      - name: Commit and push
+        run: |
+          git add marketplace/index.json
+          git commit -m "marketplace: add ${{ github.event.inputs.plugin_name }} plugin"
+          git push
+
+  update:
+    name: Update Marketplace Index
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Auto-update index
+        run: |
+          python -c "
+          import json, os, subprocess
+
+          # Get changed plugins
+          result = subprocess.run(['git', 'diff', '--name-only', 'HEAD~1'], capture_output=True, text=True)
+          changed = [f for f in result.stdout.split('\n') if f.startswith('plugins/') and f.endswith('manifest.json')]
+
+          if not changed:
+            print('No plugin manifests changed')
+            exit(0)
+
+          index_path = 'marketplace/index.json'
+          with open(index_path) as f:
+            index = json.load(f)
+
+          updated = False
+          for manifest_path in changed:
+            plugin_name = manifest_path.split('/')[1]
+            with open(manifest_path) as f:
+              manifest = json.load(f)
+
+            entry = {
+              'name': manifest['name'],
+              'display_name': manifest.get('display_name', manifest['name']),
+              'description': manifest['description'],
+              'version': manifest['version'],
+              'author': manifest['author'],
+              'license': manifest['license'],
+              'repository': manifest.get('repository', f'https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/{plugin_name}'),
+              'homepage': manifest.get('homepage', f'https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/{plugin_name}'),
+              'categories': manifest.get('categories', []),
+              'keywords': manifest.get('keywords', []),
+              'manifest': f'https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/{plugin_name}/manifest.json',
+              'downloads': 0,
+              'rating': 0,
+              'verified': True,
+              'compatibility': {
+                'min_version': '1.0.0',
+                'max_version': '2.0.0'
+              }
+            }
+
+            index['plugins'] = [p for p in index['plugins'] if p['name'] != manifest['name']]
+            index['plugins'].append(entry)
+            updated = True
+            print(f'Updated {plugin_name} to v{manifest[\"version\"]}')
+
+          if updated:
+            index['updated'] = '${{ github.event.head_commit.timestamp }}'
+            with open(index_path, 'w') as f:
+              json.dump(index, f, indent=2)
+
+            subprocess.run(['git', 'add', index_path])
+            subprocess.run(['git', 'commit', '-m', 'marketplace: auto-update index'])
+            subprocess.run(['git', 'push'])
+          "

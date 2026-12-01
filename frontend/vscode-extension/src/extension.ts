@@ -13,6 +13,7 @@ import { ToolsViewProvider } from './sidebar/toolsView';
 import { MemoryViewProvider } from './sidebar/memoryView';
 import { CheckpointsViewProvider } from './sidebar/checkpointsView';
 import { TerminalViewProvider } from './sidebar/terminalView';
+import { MarketplaceViewProvider } from './sidebar/marketplaceView';
 import { DiffProvider } from './diff/diffProvider';
 import { CheckpointManager } from './checkpoints/checkpointManager';
 import { SettingsManager } from './settings/settingsManager';
@@ -88,6 +89,7 @@ class JarvisExtension {
     private memoryProvider: MemoryViewProvider;
     private checkpointsProvider: CheckpointsViewProvider;
     private terminalProvider: TerminalViewProvider;
+    private marketplaceProvider: MarketplaceViewProvider;
 
     // Managers
     private diffProvider: DiffProvider;
@@ -115,6 +117,7 @@ class JarvisExtension {
         this.memoryProvider = new MemoryViewProvider(context, this);
         this.checkpointsProvider = new CheckpointsViewProvider(context, this);
         this.terminalProvider = new TerminalViewProvider(context, this);
+        this.marketplaceProvider = new MarketplaceViewProvider(context);
 
         // Initialize managers
         this.diffProvider = new DiffProvider(context, this);

@@ -1,0 +1,106 @@
+{
+  "version": "1.0.0",
+  "updated": "2026-01-15T00:00:00Z",
+  "plugins": [
+    {
+      "name": "slack-notifications",
+      "display_name": "Slack Notifications",
+      "description": "Send formatted notifications to Slack channels on task completion, errors, and custom events",
+      "version": "1.0.0",
+      "author": "JARVIS-OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/slack-notifications",
+      "categories": ["notifications", "communication"],
+      "keywords": ["slack", "notifications", "webhook", "alerts"],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/slack-notifications/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    },
+    {
+      "name": "github-integration",
+      "display_name": "GitHub Integration",
+      "description": "Extended GitHub tools: issue templates, PR automation, release management, project boards",
+      "version": "1.0.0",
+      "author": "JARVIS-OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/github-integration",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/github-integration",
+      "categories": ["development", "git"],
+      "keywords": ["github", "issues", "pr", "releases", "projects"],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/github-integration/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    },
+    {
+      "name": "notion-sync",
+      "display_name": "Notion Sync",
+      "description": "Bidirectional sync with Notion databases: tasks, docs, meeting notes, project tracking",
+      "version": "1.0.0",
+      "author": "JARVIS-OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/notion-sync",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/notion-sync",
+      "categories": ["productivity", "sync"],
+      "keywords": ["notion", "database", "sync", "tasks", "docs"],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/notion-sync/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    },
+    {
+      "name": "jira-integration",
+      "display_name": "Jira Integration",
+      "description": "Full Jira integration: issue management, sprint planning, board automation, epic tracking",
+      "version": "1.0.0",
+      "author": "JARVIS-OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/jira-integration",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/jira-integration",
+      "categories": ["project-management", "agile"],
+      "keywords": ["jira", "atlassian", "sprint", "epic", "board"],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/jira-integration/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    },
+    {
+      "name": "docker-manager",
+      "display_name": "Docker Manager",
+      "description": "Manage Docker containers, images, networks, volumes, and compose projects from JARVIS",
+      "version": "1.0.0",
+      "author": "JARVIS-OMEGA Team",
+      "license": "MIT",
+      "repository": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/docker-manager",
+      "homepage": "https://github.com/vikassangwal/jarvis-omega/tree/main/plugins/docker-manager",
+      "categories": ["devops", "infrastructure"],
+      "keywords": ["docker", "containers", "compose", "images", "volumes"],
+      "manifest": "https://raw.githubusercontent.com/vikassangwal/jarvis-omega/main/plugins/docker-manager/manifest.json",
+      "downloads": 0,
+      "rating": 0,
+      "verified": true,
+      "compatibility": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0"
+      }
+    }
+  ]
+}
