@@ -1,367 +1,455 @@
-/**
- * JARVIS OMEGA - Vega Store
- * ==========================
- * Global UI state store using Zustand.
- */
+import { create } from 'zustand'
+import { subscribeWithSelector } from 'zustand/middleware'
 
-import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+export interface AgentStatus {
+  name: string
+  status: 'idle' | 'running' | 'processing' | 'error' | 'offline'
+  progress?: number
+  currentTask?: string
+  lastUpdate: number
+}
+
+export interface VisionDetection {
+  id: string
+  type: 'object' | 'face' | 'gesture' | 'text' | 'screen'
+  label: string
+  confidence: number
+  bbox: { x: number; y: number; width: number; height: number }
+  metadata?: Record<string, unknown>
+  source: 'webcam' | 'screen'
+  timestamp: number
+}
+
+export interface SystemMetrics {
+  cpu: number
+  memory: number
+  disk: number
+  network: { up: number; down: number }
+  gpu?: { usage: number; memory: number; temp: number }
+  battery?: { level: number; charging: boolean }
+  timestamp: number
+  // Extended backend metrics fields
+  cpu_percent?: number
+  cpu_per_core?: number[]
+  cpu_freq_mhz?: number
+  load_avg?: number[]
+  memory_total?: number
+  memory_available?: number
+  memory_used?: number
+  memory_percent?: number
+  swap_percent?: number
+  disk_total?: number
+  disk_used?: number
+  disk_free?: number
+  disk_percent?: number
+  disk_io_read_mb?: number
+  disk_io_write_mb?: number
+  net_bytes_sent?: number
+  net_bytes_recv?: number
+  net_packets_sent?: number
+  net_packets_recv?: number
+  net_errors?: number
+  net_drop?: number
+  interfaces?: Record<string, { is_up?: boolean; speed?: number; bytes_recv?: number; bytes_sent?: number }>
+  battery_percent?: number | null
+  battery_plugged?: boolean | null
+  battery_time_left?: number | null
+  process_count?: number
+  top_processes?: Array<{ pid: number; name: string; cpu_percent?: number; memory_percent?: number; status: string }>
+  gpu_percent?: number | null
+  gpu_memory_percent?: number | null
+  gpu_temp_c?: number | null
+  custom_metrics?: Record<string, unknown>
+}
 
 export interface Notification {
-  id: string;
-  type: 'info' | 'success' | 'warning' | 'error' | 'security';
-  title: string;
-  message: string;
-  timestamp: number;
-  read?: boolean;
-  acknowledged?: boolean;
-  source?: string;
-  duration?: number;
-  actions?: Array<{ label: string; action: () => void; variant: 'primary' | 'secondary' | 'danger' }>;
-  metadata?: Record<string, any>;
+  id: string
+  type: 'info' | 'warning' | 'error' | 'success'
+  title: string
+  message: string
+  timestamp: number
+  read: boolean
+  acknowledged?: boolean
+  source?: string
+  metadata?: Record<string, unknown>
+  actions?: Array<{ label: string; action: () => void; variant?: 'primary' | 'danger' | 'secondary' }>
+  action?: { label: string; handler: () => void }
 }
 
 export interface ChatMessage {
-  id: string;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  timestamp: number;
-  streaming?: boolean;
-  metadata?: Record<string, any>;
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  timestamp: number
+  streaming?: boolean
+  metadata?: Record<string, unknown>
 }
 
-export interface TaskItem {
-  id: string;
-  title: string;
-  description?: string;
-  status: 'pending' | 'in_progress' | 'completed' | 'blocked';
-  priority: 'low' | 'medium' | 'high' | 'urgent';
-  goalId?: string;
-  projectId?: string;
-  dueDate?: number;
-  createdAt: number;
-  updatedAt: number;
-  tags: string[];
-  estimatedDuration: number;
-  actualDuration: number;
+export interface Task {
+  id: string
+  title: string
+  description?: string
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'blocked'
+  priority: 'low' | 'medium' | 'high' | 'urgent'
+  agent?: string
+  dueDate?: number | string
+  tags?: string[]
+  createdAt: number
+  updatedAt: number
+  progress?: number
 }
 
-export interface DetectionItem {
-  id: string;
-  type: 'object' | 'face' | 'gesture' | 'hand' | 'pose' | 'text' | 'screen_ui';
-  label: string;
-  confidence: number;
-  bbox: { x: number; y: number; width: number; height: number };
-  metadata?: Record<string, any>;
-  source: 'webcam' | 'screen';
-  timestamp: number;
-}
+interface VEGAState {
+  // Connection
+  isConnected: boolean
+  connectionQuality: 'excellent' | 'good' | 'poor' | 'disconnected'
 
-export interface SystemMetricsState {
-  cpu_percent: number;
-  cpu_per_core: number[];
-  cpu_freq_mhz: number;
-  load_avg: [number, number, number];
-  memory_total: number;
-  memory_available: number;
-  memory_used: number;
-  memory_percent: number;
-  swap_percent: number;
-  disk_total: number;
-  disk_used: number;
-  disk_free: number;
-  disk_percent: number;
-  disk_io_read_mb: number;
-  disk_io_write_mb: number;
-  net_bytes_sent: number;
-  net_bytes_recv: number;
-  net_packets_sent: number;
-  net_packets_recv: number;
-  net_errors: number;
-  net_drop: number;
-  interfaces: Record<string, { addresses?: Array<{ family: string; address: string }>; is_up: boolean; speed: number; bytes_recv?: number; bytes_sent?: number }>;
-  battery_percent: number | null;
-  battery_plugged: boolean | null;
-  battery_time_left: number | null;
-  process_count: number;
-  top_processes: Array<{ pid: number; name: string; username?: string; cpu_percent: number; memory_percent: number; status: string; started?: number; cmdline?: string[] }>;
-  gpu_percent: number | null;
-  gpu_memory_percent: number | null;
-  gpu_temp_c: number | null;
-  custom_metrics: Record<string, number>;
-}
+  // HUD State
+  hudVisible: boolean
+  hudMode: 'full' | 'compact' | 'minimal'
 
-export interface SystemStatus {
-  cpu: number;
-  memory: number;
-  disk: number;
-  network: 'connected' | 'disconnected' | 'limited';
-  battery?: number;
-  uptime: number;
-  agents: Record<string, 'idle' | 'running' | 'error'>;
-}
-
-const defaultSystemMetrics: SystemMetricsState = {
-  cpu_percent: 0,
-  cpu_per_core: [],
-  cpu_freq_mhz: 0,
-  load_avg: [0, 0, 0],
-  memory_total: 0,
-  memory_available: 0,
-  memory_used: 0,
-  memory_percent: 0,
-  swap_percent: 0,
-  disk_total: 0,
-  disk_used: 0,
-  disk_free: 0,
-  disk_percent: 0,
-  disk_io_read_mb: 0,
-  disk_io_write_mb: 0,
-  net_bytes_sent: 0,
-  net_bytes_recv: 0,
-  net_packets_sent: 0,
-  net_packets_recv: 0,
-  net_errors: 0,
-  net_drop: 0,
-  interfaces: {},
-  battery_percent: null,
-  battery_plugged: null,
-  battery_time_left: null,
-  process_count: 0,
-  top_processes: [],
-  gpu_percent: null,
-  gpu_memory_percent: null,
-  gpu_temp_c: null,
-  custom_metrics: {}
-};
-
-interface VegaState {
-  // HUD
-  hudVisible: boolean;
-  hudMode: 'full' | 'minimal' | 'off';
-  setHUDVisible: (visible: boolean) => void;
-  setHUDMode: (mode: 'full' | 'minimal' | 'off') => void;
-  toggleHUD: () => void;
-
-  // Panel Management
-  panelOpen: string | null;
-  setPanelOpen: (panel: string | null) => void;
-  togglePanel: (panel: string) => void;
-
-  // Sidebar
-  leftSidebarOpen: boolean;
-  rightSidebarOpen: boolean;
-  toggleLeftSidebar: () => void;
-  toggleRightSidebar: () => void;
-
-  // Theme
-  theme: 'dark' | 'light' | 'system';
-  setTheme: (theme: 'dark' | 'light' | 'system') => void;
-
-  // Notifications
-  notifications: Notification[];
-  addNotification: (notification: Omit<Notification, 'id' | 'timestamp'> | any) => void;
-  removeNotification: (id: string) => void;
-  markAsRead: (id: string) => void;
-  markAllAsRead: () => void;
-  dismissNotification: (id: string) => void;
-  clearNotifications: () => void;
-  clearAll: () => void;
-
-  // Chat
-  messages: ChatMessage[];
-  chatHistory: ChatMessage[];
-  isStreaming: boolean;
-  setIsStreaming: (streaming: boolean) => void;
-  addMessage: (message: ChatMessage | any) => void;
-  addChatMessage: (message: ChatMessage) => void;
-  clearMessages: () => void;
-  clearChatHistory: () => void;
-
-  // Tasks
-  tasks: TaskItem[];
-  addTask: (task: Partial<TaskItem> | any) => void;
-  updateTask: (task: Partial<TaskItem> | any) => void;
-  completeTask: (id: string) => void;
-  deleteTask: (id: string) => void;
+  // Agents
+  agents: Record<string, AgentStatus>
+  activeAgent: string | null
 
   // Vision
-  detections: DetectionItem[];
-  visionStats: {
-    totalDetections: number;
-    objectsDetected: number;
-    facesRecognized: number;
-    gesturesDetected: number;
-    fps: number;
-    latency: number;
-  };
-  setDetections: (detections: DetectionItem[]) => void;
-  clearDetections: () => void;
+  detections: VisionDetection[]
+  selectedDetection: VisionDetection | null
 
   // System
-  systemMetrics: SystemMetricsState;
-  setSystemMetrics: (metrics: Partial<SystemMetricsState>) => void;
-  systemStatus: SystemStatus;
-  updateSystemStatus: (status: Partial<SystemStatus>) => void;
+  systemMetrics: SystemMetrics | null
+
+  // Chat
+  messages: ChatMessage[]
+  isStreaming: boolean
+
+  // Tasks
+  tasks: Task[]
+  selectedTask: Task | null
+
+  // Notifications
+  notifications: Notification[]
+  unreadCount: number
+
+  // Voice
+  isListening: boolean
+  isSpeaking: boolean
+  isProcessing: boolean
+  voiceVolume: number
+
+  // Command Palette
+  isCommandPaletteOpen: boolean
+
+  // Panels
+  panelOpen: Record<string, boolean>
+
+  // Settings
+  theme: 'dark' | 'light'
+  animationsEnabled: boolean
+  reducedMotion: boolean
+
+  // Actions
+  setConnected: (connected: boolean) => void
+  setConnectionQuality: (quality: VEGAState['connectionQuality']) => void
+  setHUDVisible: (visible: boolean) => void
+  setHUDMode: (mode: VEGAState['hudMode']) => void
+
+  // Agent actions
+  updateAgentStatus: (name: string, status: Partial<AgentStatus>) => void
+  setActiveAgent: (name: string | null) => void
+
+  // Vision actions
+  addDetection: (detection: VisionDetection) => void
+  clearDetections: () => void
+  setSelectedDetection: (detection: VisionDetection | null) => void
+
+  // System actions
+  updateSystemMetrics: (metrics: SystemMetrics) => void
+
+  // Chat actions
+  addMessage: (message: ChatMessage) => void
+  updateMessage: (id: string, content: string) => void
+  setStreaming: (streaming: boolean) => void
+  clearMessages: () => void
+
+  // Task actions
+  addTask: (task: Task) => void
+  updateTask: (id: string, updates: Partial<Task>) => void
+  removeTask: (id: string) => void
+  setSelectedTask: (task: Task | null) => void
+
+  // Notification actions
+  addNotification: (notification: Omit<Notification, 'id' | 'timestamp' | 'read'>) => void
+  markNotificationRead: (id: string) => void
+  markAsRead: (id: string) => void
+  markAllAsRead: () => void
+  acknowledgeNotification: (id: string) => void
+  dismissNotification: (id: string) => void
+  clearNotifications: () => void
+  clearAll: () => void
+
+  // Voice actions
+  setListening: (listening: boolean) => void
+  setSpeaking: (speaking: boolean) => void
+  setProcessing: (processing: boolean) => void
+  setVoiceVolume: (volume: number) => void
+
+  // Command palette actions
+  openCommandPalette: () => void
+  closeCommandPalette: () => void
+
+  // Panel actions
+  togglePanel: (panel: string) => void
+  setPanelOpen: (panel: string, open: boolean) => void
+  closeAllPanels: () => void
+
+  // Settings
+  setTheme: (theme: 'dark' | 'light') => void
+  setAnimationsEnabled: (enabled: boolean) => void
+  setReducedMotion: (enabled: boolean) => void
+
+  // Reset
+  reset: () => void
 }
 
-export const useVegaStore = create<VegaState>()(
-  persist(
-    (set, get) => ({
-      // HUD
-      hudVisible: true,
-      hudMode: 'full',
-      setHUDVisible: (visible) => set({ hudVisible: visible }),
-      setHUDMode: (mode) => set({ hudMode: mode }),
-      toggleHUD: () => set((state) => ({ hudVisible: !state.hudVisible })),
+const initialState: Omit<
+  VEGAState,
+  | 'setConnected'
+  | 'setConnectionQuality'
+  | 'setHUDVisible'
+  | 'setHUDMode'
+  | 'updateAgentStatus'
+  | 'setActiveAgent'
+  | 'addDetection'
+  | 'clearDetections'
+  | 'setSelectedDetection'
+  | 'updateSystemMetrics'
+  | 'addMessage'
+  | 'updateMessage'
+  | 'setStreaming'
+  | 'clearMessages'
+  | 'addTask'
+  | 'updateTask'
+  | 'removeTask'
+  | 'setSelectedTask'
+  | 'addNotification'
+  | 'markNotificationRead'
+  | 'markAsRead'
+  | 'markAllAsRead'
+  | 'acknowledgeNotification'
+  | 'dismissNotification'
+  | 'clearNotifications'
+  | 'clearAll'
+  | 'setListening'
+  | 'setSpeaking'
+  | 'setProcessing'
+  | 'setVoiceVolume'
+  | 'openCommandPalette'
+  | 'closeCommandPalette'
+  | 'togglePanel'
+  | 'setPanelOpen'
+  | 'closeAllPanels'
+  | 'setTheme'
+  | 'setAnimationsEnabled'
+  | 'setReducedMotion'
+  | 'reset'
+> = {
+  isConnected: false,
+  connectionQuality: 'disconnected',
+  hudVisible: true,
+  hudMode: 'full',
+  agents: {
+    orchestrator: { name: 'orchestrator', status: 'offline', lastUpdate: 0 },
+    executor: { name: 'executor', status: 'offline', lastUpdate: 0 },
+    researcher: { name: 'researcher', status: 'offline', lastUpdate: 0 },
+    creative: { name: 'creative', status: 'offline', lastUpdate: 0 },
+    guardian: { name: 'guardian', status: 'offline', lastUpdate: 0 },
+    planner: { name: 'planner', status: 'offline', lastUpdate: 0 },
+    toolsmith: { name: 'toolsmith', status: 'offline', lastUpdate: 0 },
+  },
+  activeAgent: null,
+  detections: [],
+  selectedDetection: null,
+  systemMetrics: null,
+  messages: [],
+  isStreaming: false,
+  tasks: [],
+  selectedTask: null,
+  notifications: [],
+  unreadCount: 0,
+  isListening: false,
+  isSpeaking: false,
+  isProcessing: false,
+  voiceVolume: 1,
+  isCommandPaletteOpen: false,
+  panelOpen: {
+    chat: true,
+    tasks: true,
+    vision: true,
+    system: true,
+    notifications: true,
+    settings: false,
+  },
+  theme: 'dark',
+  animationsEnabled: true,
+  reducedMotion: false,
+}
 
-      // Panels
-      panelOpen: null,
-      setPanelOpen: (panel) => set({ panelOpen: panel }),
-      togglePanel: (panel) =>
-        set((state) => ({
-          panelOpen: state.panelOpen === panel ? null : panel,
-        })),
+export const useVegaStore = create<VEGAState>()(
+  subscribeWithSelector((set, get) => ({
+    ...initialState,
 
-      // Sidebars
-      leftSidebarOpen: true,
-      rightSidebarOpen: true,
-      toggleLeftSidebar: () => set((state) => ({ leftSidebarOpen: !state.leftSidebarOpen })),
-      toggleRightSidebar: () => set((state) => ({ rightSidebarOpen: !state.rightSidebarOpen })),
-
-      // Theme
-      theme: 'dark',
-      setTheme: (theme) => set({ theme }),
-
-      // Notifications
-      notifications: [],
-      addNotification: (notification) => {
-        const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-        const newNotification: Notification = {
-          ...notification,
-          id,
-          timestamp: Date.now(),
-          read: false,
-          acknowledged: false,
-          source: notification.source || 'system',
-        };
-        set((state) => ({
-          notifications: [...state.notifications, newNotification].slice(-50),
-        }));
-      },
-      removeNotification: (id) =>
-        set((state) => ({
-          notifications: state.notifications.filter((n) => n.id !== id),
-        })),
-      markAsRead: (id) =>
-        set((state) => ({
-          notifications: state.notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
-        })),
-      markAllAsRead: () =>
-        set((state) => ({
-          notifications: state.notifications.map((n) => ({ ...n, read: true })),
-        })),
-      dismissNotification: (id) =>
-        set((state) => ({
-          notifications: state.notifications.filter((n) => n.id !== id),
-        })),
-      clearNotifications: () => set({ notifications: [] }),
-      clearAll: () => set({ notifications: [] }),
-
-      // Chat
-      messages: [],
-      chatHistory: [],
-      isStreaming: false,
-      setIsStreaming: (streaming) => set({ isStreaming: streaming }),
-      addMessage: (message) => {
-        const msg = {
-          ...message,
-          id: message.id || `msg_${Date.now()}`,
-          timestamp: message.timestamp || Date.now(),
-        };
-        set((state) => ({
-          messages: [...state.messages, msg].slice(-200),
-          chatHistory: [...state.chatHistory, msg].slice(-200),
-        }));
-      },
-      addChatMessage: (message) => {
-        get().addMessage(message);
-      },
-      clearMessages: () => set({ messages: [], chatHistory: [] }),
-      clearChatHistory: () => set({ messages: [], chatHistory: [] }),
-
-      // Tasks
-      tasks: [],
-      addTask: (task) => {
-        const newTask: TaskItem = {
-          id: task.id || `task_${Date.now()}`,
-          title: task.title || 'Untitled Task',
-          description: task.description || '',
-          status: task.status || 'pending',
-          priority: task.priority || 'medium',
-          tags: task.tags || [],
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          estimatedDuration: task.estimatedDuration || 0,
-          actualDuration: task.actualDuration || 0,
-          ...task,
-        };
-        set((state) => ({ tasks: [...state.tasks, newTask] }));
-      },
-      updateTask: (task) =>
-        set((state) => ({
-          tasks: state.tasks.map((t) => (t.id === task.id ? { ...t, ...task, updatedAt: Date.now() } : t)),
-        })),
-      completeTask: (id) =>
-        set((state) => ({
-          tasks: state.tasks.map((t) => (t.id === id ? { ...t, status: 'completed', updatedAt: Date.now() } : t)),
-        })),
-      deleteTask: (id) =>
-        set((state) => ({
-          tasks: state.tasks.filter((t) => t.id !== id),
-        })),
-
-      // Vision
-      detections: [],
-      visionStats: {
-        totalDetections: 0,
-        objectsDetected: 0,
-        facesRecognized: 0,
-        gesturesDetected: 0,
-        fps: 0,
-        latency: 0,
-      },
-      setDetections: (detections) => set({ detections }),
-      clearDetections: () => set({ detections: [] }),
-
-      // System
-      systemMetrics: defaultSystemMetrics,
-      setSystemMetrics: (metrics) =>
-        set((state) => ({
-          systemMetrics: { ...state.systemMetrics, ...metrics },
-        })),
-      systemStatus: {
-        cpu: 0,
-        memory: 0,
-        disk: 0,
-        network: 'connected',
-        uptime: 0,
-        agents: {},
-      },
-      updateSystemStatus: (status) =>
-        set((state) => ({
-          systemStatus: { ...state.systemStatus, ...status },
-        })),
+    // Connection
+    setConnected: (connected) => set({
+      isConnected: connected,
+      connectionQuality: connected ? 'excellent' : 'disconnected'
     }),
-    {
-      name: 'vega-store',
-      partialize: (state) => ({
-        theme: state.theme,
-        leftSidebarOpen: state.leftSidebarOpen,
-        rightSidebarOpen: state.rightSidebarOpen,
-      }),
-    }
-  )
-);
 
-export default useVegaStore;
+    setConnectionQuality: (quality) => set({ connectionQuality: quality }),
+
+    // HUD
+    setHUDVisible: (visible) => set({ hudVisible: visible }),
+    setHUDMode: (mode) => set({ hudMode: mode }),
+
+    // Agents
+    updateAgentStatus: (name, status) => set((state) => ({
+      agents: {
+        ...state.agents,
+        [name]: { ...state.agents[name], ...status, lastUpdate: Date.now() }
+      }
+    })),
+
+    setActiveAgent: (name) => set({ activeAgent: name }),
+
+    // Vision
+    addDetection: (detection) => set((state) => ({
+      detections: [...state.detections.slice(-99), detection]
+    })),
+
+    clearDetections: () => set({ detections: [] }),
+
+    setSelectedDetection: (detection) => set({ selectedDetection: detection }),
+
+    // System
+    updateSystemMetrics: (metrics) => set({ systemMetrics: metrics }),
+
+    // Chat
+    addMessage: (message) => set((state) => ({
+      messages: [...state.messages, message]
+    })),
+
+    updateMessage: (id, content) => set((state) => ({
+      messages: state.messages.map(m => m.id === id ? { ...m, content } : m)
+    })),
+
+    setStreaming: (streaming) => set({ isStreaming: streaming }),
+
+    clearMessages: () => set({ messages: [] }),
+
+    // Tasks
+    addTask: (task) => set((state) => ({
+      tasks: [task, ...state.tasks]
+    })),
+
+    updateTask: (id, updates) => set((state) => ({
+      tasks: state.tasks.map(t => t.id === id ? { ...t, ...updates, updatedAt: Date.now() } : t),
+      selectedTask: state.selectedTask?.id === id ? { ...state.selectedTask, ...updates } : state.selectedTask
+    })),
+
+    removeTask: (id) => set((state) => ({
+      tasks: state.tasks.filter(t => t.id !== id),
+      selectedTask: state.selectedTask?.id === id ? null : state.selectedTask
+    })),
+
+    setSelectedTask: (task) => set({ selectedTask: task }),
+
+    // Notifications
+    addNotification: (notification) => set((state) => ({
+      notifications: [
+        { ...notification, id: crypto.randomUUID(), timestamp: Date.now(), read: false },
+        ...state.notifications.slice(0, 99)
+      ],
+      unreadCount: state.unreadCount + 1
+    })),
+
+    markNotificationRead: (id) => set((state) => ({
+      notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n),
+      unreadCount: Math.max(0, state.unreadCount - 1)
+    })),
+
+    markAsRead: (id) => set((state) => ({
+      notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n),
+      unreadCount: Math.max(0, state.unreadCount - 1)
+    })),
+
+    markAllAsRead: () => set((state) => ({
+      notifications: state.notifications.map(n => ({ ...n, read: true })),
+      unreadCount: 0,
+    })),
+
+    acknowledgeNotification: (id) => set((state) => ({
+      notifications: state.notifications.map(n => n.id === id ? { ...n, acknowledged: true, read: true } : n),
+    })),
+
+    dismissNotification: (id) => set((state) => ({
+      notifications: state.notifications.filter(n => n.id !== id),
+      unreadCount: state.notifications.filter(n => n.id !== id && !n.read).length,
+    })),
+
+    clearNotifications: () => set({ notifications: [], unreadCount: 0 }),
+
+    clearAll: () => set({ notifications: [], unreadCount: 0 }),
+
+    // Voice
+    setListening: (listening) => set({ isListening: listening }),
+    setSpeaking: (speaking) => set({ isSpeaking: speaking }),
+    setProcessing: (processing) => set({ isProcessing: processing }),
+    setVoiceVolume: (volume) => set({ voiceVolume: Math.max(0, Math.min(1, volume)) }),
+
+    // Command Palette
+    openCommandPalette: () => set({ isCommandPaletteOpen: true }),
+    closeCommandPalette: () => set({ isCommandPaletteOpen: false }),
+
+    // Panels
+    togglePanel: (panel) => set((state) => ({
+      panelOpen: { ...state.panelOpen, [panel]: !state.panelOpen[panel] }
+    })),
+
+    setPanelOpen: (panel, open) => set((state) => ({
+      panelOpen: { ...state.panelOpen, [panel]: open }
+    })),
+
+    closeAllPanels: () => set((state) => {
+      const closed = { ...state.panelOpen }
+      Object.keys(closed).forEach(k => closed[k] = false)
+      return { panelOpen: closed }
+    }),
+
+    // Settings
+    setTheme: (theme) => set({ theme }),
+    setAnimationsEnabled: (enabled) => set({ animationsEnabled: enabled }),
+    setReducedMotion: (enabled) => set({ reducedMotion: enabled }),
+
+    // Reset
+    reset: () => set(initialState),
+  }))
+)
+
+export const useConnected = () => useVegaStore(s => s.isConnected)
+export const useAgents = () => useVegaStore(s => s.agents)
+export const useDetections = () => useVegaStore(s => s.detections)
+export const useSystemMetrics = () => useVegaStore(s => s.systemMetrics)
+export const useMessages = () => useVegaStore(s => s.messages)
+export const useTasks = () => useVegaStore(s => s.tasks)
+export const useNotifications = () => useVegaStore(s => s.notifications)
+export const useUnreadCount = () => useVegaStore(s => s.unreadCount)
+export const useVoiceState = () => useVegaStore(s => ({
+  isListening: s.isListening,
+  isSpeaking: s.isSpeaking,
+  volume: s.voiceVolume
+}))
+export const usePanelState = () => useVegaStore(s => s.panelOpen)
+export const useHUDState = () => useVegaStore(s => ({
+  visible: s.hudVisible,
+  mode: s.hudMode
+}))

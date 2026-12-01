@@ -1,8 +1,9 @@
 """
-JARVIS OMEGA - TTS Engine
-==========================
-Text-to-Speech engine with multiple backend support.
-Supports: Edge TTS, Piper, Coqui, ElevenLabs, OpenAI TTS.
+JARVIS OMEGA - Text-to-Speech Engine
+=====================================
+Multi-engine TTS with Edge-TTS (local, free), Coqui TTS, ElevenLabs, OpenAI TTS.
+Supports 70+ languages, voice cloning, emotional expression, and streaming audio.
+Enhanced with premium voice profiles and audio quality optimization.
 """
 
 from __future__ import annotations
@@ -10,274 +11,697 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import tempfile
-import uuid
-from abc import ABC, abstractmethod
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncGenerator, Optional
+
+import numpy as np
+
+# Import enhanced voice profiles
+from senses.voice_profiles import (
+    VoiceProfile as EnhancedVoiceProfile,
+    VoiceGender,
+    VoiceStyle,
+    VoiceQuality,
+    JARVIS_PREMIUM_VOICES,
+    VOICE_PRESETS,
+    LANGUAGE_DEFAULTS,
+    get_voice_profile,
+    get_voices_for_language,
+    get_voice_preset,
+    list_voice_presets,
+    list_all_voices,
+)
 
 logger = logging.getLogger("jarvis.senses.tts")
 
 
-class VoiceGender(str, Enum):
-    MALE = "male"
-    FEMALE = "female"
-    NEUTRAL = "neutral"
+# =============================================================================
+# TTS TYPES
+# =============================================================================
+
+class TTSEngineType(Enum):
+    EDGE_TTS = "edge_tts"           # Microsoft Edge TTS (free, high quality)
+    COQUI_TTS = "coqui_tts"         # Coqui TTS (local, voice cloning)
+    ELEVENLABS = "elevenlabs"       # ElevenLabs (premium, best quality)
+    OPENAI_TTS = "openai_tts"       # OpenAI TTS API
+    PYTTSX3 = "pyttsx3"             # System TTS (offline fallback)
 
 
-class VoiceStyle(str, Enum):
-    NEUTRAL = "neutral"
-    FRIENDLY = "friendly"
-    PROFESSIONAL = "professional"
-    CASUAL = "casual"
-    AUTHORITATIVE = "authoritative"
-    CHEERFUL = "cheerful"
-    SAD = "sad"
-    EXCITED = "excited"
-    WHISPER = "whisper"
-    SHOUTING = "shouting"
-
-
-class VoiceQuality(str, Enum):
-    STANDARD = "standard"
-    HIGH = "high"
-    PREMIUM = "premium"
-    ULTRA = "ultra"
-
-
-class TTSEngineType(str, Enum):
-    EDGE = "edge"
-    PIPER = "piper"
-    COQUI = "coqui"
-    ELEVENLABS = "elevenlabs"
-    OPENAI = "openai"
-    SYSTEM = "system"
+# Re-export enhanced types
+VoiceGender = VoiceGender
+VoiceStyle = VoiceStyle
+VoiceQuality = VoiceQuality
+EnhancedVoiceProfile = EnhancedVoiceProfile
 
 
 @dataclass
 class VoiceProfile:
-    """Voice profile definition."""
+    """Voice configuration profile (legacy compatibility)."""
     voice_id: str
     name: str
-    display_name: str
-    description: str
     language: str
-    locale: str
-    gender: VoiceGender
-    style: VoiceStyle
-    quality: VoiceQuality
-    sample_rate: int
-    speed: float
-    pitch: float
-    volume: float
-    stability: float | None = None
-    similarity_boost: float | None = None
-    style_exaggeration: float | None = None
-    engine: str = "edge"
-    engine_voice_id: str = ""
-    is_premium: bool = False
-    is_cloned: bool = False
-    tags: list[str] = field(default_factory=list)
+    gender: str = "neutral"
+    style: str = "neutral"
+    speed: float = 1.0
+    pitch: float = 1.0
+    volume: float = 1.0
+    engine: TTSEngineType = TTSEngineType.EDGE_TTS
+    sample_rate: int = 24000
 
-
-@dataclass
-class VoicePreset:
-    """Voice preset for quick configuration."""
-    id: str
-    name: str
-    description: str
-    voice_id: str
-    speed: float
-    pitch: float
-    volume: float
-    stability: float | None = None
-    similarity_boost: float | None = None
+    @classmethod
+    def from_enhanced(cls, enhanced: EnhancedVoiceProfile) -> "VoiceProfile":
+        """Convert enhanced profile to legacy format."""
+        return cls(
+            voice_id=enhanced.voice_id,
+            name=enhanced.display_name,
+            language=enhanced.language,
+            gender=enhanced.gender.value,
+            style=enhanced.style.value,
+            speed=enhanced.speed,
+            pitch=enhanced.pitch,
+            volume=enhanced.volume,
+            engine=TTSEngineType(enhanced.engine),
+            sample_rate=enhanced.sample_rate,
+        )
 
 
 @dataclass
 class TTSResult:
-    """TTS synthesis result."""
-    audio: bytes
+    """Result of text-to-speech synthesis."""
+    audio: np.ndarray
     sample_rate: int
     duration: float
+    text: str
     voice_id: str
     engine: TTSEngineType
     format: str = "wav"
 
     def to_bytes(self) -> bytes:
-        return self.audio
+        """Convert audio to bytes for transmission."""
+        # Convert float32 [-1, 1] to int16
+        audio_int16 = np.clip(self.audio * 32767, -32768, 32767).astype(np.int16)
+        return audio_int16.tobytes()
 
-    def to_base64(self) -> str:
-        return base64.b64encode(self.audio).decode('utf-8')
-
-
-class TTSBackend(ABC):
-    """Abstract TTS backend."""
-
-    @abstractmethod
-    async def synthesize(
-        self,
-        text: str,
-        voice_id: str,
-        speed: float = 1.0,
-        pitch: float = 0.0,
-        volume: float = 1.0,
-        **kwargs,
-    ) -> TTSResult:
-        pass
-
-    @abstractmethod
-    async def get_voices(self) -> list[VoiceProfile]:
-        pass
-
-    @property
-    @abstractmethod
-    def engine_type(self) -> TTSEngineType:
-        pass
+    @classmethod
+    def from_bytes(cls, data: bytes, sample_rate: int, **kwargs) -> "TTSResult":
+        """Create from raw bytes."""
+        audio = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32767.0
+        return cls(audio=audio, sample_rate=sample_rate, **kwargs)
 
 
-class EdgeTTSBackend(TTSBackend):
-    """Microsoft Edge TTS backend."""
+# =============================================================================
+# AUDIO PROCESSING UTILITIES
+# =============================================================================
 
-    def __init__(self):
-        self._voices_cache: list[VoiceProfile] | None = None
+def apply_audio_effects(
+    audio: np.ndarray,
+    speed: float = 1.0,
+    pitch: float = 0.0,
+    volume: float = 1.0,
+    sample_rate: int = 24000,
+) -> np.ndarray:
+    """Apply audio effects (speed, pitch, volume)."""
+    result = audio.copy()
 
-    @property
-    def engine_type(self) -> TTSEngineType:
-        return TTSEngineType.EDGE
+    # Volume
+    if volume != 1.0:
+        result = result * volume
 
-    async def get_voices(self) -> list[VoiceProfile]:
-        if self._voices_cache is not None:
-            return self._voices_cache
-
+    # Speed (time stretching)
+    if speed != 1.0:
         try:
-            import edge_tts
-            voices = await edge_tts.list_voices()
-            profiles = []
-            for v in voices:
-                profiles.append(VoiceProfile(
-                    voice_id=v["ShortName"],
-                    name=v["ShortName"],
-                    display_name=v["FriendlyName"],
-                    description=v["Locale"],
-                    language=v["Locale"].split("-")[0],
-                    locale=v["Locale"],
-                    gender=VoiceGender.FEMALE if "Female" in v["Gender"] else VoiceGender.MALE,
-                    style=VoiceStyle.NEUTRAL,
-                    quality=VoiceQuality.HIGH,
-                    sample_rate=24000,
-                    speed=1.0,
-                    pitch=0.0,
-                    volume=1.0,
-                    engine="edge",
-                    engine_voice_id=v["ShortName"],
-                    tags=["edge", "microsoft"],
-                ))
-            self._voices_cache = profiles
-            return profiles
-        except Exception as e:
-            logger.error(f"Edge TTS voice list failed: {e}")
-            return []
+            import librosa
+            result = librosa.effects.time_stretch(result, rate=speed)
+        except ImportError:
+            logger.warning("librosa not available for time stretching")
+            # Simple resampling fallback
+            new_length = int(len(result) / speed)
+            indices = np.linspace(0, len(result) - 1, new_length)
+            result = np.interp(indices, np.arange(len(result)), result)
 
-    async def synthesize(
-        self,
-        text: str,
-        voice_id: str,
-        speed: float = 1.0,
-        pitch: float = 0.0,
-        volume: float = 1.0,
-        **kwargs,
-    ) -> TTSResult:
+    # Pitch shifting
+    if pitch != 0.0:
         try:
-            import edge_tts
-            communicate = edge_tts.Communicate(text, voice_id, rate=f"{int((speed-1)*100)}%", pitch=f"{int(pitch*100)}Hz")
-            audio_data = b""
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    audio_data += chunk["data"]
+            import librosa
+            result = librosa.effects.pitch_shift(result, sr=sample_rate, n_steps=pitch)
+        except ImportError:
+            logger.warning("librosa not available for pitch shifting")
 
-            return TTSResult(
-                audio=audio_data,
-                sample_rate=24000,
-                duration=len(audio_data) / 24000 / 2,  # Rough estimate
-                voice_id=voice_id,
-                engine=TTSEngineType.EDGE,
-            )
-        except Exception as e:
-            logger.error(f"Edge TTS synthesis failed: {e}")
-            raise
+    return result
 
 
-class PiperTTSBackend(TTSBackend):
-    """Piper TTS backend (local, fast)."""
+def normalize_audio(audio: np.ndarray, target_db: float = -3.0) -> np.ndarray:
+    """Normalize audio to target dB level."""
+    if len(audio) == 0:
+        return audio
 
-    def __init__(self, model_path: str | None = None):
-        self.model_path = model_path
-        self._piper = None
-        self._voices_cache: list[VoiceProfile] | None = None
+    rms = np.sqrt(np.mean(audio ** 2))
+    if rms == 0:
+        return audio
 
-    @property
-    def engine_type(self) -> TTSEngineType:
-        return TTSEngineType.PIPER
+    current_db = 20 * np.log10(rms)
+    gain_db = target_db - current_db
+    gain = 10 ** (gain_db / 20)
 
-    async def get_voices(self) -> list[VoiceProfile]:
-        # Piper uses local models
-        return []
-
-    async def synthesize(
-        self,
-        text: str,
-        voice_id: str,
-        speed: float = 1.0,
-        pitch: float = 0.0,
-        volume: float = 1.0,
-        **kwargs,
-    ) -> TTSResult:
-        # Placeholder for Piper integration
-        logger.warning("Piper TTS not fully implemented")
-        return TTSResult(
-            audio=b"",
-            sample_rate=22050,
-            duration=0,
-            voice_id=voice_id,
-            engine=TTSEngineType.PIPER,
-        )
+    return np.clip(audio * gain, -1.0, 1.0)
 
 
-class TTSManager:
-    """Main TTS engine manager."""
+def apply_compression(audio: np.ndarray, threshold: float = 0.5, ratio: float = 4.0) -> np.ndarray:
+    """Apply dynamic range compression."""
+    result = audio.copy()
+    abs_audio = np.abs(result)
 
-    def __init__(self):
-        self.backends: dict[TTSEngineType, TTSBackend] = {}
-        self._initialized = False
-        self.default_engine = TTSEngineType.EDGE
+    # Soft knee compression
+    mask = abs_audio > threshold
+    if np.any(mask):
+        excess = abs_audio[mask] - threshold
+        compressed = threshold + excess / ratio
+        result[mask] = np.sign(result[mask]) * compressed
+
+    return result
+
+
+def add_silence_padding(audio: np.ndarray, sample_rate: int, pre_ms: int = 100, post_ms: int = 200) -> np.ndarray:
+    """Add silence padding before and after audio."""
+    pre_samples = int(sample_rate * pre_ms / 1000)
+    post_samples = int(sample_rate * post_ms / 1000)
+
+    pre_silence = np.zeros(pre_samples, dtype=audio.dtype)
+    post_silence = np.zeros(post_samples, dtype=audio.dtype)
+
+    return np.concatenate([pre_silence, audio, post_silence])
+
+
+# =============================================================================
+# EDGE TTS ENGINE (Free, High Quality, 70+ Languages)
+# =============================================================================
+
+class EdgeTTSEngine:
+    """Microsoft Edge TTS - Free, neural voices, 70+ languages."""
+
+    # Popular voice mappings
+    VOICES = {
+        # English
+        "en-US-AriaNeural": {"lang": "en", "gender": "female", "style": "neutral"},
+        "en-US-GuyNeural": {"lang": "en", "gender": "male", "style": "neutral"},
+        "en-US-JennyNeural": {"lang": "en", "gender": "female", "style": "cheerful"},
+        "en-US-DavisNeural": {"lang": "en", "gender": "male", "style": "neutral"},
+        "en-GB-LibbyNeural": {"lang": "en", "gender": "female", "style": "neutral"},
+        "en-GB-RyanNeural": {"lang": "en", "gender": "male", "style": "neutral"},
+        "en-AU-NatashaNeural": {"lang": "en", "gender": "female", "style": "neutral"},
+        "en-IN-NeerjaNeural": {"lang": "en", "gender": "female", "style": "neutral"},
+
+        # Hindi
+        "hi-IN-SwaraNeural": {"lang": "hi", "gender": "female", "style": "neutral"},
+        "hi-IN-MadhurNeural": {"lang": "hi", "gender": "male", "style": "neutral"},
+
+        # Spanish
+        "es-ES-ElviraNeural": {"lang": "es", "gender": "female", "style": "neutral"},
+        "es-ES-AlvaroNeural": {"lang": "es", "gender": "male", "style": "neutral"},
+        "es-MX-DaliaNeural": {"lang": "es", "gender": "female", "style": "neutral"},
+
+        # French
+        "fr-FR-DeniseNeural": {"lang": "fr", "gender": "female", "style": "neutral"},
+        "fr-FR-HenriNeural": {"lang": "fr", "gender": "male", "style": "neutral"},
+
+        # German
+        "de-DE-KatjaNeural": {"lang": "de", "gender": "female", "style": "neutral"},
+        "de-DE-ConradNeural": {"lang": "de", "gender": "male", "style": "neutral"},
+
+        # Japanese
+        "ja-JP-NanamiNeural": {"lang": "ja", "gender": "female", "style": "neutral"},
+        "ja-JP-KeitaNeural": {"lang": "ja", "gender": "male", "style": "neutral"},
+
+        # Chinese
+        "zh-CN-XiaoxiaoNeural": {"lang": "zh", "gender": "female", "style": "neutral"},
+        "zh-CN-YunxiNeural": {"lang": "zh", "gender": "male", "style": "neutral"},
+
+        # Arabic
+        "ar-SA-ZariyahNeural": {"lang": "ar", "gender": "female", "style": "neutral"},
+        "ar-SA-HamedNeural": {"lang": "ar", "gender": "male", "style": "neutral"},
+
+        # Russian
+        "ru-RU-SvetlanaNeural": {"lang": "ru", "gender": "female", "style": "neutral"},
+        "ru-RU-DmitryNeural": {"lang": "ru", "gender": "male", "style": "neutral"},
+
+        # Portuguese
+        "pt-BR-FranciscaNeural": {"lang": "pt", "gender": "female", "style": "neutral"},
+        "pt-BR-AntonioNeural": {"lang": "pt", "gender": "male", "style": "neutral"},
+
+        # Italian
+        "it-IT-ElsaNeural": {"lang": "it", "gender": "female", "style": "neutral"},
+        "it-IT-DiegoNeural": {"lang": "it", "gender": "male", "style": "neutral"},
+
+        # Korean
+        "ko-KR-SunHiNeural": {"lang": "ko", "gender": "female", "style": "neutral"},
+        "ko-KR-InJoonNeural": {"lang": "ko", "gender": "male", "style": "neutral"},
+    }
+
+    def __init__(self, default_voice: str = "en-US-AriaNeural"):
+        self.default_voice = default_voice
+        self._communicate = None
 
     async def initialize(self) -> bool:
-        """Initialize TTS backends."""
         try:
-            # Initialize Edge TTS
-            self.backends[TTSEngineType.EDGE] = EdgeTTSBackend()
+            import edge_tts
+            self._edge_tts = edge_tts
+            return True
+        except ImportError:
+            logger.warning("edge-tts not installed")
+            return False
 
-            # Try to initialize Piper
+    async def synthesize(
+        self,
+        text: str,
+        voice: str | None = None,
+        rate: str = "+0%",
+        volume: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> TTSResult:
+        """Synthesize text to speech."""
+        voice = voice or self.default_voice
+        start = time.time()
+
+        # Build SSML for style control
+        ssml = f"""
+        <speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="{self.VOICES.get(voice, {}).get('lang', 'en')}">
+            <voice name="{voice}">
+                <prosody rate="{rate}" volume="{volume}" pitch="{pitch}">
+                    {text}
+                </prosody>
+            </voice>
+        </speak>
+        """
+
+        communicate = self._edge_tts.Communicate(ssml, voice)
+
+        # Save to temp file
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            await communicate.save(tmp_path)
+
+            # Load audio
+            import soundfile as sf
+            audio, sr = sf.read(tmp_path)
+
+            # Convert to mono if stereo
+            if len(audio.shape) > 1:
+                audio = audio[:, 0]
+
+            # Resample to 24kHz if needed
+            if sr != 24000:
+                import librosa
+                audio = librosa.resample(audio, orig_sr=sr, target_sr=24000)
+                sr = 24000
+
+            duration = time.time() - start
+
+            return TTSResult(
+                audio=audio.astype(np.float32),
+                sample_rate=sr,
+                duration=duration,
+                text=text,
+                voice_id=voice,
+                engine=TTSEngineType.EDGE_TTS,
+            )
+
+        finally:
             try:
-                self.backends[TTSEngineType.PIPER] = PiperTTSBackend()
+                os.unlink(tmp_path)
             except Exception:
                 pass
 
-            self._initialized = True
-            logger.info("TTS Engine initialized")
+    async def synthesize_streaming(
+        self,
+        text: str,
+        voice: str | None = None,
+        chunk_size: int = 1024,
+    ) -> AsyncGenerator[np.ndarray, None]:
+        """Stream audio chunks as they're generated."""
+        voice = voice or self.default_voice
+        communicate = self._edge_tts.Communicate(text, voice)
+
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                yield np.frombuffer(chunk["data"], dtype=np.int16).astype(np.float32) / 32767.0
+
+    def get_voices_for_language(self, lang: str) -> list[dict]:
+        """Get available voices for a language."""
+        return [
+            {"voice_id": vid, **info}
+            for vid, info in self.VOICES.items()
+            if info["lang"] == lang
+        ]
+
+    def list_all_voices(self) -> list[dict]:
+        return [{"voice_id": vid, **info} for vid, info in self.VOICES.items()]
+
+
+# =============================================================================
+# COQUI TTS ENGINE (Local, Voice Cloning)
+# =============================================================================
+
+class CoquiTTSEngine:
+    """Coqui TTS - Local neural TTS with voice cloning support."""
+
+    def __init__(self, model_name: str = "tts_models/multilingual/multi-dataset/xtts_v2"):
+        self.model_name = model_name
+        self._model = None
+        self._speaker_wav = None
+
+    async def initialize(self) -> bool:
+        try:
+            from TTS.api import TTS
+
+            # Use GPU if available
+            import torch
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+
+            self._model = TTS(self.model_name).to(device)
+            logger.info(f"Coqui TTS initialized: {self.model_name} on {device}")
             return True
-        except Exception as e:
-            logger.exception(f"TTS Engine init failed: {e}")
+
+        except ImportError:
+            logger.warning("Coqui TTS not installed")
             return False
+        except Exception as e:
+            logger.error(f"Coqui TTS init failed: {e}")
+            return False
+
+    def set_speaker_reference(self, speaker_wav_path: str) -> None:
+        """Set reference audio for voice cloning."""
+        self._speaker_wav = speaker_wav_path
 
     async def synthesize(
         self,
         text: str,
         language: str = "en",
         voice: str | None = None,
+        speed: float = 1.0,
+    ) -> TTSResult:
+        if not self._model:
+            return TTSResult(audio=np.array([]), sample_rate=22050, duration=0, text="", voice_id="", engine=TTSEngineType.COQUI_TTS)
+
+        start = time.time()
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            # Synthesize
+            if self._speaker_wav:
+                self._model.tts_to_file(
+                    text=text,
+                    file_path=tmp_path,
+                    speaker_wav=self._speaker_wav,
+                    language=language,
+                    speed=speed,
+                )
+            else:
+                self._model.tts_to_file(
+                    text=text,
+                    file_path=tmp_path,
+                    speaker=voice,
+                    language=language,
+                    speed=speed,
+                )
+
+            # Load result
+            import soundfile as sf
+            audio, sr = sf.read(tmp_path)
+
+            if len(audio.shape) > 1:
+                audio = audio[:, 0]
+
+            duration = time.time() - start
+
+            return TTSResult(
+                audio=audio.astype(np.float32),
+                sample_rate=sr,
+                duration=duration,
+                text=text,
+                voice_id=voice or "cloned",
+                engine=TTSEngineType.COQUI_TTS,
+            )
+
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+# =============================================================================
+# ELEVENLABS ENGINE (Premium, Best Quality)
+# =============================================================================
+
+class ElevenLabsEngine:
+    """ElevenLabs TTS - Premium quality, voice cloning, emotional control."""
+
+    def __init__(self, api_key: str | None = None):
+        self.api_key = api_key or os.getenv("ELEVENLABS_API_KEY")
+        self._client = None
+
+    async def initialize(self) -> bool:
+        if not self.api_key:
+            return False
+        try:
+            from elevenlabs import ElevenLabs
+            self._client = ElevenLabs(api_key=self.api_key)
+            return True
+        except ImportError:
+            logger.warning("elevenlabs not installed")
+            return False
+
+    async def synthesize(
+        self,
+        text: str,
+        voice_id: str = "21m00Tcm4TlvDq8ikWAM",  # Rachel
+        model_id: str = "eleven_multilingual_v2",
+        stability: float = 0.5,
+        similarity_boost: float = 0.75,
+        style: float = 0.0,
+        use_speaker_boost: bool = True,
+    ) -> TTSResult:
+        if not self._client:
+            return TTSResult(audio=np.array([]), sample_rate=22050, duration=0, text="", voice_id="", engine=TTSEngineType.ELEVENLABS)
+
+        start = time.time()
+
+        try:
+            audio_generator = self._client.generate(
+                text=text,
+                voice=voice_id,
+                model=model_id,
+                voice_settings={
+                    "stability": stability,
+                    "similarity_boost": similarity_boost,
+                    "style": style,
+                    "use_speaker_boost": use_speaker_boost,
+                },
+            )
+
+            # Collect audio chunks
+            audio_chunks = []
+            for chunk in audio_generator:
+                audio_chunks.append(chunk)
+
+            audio_bytes = b"".join(audio_chunks)
+
+            # Save and load
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = tmp.name
+
+            import soundfile as sf
+            audio, sr = sf.read(tmp_path)
+
+            if len(audio.shape) > 1:
+                audio = audio[:, 0]
+
+            duration = time.time() - start
+
+            return TTSResult(
+                audio=audio.astype(np.float32),
+                sample_rate=sr,
+                duration=duration,
+                text=text,
+                voice_id=voice_id,
+                engine=TTSEngineType.ELEVENLABS,
+            )
+
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+# =============================================================================
+# OPENAI TTS ENGINE
+# =============================================================================
+
+class OpenAITTSEngine:
+    """OpenAI TTS API - High quality, multiple voices."""
+
+    def __init__(self, api_key: str | None = None):
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+        self._client = None
+
+    async def initialize(self) -> bool:
+        if not self.api_key:
+            return False
+        try:
+            import openai
+            self._client = openai.AsyncOpenAI(api_key=self.api_key)
+            return True
+        except Exception:
+            return False
+
+    async def synthesize(
+        self,
+        text: str,
+        voice: str = "alloy",  # alloy, echo, fable, onyx, nova, shimmer
+        model: str = "tts-1-hd",  # tts-1, tts-1-hd
+        speed: float = 1.0,
+    ) -> TTSResult:
+        if not self._client:
+            return TTSResult(audio=np.array([]), sample_rate=24000, duration=0, text="", voice_id="", engine=TTSEngineType.OPENAI_TTS)
+
+        start = time.time()
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            response = await self._client.audio.speech.create(
+                model=model,
+                voice=voice,
+                input=text,
+                speed=speed,
+            )
+
+            with open(tmp_path, "wb") as f:
+                f.write(response.content)
+
+            import soundfile as sf
+            audio, sr = sf.read(tmp_path)
+
+            if len(audio.shape) > 1:
+                audio = audio[:, 0]
+
+            duration = time.time() - start
+
+            return TTSResult(
+                audio=audio.astype(np.float32),
+                sample_rate=sr,
+                duration=duration,
+                text=text,
+                voice_id=voice,
+                engine=TTSEngineType.OPENAI_TTS,
+            )
+
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+# =============================================================================
+# TTS ENGINE MANAGER
+# =============================================================================
+
+class TTSEngine:
+    """
+    Unified TTS engine with automatic engine selection and voice management.
+    """
+
+    def __init__(self, config: dict | None = None):
+        self.config = config or {}
+        self.engines: dict[TTSEngineType, Any] = {}
+        self.primary_engine = TTSEngineType(self.config.get("primary_engine", "edge_tts"))
+        self.fallback_engines = [
+            TTSEngineType(e) for e in self.config.get("fallback_engines", ["coqui_tts", "openai_tts", "elevenlabs"])
+        ]
+
+        # Default voice profiles per language
+        self.default_voices = self.config.get("default_voices", {
+            "en": "en-US-AriaNeural",
+            "hi": "hi-IN-SwaraNeural",
+            "es": "es-ES-ElviraNeural",
+            "fr": "fr-FR-DeniseNeural",
+            "de": "de-DE-KatjaNeural",
+            "ja": "ja-JP-NanamiNeural",
+            "zh": "zh-CN-XiaoxiaoNeural",
+            "ar": "ar-SA-ZariyahNeural",
+            "ru": "ru-RU-SvetlanaNeural",
+            "pt": "pt-BR-FranciscaNeural",
+            "it": "it-IT-ElsaNeural",
+            "ko": "ko-KR-SunHiNeural",
+        })
+
+        self._init_engines()
+
+    def _init_engines(self) -> None:
+        # Edge TTS (primary - free, high quality)
+        self.engines[TTSEngineType.EDGE_TTS] = EdgeTTSEngine(
+            default_voice=self.default_voices.get("en", "en-US-AriaNeural")
+        )
+
+        # Coqui TTS (local, voice cloning)
+        coqui_config = self.config.get("coqui", {})
+        self.engines[TTSEngineType.COQUI_TTS] = CoquiTTSEngine(
+            model_name=coqui_config.get("model", "tts_models/multilingual/multi-dataset/xtts_v2")
+        )
+
+        # ElevenLabs (premium)
+        if self.config.get("elevenlabs", {}).get("api_key") or os.getenv("ELEVENLABS_API_KEY"):
+            self.engines[TTSEngineType.ELEVENLABS] = ElevenLabsEngine(
+                api_key=self.config.get("elevenlabs", {}).get("api_key")
+            )
+
+        # OpenAI TTS
+        if self.config.get("openai", {}).get("api_key") or os.getenv("OPENAI_API_KEY"):
+            self.engines[TTSEngineType.OPENAI_TTS] = OpenAITTSEngine(
+                api_key=self.config.get("openai", {}).get("api_key")
+            )
+
+    async def initialize(self) -> bool:
+        """Initialize all engines."""
+        results = {}
+        for engine_type, engine in self.engines.items():
+            try:
+                results[engine_type] = await engine.initialize()
+            except Exception as e:
+                logger.error(f"TTS Engine {engine_type} init failed: {e}")
+                results[engine_type] = False
+
+        working = [k for k, v in results.items() if v]
+        if not working:
+            logger.error("No TTS engines available!")
+            return False
+
+        logger.info(f"TTS engines initialized: {[e.value for e in working]}")
+        return True
+
+    def get_voice_for_language(self, lang: str) -> str:
+        """Get default voice for language."""
+        return self.default_voices.get(lang, self.default_voices.get("en", "en-US-AriaNeural"))
+
+    async def synthesize(
+        self,
+        text: str,
+        language: str = "en",
+        voice: str | None = None,
+        engine: TTSEngineType | None = None,
         preset: str | None = None,
         speed: float | None = None,
         pitch: float | None = None,
@@ -285,353 +709,351 @@ class TTSManager:
         stability: float | None = None,
         similarity_boost: float | None = None,
         style_exaggeration: float | None = None,
+        apply_effects: bool = True,
         normalize: bool = True,
         add_padding: bool = True,
-        engine: str | None = None,
+        **kwargs,
     ) -> TTSResult:
-        """Synthesize text to speech."""
-        if not self._initialized:
-            await self.initialize()
+        """Synthesize with automatic fallback and enhanced quality settings.
 
-        engine_type = TTSEngineType(engine) if engine else self.default_engine
-        backend = self.backends.get(engine_type)
+        Args:
+            text: Text to synthesize
+            language: Language code (en, hi, es, fr, de, ja, zh, etc.)
+            voice: Voice ID (can be legacy engine voice or enhanced profile ID)
+            engine: TTS engine to use
+            preset: Voice preset name (jarvis_classic, friday_mode, tactical, etc.)
+            speed: Speech speed multiplier (0.5-2.0)
+            pitch: Pitch shift in semitones (-12 to +12)
+            volume: Volume multiplier (0.0-2.0)
+            stability: Voice stability (0-1, ElevenLabs)
+            similarity_boost: Similarity boost (0-1, ElevenLabs)
+            style_exaggeration: Style exaggeration (0-1, ElevenLabs)
+            apply_effects: Apply audio effects (speed, pitch, volume)
+            normalize: Normalize audio level
+            add_padding: Add silence padding
+            **kwargs: Additional engine-specific parameters
+        """
+        engine = engine or self.primary_engine
 
-        if not backend:
-            raise ValueError(f"TTS engine not available: {engine_type}")
-
-        # Get voice profile if preset specified
-        voice_id = voice
+        # Apply preset if specified
         if preset:
             preset_config = get_voice_preset(preset)
             if preset_config:
-                voice_id = voice_id or preset_config["voice_id"]
-                speed = speed or preset_config["speed"]
-                pitch = pitch or preset_config["pitch"]
-                volume = volume or preset_config["volume"]
+                voice = preset_config.get("voice_id", voice)
+                speed = speed or preset_config.get("speed", 1.0)
+                pitch = pitch or preset_config.get("pitch", 0.0)
+                volume = volume or preset_config.get("volume", 1.0)
+                stability = stability or preset_config.get("stability")
+                similarity_boost = similarity_boost or preset_config.get("similarity_boost")
+                logger.info(f"Applied voice preset: {preset}")
 
-        # Get profile defaults
-        if voice_id:
-            profile = get_voice_profile(voice_id)
-            if profile:
-                speed = speed or profile.speed
-                pitch = pitch or profile.pitch
-                volume = volume or profile.volume
-                stability = stability or profile.stability
-                similarity_boost = similarity_boost or profile.similarity_boost
+        # Check if voice is an enhanced profile
+        enhanced_profile = get_voice_profile(voice) if voice else None
 
-        # Apply defaults
-        speed = speed or 1.0
-        pitch = pitch or 0.0
-        volume = volume or 1.0
+        # Auto-select voice for language if not specified
+        if voice is None:
+            if enhanced_profile:
+                voice = enhanced_profile.engine_voice_id or enhanced_profile.voice_id
+            else:
+                voice = self.get_voice_for_language(language)
 
-        # Synthesize
-        result = await backend.synthesize(
+        # Use enhanced profile settings as defaults
+        if enhanced_profile:
+            speed = speed if speed is not None else enhanced_profile.speed
+            pitch = pitch if pitch is not None else enhanced_profile.pitch
+            volume = volume if volume is not None else enhanced_profile.volume
+            stability = stability if stability is not None else enhanced_profile.stability
+            similarity_boost = similarity_boost if similarity_boost is not None else enhanced_profile.similarity_boost
+            style_exaggeration = style_exaggeration if style_exaggeration is not None else enhanced_profile.style_exaggeration
+
+        # Prepare engine-specific kwargs
+        engine_kwargs = {
+            "speed": speed or 1.0,
+            "pitch": pitch or 0.0,
+            "volume": volume or 1.0,
+            "stability": stability,
+            "similarity_boost": similarity_boost,
+            "style": style_exaggeration,
+            "use_speaker_boost": enhanced_profile.use_speaker_boost if enhanced_profile else True,
+            **kwargs,
+        }
+
+        # Try primary engine
+        if engine in self.engines:
+            try:
+                result = await self.engines[engine].synthesize(
+                    text, voice=voice, **engine_kwargs
+                )
+                if len(result.audio) > 0:
+                    # Post-process audio
+                    if apply_effects:
+                        result.audio = apply_audio_effects(
+                            result.audio,
+                            speed=speed or 1.0,
+                            pitch=pitch or 0.0,
+                            volume=volume or 1.0,
+                            sample_rate=result.sample_rate,
+                        )
+                    if normalize:
+                        result.audio = normalize_audio(result.audio)
+                    if add_padding:
+                        result.audio = add_silence_padding(result.audio, result.sample_rate)
+
+                    # Update result metadata
+                    result.voice_id = voice
+                    return result
+            except Exception as e:
+                logger.warning(f"Primary TTS engine {engine} failed: {e}")
+
+        # Try fallbacks
+        for fallback in self.fallback_engines:
+            if fallback in self.engines and fallback != engine:
+                try:
+                    result = await self.engines[fallback].synthesize(
+                        text, voice=voice, **kwargs
+                    )
+                    if len(result.audio) > 0:
+                        logger.info(f"Used fallback TTS engine: {fallback.value}")
+                        return result
+                except Exception as e:
+                    logger.warning(f"Fallback TTS {fallback} failed: {e}")
+
+        # Return empty result
+        return TTSResult(
+            audio=np.array([]),
+            sample_rate=24000,
+            duration=0.0,
             text=text,
-            voice_id=voice_id or "en-US-AriaNeural",
-            speed=speed,
-            pitch=pitch,
-            volume=volume,
+            voice_id=voice or "",
+            engine=engine,
         )
 
-        return result
+    async def synthesize_streaming(
+        self,
+        text: str,
+        language: str = "en",
+        voice: str | None = None,
+        engine: TTSEngineType | None = None,
+    ) -> AsyncGenerator[np.ndarray, None]:
+        """Stream audio chunks."""
+        engine = engine or self.primary_engine
+        voice = voice or self.get_voice_for_language(language)
+
+        if engine == TTSEngineType.EDGE_TTS and engine in self.engines:
+            async for chunk in self.engines[engine].synthesize_streaming(text, voice):
+                yield chunk
+        else:
+            # Fallback: synthesize full and yield in chunks
+            result = await self.synthesize(text, language, voice, engine)
+            if len(result.audio) > 0:
+                chunk_size = 1024
+                for i in range(0, len(result.audio), chunk_size):
+                    yield result.audio[i:i+chunk_size]
+                    await asyncio.sleep(0.01)
+
+    def get_available_voices(self, engine: TTSEngineType | None = None) -> list[dict]:
+        """Get available voices."""
+        if engine and engine in self.engines:
+            eng = self.engines[engine]
+            if hasattr(eng, 'list_all_voices'):
+                return eng.list_all_voices()
+            if hasattr(eng, 'get_voices_for_language'):
+                return eng.get_voices_for_language("en")
+
+        # Return all Edge TTS voices as default
+        if TTSEngineType.EDGE_TTS in self.engines:
+            return self.engines[TTSEngineType.EDGE_TTS].list_all_voices()
+
+        return []
+
+    def get_stats(self) -> dict:
+        return {
+            "primary_engine": self.primary_engine.value,
+            "fallback_engines": [e.value for e in self.fallback_engines],
+            "available_engines": [e.value for e, eng in self.engines.items() if eng is not None],
+            "supported_languages": len(self.default_voices),
+        }
+
+    # =============================================================================
+    # ENHANCED VOICE PROFILE METHODS
+    # =============================================================================
+
+    def get_enhanced_profiles(self, language: str | None = None) -> list[EnhancedVoiceProfile]:
+        """Get all enhanced voice profiles, optionally filtered by language."""
+        profiles = list_all_voices()
+        if language:
+            profiles = [p for p in profiles if p.language == language]
+        return profiles
+
+    def get_premium_profiles(self) -> list[EnhancedVoiceProfile]:
+        """Get all premium (ElevenLabs) profiles."""
+        from senses.voice_profiles import get_voice_registry
+        return get_voice_registry().get_premium()
+
+    def get_free_profiles(self) -> list[EnhancedVoiceProfile]:
+        """Get all free (Edge TTS) profiles."""
+        from senses.voice_profiles import get_voice_registry
+        return get_voice_registry().get_free()
+
+    def get_profiles_by_gender(self, gender: VoiceGender) -> list[EnhancedVoiceProfile]:
+        """Get profiles by gender."""
+        from senses.voice_profiles import get_voice_registry
+        return get_voice_registry().get_by_gender(gender)
+
+    def get_profiles_by_style(self, style: VoiceStyle) -> list[EnhancedVoiceProfile]:
+        """Get profiles by style."""
+        from senses.voice_profiles import get_voice_registry
+        return get_voice_registry().get_by_style(style)
+
+    def get_profiles_by_quality(self, quality: VoiceQuality) -> list[EnhancedVoiceProfile]:
+        """Get profiles by quality tier."""
+        from senses.voice_profiles import get_voice_registry
+        return get_voice_registry().get_by_quality(quality)
+
+    def get_presets(self) -> list[dict]:
+        """Get all available voice presets."""
+        return list_voice_presets()
+
+    def get_preset(self, preset_name: str) -> dict | None:
+        """Get a specific voice preset."""
+        return get_voice_preset(preset_name)
+
+    def apply_preset(self, preset_name: str) -> bool:
+        """Apply a voice preset as default."""
+        preset = get_voice_preset(preset_name)
+        if preset:
+            voice_id = preset.get("voice_id")
+            if voice_id:
+                # Set as default for the language
+                enhanced = get_voice_profile(voice_id)
+                if enhanced:
+                    self.default_voices[enhanced.language] = enhanced.engine_voice_id or voice_id
+                    logger.info(f"Applied preset {preset_name} as default for {enhanced.language}")
+                    return True
+        return False
 
     async def synthesize_with_profile(
         self,
         text: str,
         profile_id: str,
-        language: str | None = None,
-        speed: float | None = None,
-        pitch: float | None = None,
-        volume: float | None = None,
+        **kwargs,
     ) -> TTSResult:
-        """Synthesize using a voice profile."""
+        """Synthesize using an enhanced voice profile."""
         profile = get_voice_profile(profile_id)
         if not profile:
             raise ValueError(f"Voice profile not found: {profile_id}")
 
         return await self.synthesize(
             text=text,
-            language=language or profile.language,
-            voice=profile.engine_voice_id,
-            speed=speed or profile.speed,
-            pitch=pitch or profile.pitch,
-            volume=volume or profile.volume,
-            engine=profile.engine,
+            language=profile.language,
+            voice=profile_id,
+            engine=TTSEngineType(profile.engine),
+            speed=profile.speed,
+            pitch=profile.pitch,
+            volume=profile.volume,
+            stability=profile.stability,
+            similarity_boost=profile.similarity_boost,
+            style_exaggeration=profile.style_exaggeration,
+            **kwargs,
         )
 
-    def get_available_engines(self) -> list[str]:
-        return [e.value for e in self.backends.keys()]
+    def list_all_enhanced_voices(self) -> list[dict]:
+        """List all enhanced voices as dicts for API/UI."""
+        return [p.to_dict() for p in list_all_voices()]
 
-    def get_stats(self) -> dict:
-        return {
-            "initialized": self._initialized,
-            "available_engines": self.get_available_engines(),
-            "default_engine": self.default_engine.value,
-        }
+    def search_voices(
+        self,
+        query: str = "",
+        language: str | None = None,
+        gender: VoiceGender | None = None,
+        style: VoiceStyle | None = None,
+        quality: VoiceQuality | None = None,
+        premium_only: bool = False,
+        free_only: bool = False,
+    ) -> list[EnhancedVoiceProfile]:
+        """Search voices with filters."""
+        profiles = list_all_voices()
 
+        if query:
+            query = query.lower()
+            profiles = [p for p in profiles
+                       if query in p.name.lower()
+                       or query in p.display_name.lower()
+                       or query in p.description.lower()
+                       or query in p.tags]
 
-# =============================================================================
-# VOICE PROFILES & PRESETS
-# =============================================================================
+        if language:
+            profiles = [p for p in profiles if p.language == language]
 
-# Predefined voice profiles (JARVIS-style)
-VOICE_PROFILES: dict[str, VoiceProfile] = {
-    "jarvis_prime": VoiceProfile(
-        voice_id="jarvis_prime",
-        name="JARVIS Prime",
-        display_name="JARVIS Prime (Default)",
-        description="The classic JARVIS voice - calm, intelligent, authoritative",
-        language="en",
-        locale="en-US",
-        gender=VoiceGender.MALE,
-        style=VoiceStyle.PROFESSIONAL,
-        quality=VoiceQuality.PREMIUM,
-        sample_rate=24000,
-        speed=0.95,
-        pitch=-2.0,
-        volume=1.0,
-        stability=0.6,
-        similarity_boost=0.8,
-        style_exaggeration=0.2,
-        engine="edge",
-        engine_voice_id="en-US-GuyNeural",
-        is_premium=False,
-        is_cloned=False,
-        tags=["jarvis", "default", "assistant"],
-    ),
-    "jarvis_classic": VoiceProfile(
-        voice_id="jarvis_classic",
-        name="JARVIS Classic",
-        display_name="JARVIS Classic",
-        description="Original JARVIS voice from Iron Man",
-        language="en",
-        locale="en-US",
-        gender=VoiceGender.MALE,
-        style=VoiceStyle.PROFESSIONAL,
-        quality=VoiceQuality.HIGH,
-        sample_rate=24000,
-        speed=0.9,
-        pitch=-4.0,
-        volume=1.0,
-        stability=0.5,
-        similarity_boost=0.75,
-        engine="edge",
-        engine_voice_id="en-US-DavisNeural",
-        tags=["jarvis", "classic", "ironman"],
-    ),
-    "friday": VoiceProfile(
-        voice_id="friday",
-        name="FRIDAY",
-        display_name="FRIDAY (Female JARVIS)",
-        description="FRIDAY - Tony Stark's female AI assistant",
-        language="en",
-        locale="en-US",
-        gender=VoiceGender.FEMALE,
-        style=VoiceStyle.FRIENDLY,
-        quality=VoiceQuality.PREMIUM,
-        sample_rate=24000,
-        speed=1.0,
-        pitch=2.0,
-        volume=1.0,
-        stability=0.65,
-        similarity_boost=0.8,
-        engine="edge",
-        engine_voice_id="en-US-AriaNeural",
-        tags=["jarvis", "friday", "female"],
-    ),
-    "karen": VoiceProfile(
-        voice_id="karen",
-        name="KAREN",
-        display_name="KAREN (Spider-Man AI)",
-        description="Karen - Peter Parker's suit AI",
-        language="en",
-        locale="en-US",
-        gender=VoiceGender.FEMALE,
-        style=VoiceStyle.FRIENDLY,
-        quality=VoiceQuality.HIGH,
-        sample_rate=24000,
-        speed=1.05,
-        pitch=0.0,
-        volume=1.0,
-        engine="edge",
-        engine_voice_id="en-US-JennyNeural",
-        tags=["spiderman", "karen", "friendly"],
-    ),
-}
+        if gender:
+            profiles = [p for p in profiles if p.gender == gender]
 
-# Voice presets for quick configuration
-VOICE_PRESETS: dict[str, VoicePreset] = {
-    "jarvis_classic": VoicePreset(
-        id="jarvis_classic",
-        name="JARVIS Classic",
-        description="Classic JARVIS voice settings",
-        voice_id="jarvis_prime",
-        speed=0.95,
-        pitch=-2.0,
-        volume=1.0,
-        stability=0.6,
-        similarity_boost=0.8,
-    ),
-    "friday_mode": VoicePreset(
-        id="friday_mode",
-        name="FRIDAY Mode",
-        description="FRIDAY personality settings",
-        voice_id="friday",
-        speed=1.0,
-        pitch=2.0,
-        volume=1.0,
-        stability=0.65,
-        similarity_boost=0.8,
-    ),
-    "whisper": VoicePreset(
-        id="whisper",
-        name="Whisper",
-        description="Quiet, intimate voice",
-        voice_id="jarvis_prime",
-        speed=0.8,
-        pitch=-2.0,
-        volume=0.5,
-        stability=0.8,
-        similarity_boost=0.9,
-    ),
-    "announcement": VoicePreset(
-        id="announcement",
-        name="Announcement",
-        description="Clear, projected voice for announcements",
-        voice_id="jarvis_prime",
-        speed=0.9,
-        pitch=0.0,
-        volume=1.2,
-        stability=0.5,
-        similarity_boost=0.7,
-    ),
-    "storytelling": VoicePreset(
-        id="storytelling",
-        name="Storytelling",
-        description="Expressive voice for narratives",
-        voice_id="jarvis_prime",
-        speed=0.85,
-        pitch=0.0,
-        volume=1.0,
-        stability=0.4,
-        similarity_boost=0.6,
-        style_exaggeration=0.5,
-    ),
-}
+        if style:
+            profiles = [p for p in profiles if p.style == style]
 
+        if quality:
+            profiles = [p for p in profiles if p.quality == quality]
 
-def list_all_voices() -> list[VoiceProfile]:
-    """Get all voice profiles."""
-    return list(VOICE_PROFILES.values())
+        if premium_only:
+            profiles = [p for p in profiles if p.is_premium]
 
+        if free_only:
+            profiles = [p for p in profiles if not p.is_premium]
 
-def list_voice_presets() -> list[dict]:
-    """Get all voice presets."""
-    return [
-        {
-            "id": pid,
-            "name": p.name,
-            "description": p.description,
-            "voice_id": p.voice_id,
-            "speed": p.speed,
-            "pitch": p.pitch,
-            "volume": p.volume,
-            "stability": p.stability,
-            "similarity_boost": p.similarity_boost,
-        }
-        for pid, p in VOICE_PRESETS.items()
-    ]
-
-
-def get_voice_preset(preset_id: str) -> dict | None:
-    """Get voice preset by ID."""
-    preset = VOICE_PRESETS.get(preset_id)
-    if not preset:
-        return None
-    return {
-        "id": preset.id,
-        "name": preset.name,
-        "description": preset.description,
-        "voice_id": preset.voice_id,
-        "speed": preset.speed,
-        "pitch": preset.pitch,
-        "volume": preset.volume,
-        "stability": preset.stability,
-        "similarity_boost": preset.similarity_boost,
-    }
-
-
-def get_voice_profile(voice_id: str) -> VoiceProfile | None:
-    """Get voice profile by ID."""
-    return VOICE_PROFILES.get(voice_id)
-
-
-def get_voices_for_language(
-    language: str,
-    gender: VoiceGender | None = None,
-    style: VoiceStyle | None = None,
-    quality: VoiceQuality | None = None,
-    premium_only: bool = False,
-    free_only: bool = False,
-) -> list[VoiceProfile]:
-    """Filter voice profiles by criteria."""
-    profiles = [p for p in VOICE_PROFILES.values() if p.language == language]
-
-    if gender:
-        profiles = [p for p in profiles if p.gender == gender]
-    if style:
-        profiles = [p for p in profiles if p.style == style]
-    if quality:
-        profiles = [p for p in profiles if p.quality == quality]
-    if premium_only:
-        profiles = [p for p in profiles if p.is_premium]
-    if free_only:
-        profiles = [p for p in profiles if not p.is_premium]
-
-    return profiles
+        return profiles
 
 
 # =============================================================================
 # GLOBAL INSTANCE
 # =============================================================================
 
-_tts_engine: TTSManager | None = None
+_global_tts: TTSEngine | None = None
 
 
-def get_tts_engine() -> TTSManager:
-    """Get global TTS engine instance."""
-    global _tts_engine
-    if _tts_engine is None:
-        _tts_engine = TTSManager()
-    return _tts_engine
+def get_tts_engine(config: dict | None = None) -> TTSEngine:
+    global _global_tts
+    if _global_tts is None:
+        _global_tts = TTSEngine(config)
+    return _global_tts
 
 
-async def init_tts_engine() -> TTSManager:
-    """Initialize TTS engine."""
-    engine = get_tts_engine()
+async def init_tts_engine(config: dict | None = None) -> TTSEngine:
+    engine = get_tts_engine(config)
     await engine.initialize()
     return engine
 
 
+async def shutdown_tts_engine() -> None:
+    global _global_tts
+    _global_tts = None
+
+
 __all__ = [
-    "TTSManager",
-    "TTSBackend",
-    "EdgeTTSBackend",
-    "PiperTTSBackend",
+    "TTSEngine",
+    "EdgeTTSEngine",
+    "CoquiTTSEngine",
+    "ElevenLabsEngine",
+    "OpenAITTSEngine",
+    "TTSResult",
+    "VoiceProfile",
     "TTSEngineType",
     "VoiceGender",
     "VoiceStyle",
     "VoiceQuality",
-    "VoiceProfile",
-    "VoicePreset",
-    "TTSResult",
+    "EnhancedVoiceProfile",
+    "JARVIS_PREMIUM_VOICES",
+    "VOICE_PRESETS",
+    "LANGUAGE_DEFAULTS",
+    "apply_audio_effects",
+    "normalize_audio",
+    "apply_compression",
+    "add_silence_padding",
     "get_tts_engine",
     "init_tts_engine",
-    "list_all_voices",
-    "list_voice_presets",
-    "get_voice_preset",
+    "shutdown_tts_engine",
     "get_voice_profile",
     "get_voices_for_language",
-    "VOICE_PROFILES",
-    "VOICE_PRESETS",
+    "get_voice_preset",
+    "list_voice_presets",
+    "list_all_voices",
 ]

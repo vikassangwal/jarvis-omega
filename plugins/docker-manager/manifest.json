@@ -1,0 +1,91 @@
+{
+  "name": "docker-manager",
+  "version": "1.0.0",
+  "description": "Manage Docker containers, images, networks, and volumes",
+  "author": "JARVIS OMEGA Team",
+  "license": "MIT",
+  "homepage": "https://github.com/jarvis-omega/plugins/tree/main/docker-manager",
+  "repository": "https://github.com/jarvis-omega/plugins",
+  "keywords": ["docker", "containers", "devops", "infrastructure", "deployment"],
+  "categories": ["infrastructure", "devops", "development"],
+  "type": "tool",
+  "entry_point": "main.py",
+  "hooks_file": "hooks.py",
+  "permissions": [
+    "process:execute",
+    "network:access",
+    "file:read",
+    "file:write",
+    "config:read"
+  ],
+  "tools": [
+    "docker_list_containers",
+    "docker_inspect_container",
+    "docker_start_container",
+    "docker_stop_container",
+    "docker_restart_container",
+    "docker_remove_container",
+    "docker_logs",
+    "docker_exec",
+    "docker_list_images",
+    "docker_pull_image",
+    "docker_remove_image",
+    "docker_build_image",
+    "docker_prune",
+    "docker_network_list",
+    "docker_volume_list",
+    "docker_compose_up",
+    "docker_compose_down",
+    "docker_compose_logs"
+  ],
+  "agents": [],
+  "hooks": [
+    {
+      "event": "on_deployment_started",
+      "handler": "pull_latest_images",
+      "priority": 10,
+      "async_handler": true
+    },
+    {
+      "event": "on_deployment_completed",
+      "handler": "verify_containers_healthy",
+      "priority": 10,
+      "async_handler": true
+    }
+  ],
+  "ui_components": ["docker_dashboard", "container_logs_view", "image_manager"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "docker_host": {
+        "type": "string",
+        "description": "Docker daemon URL (e.g., unix:///var/run/docker.sock)",
+        "default": "unix:///var/run/docker.sock"
+      },
+      "tls_verify": {
+        "type": "boolean",
+        "description": "Verify TLS certificates",
+        "default": false
+      },
+      "default_compose_file": {
+        "type": "string",
+        "description": "Default docker-compose file path",
+        "default": "docker-compose.yml"
+      },
+      "auto_prune": {
+        "type": "boolean",
+        "description": "Auto-prune unused resources",
+        "default": false
+      }
+    }
+  },
+  "default_config": {
+    "docker_host": "unix:///var/run/docker.sock",
+    "tls_verify": false,
+    "default_compose_file": "docker-compose.yml",
+    "auto_prune": false
+  },
+  "sandboxed": true,
+  "auto_load": true,
+  "hot_reload": true
+}

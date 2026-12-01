@@ -3,6 +3,14 @@ JARVIS OMEGA - Built-in Tools Package
 ======================================
 """
 
+from __future__ import annotations
+
+import logging
+
+from tools.tool_registry import ToolRegistry
+
+logger = logging.getLogger("jarvis.tools.builtin")
+
 from .file_tools import (
     register_file_tools,
     WorkspaceManager,

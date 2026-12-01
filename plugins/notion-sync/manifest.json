@@ -1,0 +1,92 @@
+{
+  "name": "notion-sync",
+  "version": "1.0.0",
+  "description": "Sync notes, tasks, and documentation with Notion",
+  "author": "JARVIS OMEGA Team",
+  "license": "MIT",
+  "homepage": "https://github.com/jarvis-omega/plugins/tree/main/notion-sync",
+  "repository": "https://github.com/jarvis-omega/plugins",
+  "keywords": ["notion", "notes", "documentation", "sync", "knowledge-base"],
+  "categories": ["integration", "productivity", "documentation"],
+  "type": "integration",
+  "entry_point": "main.py",
+  "hooks_file": "hooks.py",
+  "permissions": [
+    "network:access",
+    "config:read",
+    "file:read",
+    "file:write"
+  ],
+  "tools": [
+    "notion_create_page",
+    "notion_update_page",
+    "notion_get_page",
+    "notion_search",
+    "notion_create_database",
+    "notion_query_database",
+    "notion_sync_docs",
+    "notion_sync_tasks"
+  ],
+  "agents": [],
+  "hooks": [
+    {
+      "event": "on_checkpoint_created",
+      "handler": "sync_checkpoint_to_notion",
+      "priority": 20,
+      "async_handler": true
+    },
+    {
+      "event": "on_task_completed",
+      "handler": "create_notion_task",
+      "priority": 15,
+      "async_handler": true
+    },
+    {
+      "event": "on_documentation_generated",
+      "handler": "publish_to_notion",
+      "priority": 10,
+      "async_handler": true
+    }
+  ],
+  "ui_components": ["notion_page_view", "notion_database_view"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "notion_token": {
+        "type": "string",
+        "description": "Notion Integration Token (secret_...)",
+        "format": "password"
+      },
+      "workspace_id": {
+        "type": "string",
+        "description": "Notion Workspace ID"
+      },
+      "default_database_id": {
+        "type": "string",
+        "description": "Default database for tasks"
+      },
+      "docs_database_id": {
+        "type": "string",
+        "description": "Database for documentation"
+      },
+      "sync_on_checkpoint": {
+        "type": "boolean",
+        "description": "Auto-sync checkpoints to Notion",
+        "default": true
+      },
+      "sync_docs": {
+        "type": "boolean",
+        "description": "Auto-sync generated documentation",
+        "default": true
+      }
+    },
+    "required": ["notion_token", "workspace_id"]
+  },
+  "default_config": {
+    "sync_on_checkpoint": true,
+    "sync_docs": true
+  },
+  "sandboxed": true,
+  "auto_load": true,
+  "hot_reload": true
+}

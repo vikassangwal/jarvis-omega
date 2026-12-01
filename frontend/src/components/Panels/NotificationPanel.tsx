@@ -1,20 +1,9 @@
-import { useState, useEffect, useMemo } from 'react'
-import { useVegaStore } from '@stores/vegaStore'
+import { useState, useMemo } from 'react'
+import { useVegaStore, type Notification as StoreNotification } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
-import { Bell, X, Check, Clock, AlertTriangle, Info, CheckCircle, XCircle, Filter, Trash2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp } from 'lucide-react'
+import { Bell, X, Check, AlertCircle, AlertTriangle, Info, CheckCircle, XCircle, Trash2, Settings, ChevronDown } from 'lucide-react'
 
-interface Notification {
-  id: string
-  type: 'info' | 'warning' | 'error' | 'success' | 'security'
-  title: string
-  message: string
-  timestamp: number
-  read: boolean
-  acknowledged: boolean
-  source: string
-  actions?: Array<{ label: string; action: () => void; variant: 'primary' | 'secondary' | 'danger' }>
-  metadata?: Record<string, any>
-}
+type Notification = StoreNotification
 
 interface NotificationStats {
   total: number
@@ -23,12 +12,35 @@ interface NotificationStats {
   byType: Record<string, number>
 }
 
+const TYPE_CONFIG = {
+  info: { icon: Info, color: 'text-vega-accent', bg: 'bg-vega-accent/10', label: 'Info' },
+  warning: { icon: AlertTriangle, color: 'text-vega-amber', bg: 'bg-vega-amber/10', label: 'Warning' },
+  error: { icon: XCircle, color: 'text-vega-red', bg: 'bg-vega-red/10', label: 'Error' },
+  success: { icon: CheckCircle, color: 'text-vega-green', bg: 'bg-vega-green/10', label: 'Success' },
+  security: { icon: AlertTriangle, color: 'text-vega-red', bg: 'bg-vega-red/10', label: 'Security' },
+}
+
+const formatTime = (timestamp: number) => {
+  const diff = Date.now() - timestamp
+  if (diff < 60000) return 'Just now'
+  if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`
+  if (diff < 604800000) return `${Math.floor(diff / 86400000)}d ago`
+  return new Date(timestamp).toLocaleDateString()
+}
+
 export function NotificationPanel() {
-  const { notifications, addNotification, markAsRead, markAllAsRead, dismissNotification, clearAll } = useVegaStore(
-    (state) => ({ notifications: state.notifications, addNotification: state.addNotification, markAsRead: state.markAsRead, markAllAsRead: state.markAllAsRead, dismissNotification: state.dismissNotification, clearAll: state.clearAll })
+  const { notifications, markAsRead, markAllAsRead, acknowledgeNotification, dismissNotification, clearAll } = useVegaStore(
+    (state) => ({
+      notifications: state.notifications,
+      markAsRead: state.markAsRead,
+      markAllAsRead: state.markAllAsRead,
+      acknowledgeNotification: state.acknowledgeNotification,
+      dismissNotification: state.dismissNotification,
+      clearAll: state.clearAll,
+    })
   )
-  const safeNotifications = Array.isArray(notifications) ? notifications : []
-  const { settings } = useSettingsStore()
+  useSettingsStore()
 
   const [filter, setFilter] = useState<'all' | 'unread' | 'unacknowledged'>('all')
   const [groupBy, setGroupBy] = useState<'none' | 'type' | 'source' | 'time'>('time')
@@ -37,28 +49,28 @@ export function NotificationPanel() {
 
   const stats = useMemo(() => {
     const stats: NotificationStats = {
-      total: safeNotifications.length,
-      unread: safeNotifications.filter(n => !n.read).length,
-      unacknowledged: safeNotifications.filter(n => !n.acknowledged).length,
+      total: notifications.length,
+      unread: notifications.filter(n => !n.read).length,
+      unacknowledged: notifications.filter(n => !n.acknowledged).length,
       byType: {},
     }
-    safeNotifications.forEach(n => {
+    notifications.forEach(n => {
       stats.byType[n.type] = (stats.byType[n.type] || 0) + 1
     })
     return stats
-  }, [safeNotifications])
+  }, [notifications])
 
   const filteredNotifications = useMemo(() => {
-    let filtered = safeNotifications
+    let filtered = notifications
     if (filter !== 'all') {
-      filtered = safeNotifications.filter(n => {
+      filtered = notifications.filter(n => {
         if (filter === 'unread') return !n.read
         if (filter === 'unacknowledged') return !n.acknowledged
         return true
       })
     }
     return filtered
-  }, [safeNotifications, filter])
+  }, [notifications, filter])
 
   const groupedNotifications = useMemo(() => {
     if (groupBy === 'none') return { 'All': filteredNotifications }
@@ -68,7 +80,7 @@ export function NotificationPanel() {
       let key = ''
       switch (groupBy) {
         case 'type': key = n.type; break
-        case 'source': key = n.source; break
+        case 'source': key = n.source || 'system'; break
         case 'time':
           const date = new Date(n.timestamp)
           key = date.toLocaleDateString()
@@ -81,26 +93,6 @@ export function NotificationPanel() {
     return groups
   }, [filteredNotifications, groupBy])
 
-  const TYPE_CONFIG = {
-    info: { icon: Info, color: 'text-vega-accent', bg: 'bg-vega-accent/10', label: 'Info' },
-    warning: { icon: AlertTriangle, color: 'text-vega-amber', bg: 'bg-vega-amber/10', label: 'Warning' },
-    error: { icon: XCircle, color: 'text-vega-red', bg: 'bg-vega-red/10', label: 'Error' },
-    success: { icon: CheckCircle, color: 'text-vega-green', bg: 'bg-vega-green/10', label: 'Success' },
-    security: { icon: AlertTriangle, color: 'text-vega-red', bg: 'bg-vega-red/10', label: 'Security' },
-  }
-
-  const formatTime = (timestamp: number) => {
-    const date = new Date(timestamp)
-    const now = Date.now()
-    const diff = Date.now() - timestamp
-
-    if (diff < 60000) return 'Just now'
-    if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`
-    if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`
-    if (diff < 604800000) return `${Math.floor(diff / 86400000)}d ago`
-    return new Date(timestamp).toLocaleDateString()
-  }
-
   const toggleExpand = (id: string) => {
     setExpandedIds(prev => {
       const next = new Set(prev)
@@ -111,15 +103,15 @@ export function NotificationPanel() {
   }
 
   const handleMarkRead = (id: string) => {
-    // markAsRead(id)
+    markAsRead(id)
   }
 
   const handleAcknowledge = (id: string) => {
-    // markAsAcknowledged(id)
+    acknowledgeNotification(id)
   }
 
   const handleDismiss = (id: string) => {
-    // dismissNotification(id)
+    dismissNotification(id)
   }
 
   const handleAction = (action: () => void) => {
@@ -284,11 +276,13 @@ interface NotificationItemProps {
 
 function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknowledge, onDismiss, onAction }: NotificationItemProps) {
   const config = TYPE_CONFIG[notification.type]
+  const isUnread = !notification.read
+  const isUnacknowledged = !notification.acknowledged
 
   return (
-    <div
+    <button
       onClick={onToggle}
-      className={`group relative w-full cursor-pointer transition-all duration-200 ${
+      className={`group relative w-full transition-all duration-200 ${
         notification.read ? 'opacity-70' : 'opacity-100'
       } ${isExpanded ? 'bg-vega-accent/5' : 'hover:bg-vega-panel/30'} rounded-xl border border-vega-border/50 p-3`}
     >
@@ -333,7 +327,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
           </div>
 
           {/* Actions */}
-          <div className="flex-shrink-0 ml-3 flex flex-row gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+          <div className="flex-shrink-0 ml-3 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
             {!notification.read && (
               <button
                 onClick={(e) => { e.stopPropagation(); onRead() }}
@@ -361,72 +355,74 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
             </button>
           </div>
         </div>
-      </div>
 
-      {/* Expandable Details */}
-      <div className={`overflow-hidden transition-all duration-200 ${isExpanded ? 'max-h-64 opacity-100' : 'max-h-0 opacity-0'}`}>
-        <div className="pt-3 border-t border-vega-border/50 space-y-2">
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <div>
-              <span className="text-vega-accent/50">Source</span>
-              <p className="font-mono text-white truncate">{notification.source}</p>
-            </div>
-            <div>
-              <span className="text-vega-accent/50">Type</span>
-              <p className="font-medium capitalize">{notification.type}</p>
-            </div>
-            <div>
-              <span className="text-vega-accent/50">Status</span>
-              <p className="flex items-center gap-1">
-                {notification.read ? (
-                  <span className="flex items-center gap-1 text-vega-green text-xs">
-                    <CheckCircle className="w-3 h-3" /> Read
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-vega-amber text-xs">
-                    <AlertCircle className="w-3 h-3" /> Unread
-                  </span>
-                )}
-                {notification.acknowledged && (
-                  <span className="flex items-center gap-1 text-vega-green text-xs">
-                    <CheckCircle className="w-3 h-3" /> Acknowledged
-                  </span>
-                )}
-              </p>
-            </div>
-          </div>
-
-          {notification.actions && notification.actions.length > 0 && (
-            <div className="pt-2 border-t border-vega-border/50 flex flex-wrap gap-2">
-              {notification.actions.map((action, i) => (
-                <button
-                  key={i}
-                  onClick={(e) => { e.stopPropagation(); onAction(action.action) }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    action.variant === 'primary' ? 'bg-vega-accent text-vega-bg hover:bg-vega-accent/80' :
-                    action.variant === 'danger' ? 'bg-vega-red/20 text-vega-red hover:bg-vega-red/30' :
-                    'bg-vega-panel border border-vega-border/50 text-vega-accent/60 hover:bg-vega-panel/50'
-                  }`}
-                >
-                  {action.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {Object.keys(notification.metadata || {}).length > 0 && (
-            <details className="group mt-2">
-              <summary className="text-xs text-vega-accent/60 cursor-pointer flex items-center gap-1">
-                <ChevronDown className="w-3 h-3 transition-transform group-open:rotate-180" />
-                Metadata
-              </summary>
-              <div className="mt-2 p-3 bg-vega-bg/50 rounded-lg text-xs font-mono text-vega-accent/70">
-                <pre>{JSON.stringify(notification.metadata, null, 2)}</pre>
+        {/* Expandable Details */}
+        <div className={`overflow-hidden transition-all duration-200 ${isExpanded ? 'max-h-64 opacity-100' : 'max-h-0 opacity-0'}`}>
+          <div className="pt-3 border-t border-vega-border/50 space-y-2">
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <span className="text-vega-accent/50">Source</span>
+                <p className="font-mono text-white truncate">{notification.source}</p>
               </div>
-            </details>
-          )}
+              <div>
+                <span className="text-vega-accent/50">Type</span>
+                <p className="font-medium capitalize">{notification.type}</p>
+              </div>
+              <div>
+                <span className="text-vega-accent/50">Status</span>
+                <p className="flex items-center gap-1">
+                  {notification.read ? (
+                    <span className="flex items-center gap-1 text-vega-green text-xs">
+                      <CheckCircle className="w-3 h-3" /> Read
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1 text-vega-amber text-xs">
+                      <AlertCircle className="w-3 h-3" /> Unread
+                    </span>
+                  )}
+                  {notification.acknowledged && (
+                    <span className="flex items-center gap-1 text-vega-green text-xs">
+                      <CheckCircle className="w-3 h-3" /> Acknowledged
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {notification.actions && notification.actions.length > 0 && (
+              <div className="pt-2 border-t border-vega-border/50 flex flex-wrap gap-2">
+                {notification.actions.map((action, i) => (
+                  <button
+                    key={i}
+                    onClick={(e) => { e.stopPropagation(); onAction(action.action) }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      action.variant === 'primary' ? 'bg-vega-accent text-vega-bg hover:bg-vega-accent/80' :
+                      action.variant === 'danger' ? 'bg-vega-red/20 text-vega-red hover:bg-vega-red/30' :
+                      'bg-vega-panel border border-vega-border/50 text-vega-accent/60 hover:bg-vega-panel/50'
+                    }`}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {Object.keys(notification.metadata || {}).length > 0 && (
+              <details className="group mt-2">
+                <summary className="text-xs text-vega-accent/60 cursor-pointer flex items-center gap-1">
+                  <ChevronDown className="w-3 h-3 transition-transform group-open:rotate-180" />
+                  Metadata
+                </summary>
+                <div className="mt-2 p-3 bg-vega-bg/50 rounded-lg text-xs font-mono text-vega-accent/70">
+                  <pre>{JSON.stringify(notification.metadata, null, 2)}</pre>
+                </div>
+              </details>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </button>
   )
 }
+
+export default NotificationPanel

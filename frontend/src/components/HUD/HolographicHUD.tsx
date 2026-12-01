@@ -3,6 +3,7 @@ JARVIS OMEGA - Holographic HUD
 ===============================
 Main 3D HUD orchestration component that composes all HUD elements.
 */
+import * as THREE from 'three'
 import { useFrame, useThree } from '@react-three/fiber'
 import { useMemo } from 'react'
 import { AvatarCore } from './AvatarCore'

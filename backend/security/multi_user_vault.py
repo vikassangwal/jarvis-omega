@@ -30,11 +30,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+try:
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa, padding
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    HAS_CRYPTOGRAPHY = True
+except ImportError:
+    Fernet = hashes = serialization = rsa = padding = PBKDF2HMAC = AESGCM = None  # type: ignore[assignment]
+    HAS_CRYPTOGRAPHY = False
 
 logger = logging.getLogger("jarvis.security.multi_user_vault")
 

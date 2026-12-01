@@ -47,7 +47,6 @@ class ModelCapability(Enum):
     TEXT_TO_SPEECH = "text_to_speech"
     VOICE_CLONING = "voice_cloning"
     EMBEDDING = "embedding"
-    REASONING = "reasoning"
     CODE_EXECUTION = "code_execution"
     WEB_SEARCH = "web_search"
     FILE_OPERATIONS = "file_operations"
@@ -352,7 +351,6 @@ class TaskType(Enum):
     CODING = "coding"
     DEBUG = "debug"
     RESEARCH = "research"
-    PLANNING = "planning"
 
 
 @dataclass

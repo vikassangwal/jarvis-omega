@@ -1,0 +1,296 @@
+{
+  "name": "jarvis-omega",
+  "displayName": "JARVIS OMEGA",
+  "description": "Local-first autonomous AI agent for VS Code. Voice-controlled, self-correcting, GitHub-integrated.",
+  "version": "1.0.0",
+  "publisher": "jarvis-omega",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "AI",
+    "Machine Learning",
+    "Other"
+  ],
+  "keywords": [
+    "ai",
+    "agent",
+    "autonomous",
+    "voice",
+    "jarvis",
+    "coding-assistant",
+    "github",
+    "self-correcting"
+  ],
+  "icon": "assets/icon.png",
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:jarvis-omega.start",
+    "onCommand:jarvis-omega.toggleSidebar",
+    "onCommand:jarvis-omega.newChat",
+    "onCommand:jarvis-omega.voiceCommand"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "jarvis-omega.start",
+        "title": "Start JARVIS OMEGA",
+        "category": "JARVIS OMEGA",
+        "icon": "$(play)"
+      },
+      {
+        "command": "jarvis-omega.stop",
+        "title": "Stop JARVIS OMEGA",
+        "category": "JARVIS OMEGA",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "jarvis-omega.toggleSidebar",
+        "title": "Toggle Sidebar",
+        "category": "JARVIS OMEGA",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "jarvis-omega.newChat",
+        "title": "New Chat",
+        "category": "JARVIS OMEGA",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "jarvis-omega.voiceCommand",
+        "title": "Voice Command",
+        "category": "JARVIS OMEGA",
+        "icon": "$(mic)"
+      },
+      {
+        "command": "jarvis-omega.openSettings",
+        "title": "Open Settings",
+        "category": "JARVIS OMEGA",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "jarvis-omega.showCheckpoints",
+        "title": "Show Checkpoints",
+        "category": "JARVIS OMEGA",
+        "icon": "$(history)"
+      },
+      {
+        "command": "jarvis-omega.runAgent",
+        "title": "Run Agent",
+        "category": "JARVIS OMEGA",
+        "icon": "$(robot)"
+      },
+      {
+        "command": "jarvis-omega.executeTool",
+        "title": "Execute Tool",
+        "category": "JARVIS OMEGA",
+        "icon": "$(tools)"
+      }
+    ],
+    "views": {
+      "jarvis-omega": [
+        {
+          "id": "jarvis-omega.chat",
+          "name": "Chat",
+          "icon": "$(comment-discussion)",
+          "when": "jarvis-omega.active"
+        },
+        {
+          "id": "jarvis-omega.agents",
+          "name": "Agents",
+          "icon": "$(robot)",
+          "when": "jarvis-omega.active"
+        },
+        {
+          "id": "jarvis-omega.tools",
+          "name": "Tools",
+          "icon": "$(tools)",
+          "when": "jarvis-omega.active"
+        },
+        {
+          "id": "jarvis-omega.memory",
+          "name": "Memory",
+          "icon": "$(database)",
+          "when": "jarvis-omega.active"
+        },
+        {
+          "id": "jarvis-omega.checkpoints",
+          "name": "Checkpoints",
+          "icon": "$(history)",
+          "when": "jarvis-omega.active"
+        },
+        {
+          "id": "jarvis-omega.terminal",
+          "name": "Terminal",
+          "icon": "$(terminal)",
+          "when": "jarvis-omega.active"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "jarvis-omega",
+          "title": "JARVIS OMEGA",
+          "icon": "assets/jarvis-icon.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "jarvis-omega-panel",
+          "title": "JARVIS OMEGA Output",
+          "icon": "$(output)"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "JARVIS OMEGA",
+      "properties": {
+        "jarvis-omega.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable JARVIS OMEGA extension"
+        },
+        "jarvis-omega.backendUrl": {
+          "type": "string",
+          "default": "http://localhost:8080",
+          "description": "Backend API URL"
+        },
+        "jarvis-omega.wsUrl": {
+          "type": "string",
+          "default": "ws://localhost:8080/ws",
+          "description": "WebSocket URL for real-time updates"
+        },
+        "jarvis-omega.modelRouting": {
+          "type": "object",
+          "default": {
+            "chat": "llama3.3:latest",
+            "code": "qwen2.5-coder:latest",
+            "reasoning": "deepseek-r1:latest",
+            "fast": "phi3.5:latest"
+          },
+          "description": "Model routing configuration"
+        },
+        "jarvis-omega.tokenBudget": {
+          "type": "number",
+          "default": 100000,
+          "description": "Token budget per session"
+        },
+        "jarvis-omega.voiceEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable voice commands"
+        },
+        "jarvis-omega.wakeWord": {
+          "type": "string",
+          "default": "Hey Jarvis",
+          "description": "Wake word for voice activation"
+        },
+        "jarvis-omega.autoSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Auto-save checkpoints"
+        },
+        "jarvis-omega.checkpointInterval": {
+          "type": "number",
+          "default": 5,
+          "description": "Checkpoint interval (minutes)"
+        },
+        "jarvis-omega.showTokenUsage": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show token usage in status bar"
+        },
+        "jarvis-omega.githubIntegration": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable GitHub integration"
+        },
+        "jarvis-omega.githubToken": {
+          "type": "string",
+          "default": "",
+          "description": "GitHub Personal Access Token"
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "jarvis-omega.toggleSidebar",
+        "key": "ctrl+shift+j",
+        "mac": "cmd+shift+j",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "jarvis-omega.newChat",
+        "key": "ctrl+shift+n",
+        "mac": "cmd+shift+n",
+        "when": "viewContainer.jarvis-omega.visible"
+      },
+      {
+        "command": "jarvis-omega.voiceCommand",
+        "key": "ctrl+space",
+        "mac": "cmd+space",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "jarvis-omega.runAgent",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "viewContainer.jarvis-omega.visible"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "jarvis-omega.runAgent",
+          "when": "editorHasSelection",
+          "group": "navigation@1"
+        },
+        {
+          "command": "jarvis-omega.executeTool",
+          "when": "editorHasSelection",
+          "group": "navigation@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "jarvis-omega.newChat",
+          "when": "view == jarvis-omega.chat",
+          "group": "navigation"
+        },
+        {
+          "command": "jarvis-omega.showCheckpoints",
+          "when": "view == jarvis-omega.checkpoints",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src --ext ts",
+    "test": "vscode-test",
+    "package": "vsce package",
+    "publish": "vsce publish"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.80.0",
+    "@types/node": "^18.0.0",
+    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/parser": "^6.0.0",
+    "eslint": "^8.0.0",
+    "typescript": "^5.0.0",
+    "vsce": "^2.15.0",
+    "@vscode/test-electron": "^2.3.0"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.0",
+    "ws": "^8.0.0",
+    "uuid": "^9.0.0"
+  }
+}

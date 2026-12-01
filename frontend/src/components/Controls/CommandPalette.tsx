@@ -6,7 +6,13 @@ Fuzzy-search command interface with keyboard navigation.
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
-import { Search, X, ChevronRight, Keyboard, Zap, Terminal, Code, FileText, Image, Music, Video, Settings, HelpCircle, Sparkles, Zap, Terminal, Globe, Database, Shield, Mic, MicOff, Volume2, VolumeX, Settings, Palette } from 'lucide-react'
+import {
+  Search, X, Zap, Terminal, Code, FileText, Image, Video, Settings, HelpCircle,
+  Sparkles, Globe, Mic, MicOff, Volume2, VolumeX, Palette, Monitor, RotateCcw,
+  Moon, Power, FolderOpen, Save, FilePlus, Play, GitBranch, Clock, Bookmark,
+  MessageSquare, FileSearch, PlusSquare, ListTodo, Calendar, Pause, SkipForward,
+  SkipBack, Sun, BookOpen, Info,
+} from 'lucide-react'
 
 interface Command {
   id: string
@@ -294,7 +300,7 @@ export function CommandPalette() {
               </div>
             ) : (
               <div role="listbox" aria-label="Commands">
-                {filteredCommands.map((cmd, index) => (
+                {filteredCommands.map((command, index) => (
                   <button
                     key={command.id}
                     role="option"
@@ -371,10 +377,4 @@ export function CommandPalette() {
   )
 }
 
-// =============================================================================
-// EXPORTS
-// =============================================================================
-
-__all__ = [
-  "CommandPalette",
-]
+export default CommandPalette

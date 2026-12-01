@@ -1,0 +1,96 @@
+{
+  "name": "jira-integration",
+  "version": "1.0.0",
+  "description": "Atlassian Jira integration for issue tracking and project management",
+  "author": "JARVIS OMEGA Team",
+  "license": "MIT",
+  "homepage": "https://github.com/jarvis-omega/plugins/tree/main/jira-integration",
+  "repository": "https://github.com/jarvis-omega/plugins",
+  "keywords": ["jira", "atlassian", "issue-tracking", "project-management", "agile"],
+  "categories": ["integration", "project-management", "development"],
+  "type": "integration",
+  "entry_point": "main.py",
+  "hooks_file": "hooks.py",
+  "permissions": [
+    "network:access",
+    "config:read",
+    "config:write"
+  ],
+  "tools": [
+    "jira_get_issue",
+    "jira_create_issue",
+    "jira_update_issue",
+    "jira_transition_issue",
+    "jira_add_comment",
+    "jira_search_issues",
+    "jira_get_project",
+    "jira_get_sprint",
+    "jira_create_sprint",
+    "jira_get_board",
+    "jira_get_epic",
+    "jira_link_issues"
+  ],
+  "agents": [],
+  "hooks": [
+    {
+      "event": "on_github_issue_created",
+      "handler": "create_jira_ticket",
+      "priority": 10,
+      "async_handler": true
+    },
+    {
+      "event": "on_pr_merged",
+      "handler": "transition_jira_issue",
+      "priority": 10,
+      "async_handler": true
+    },
+    {
+      "event": "on_sprint_started",
+      "handler": "sync_sprint_issues",
+      "priority": 5,
+      "async_handler": true
+    }
+  ],
+  "ui_components": ["jira_issue_view", "jira_board_view", "jira_sprint_report"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "jira_url": {
+        "type": "string",
+        "description": "Jira instance URL (e.g., https://company.atlassian.net)",
+        "format": "uri"
+      },
+      "email": {
+        "type": "string",
+        "description": "Email for authentication"
+      },
+      "api_token": {
+        "type": "string",
+        "description": "Jira API Token",
+        "format": "password"
+      },
+      "default_project_key": {
+        "type": "string",
+        "description": "Default project key (e.g., PROJ)"
+      },
+      "auto_link_prs": {
+        "type": "boolean",
+        "description": "Auto-link PRs to Jira issues",
+        "default": true
+      },
+      "sync_labels": {
+        "type": "boolean",
+        "description": "Sync GitHub labels to Jira",
+        "default": true
+      }
+    },
+    "required": ["jira_url", "email", "api_token"]
+  },
+  "default_config": {
+    "auto_link_prs": true,
+    "sync_labels": true
+  },
+  "sandboxed": true,
+  "auto_load": true,
+  "hot_reload": true
+}

@@ -19,8 +19,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
-import cv2
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+    np = None  # type: ignore[assignment]
 
 from agents.base_agent import BaseAgent, AgentConfig, AgentContext
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -245,30 +249,46 @@ Guidelines:
 - LIVENESS: Require liveness checks for face auth (prevent photos/videos)
 - ESCALATION: Critical alerts require human acknowledgment
 
-Never compromise security for convenience. When in doubt, deny and alert.""".
+Never compromise security for convenience. When in doubt, deny and alert."""
 
     # -------------------------------------------------------------------------
-    # INITIALIZATION
+    # TASK PROCESSING
     # -------------------------------------------------------------------------
 
-    async def _agent_initialize(self) -> None:
-        """Initialize guardian components."""
-        await self._load_identities()
-        await self._load_access_policies()
-        await self._initialize_baselines()
+    async def process_task(self, task: str, context: AgentContext) -> Any:
+        """Process security, authentication, monitoring, or audit tasks."""
+        task_lower = task.lower()
 
-        # Register with vision engine for face detection callbacks
-        if self.vision_engine:
-            self.vision_engine.pipeline.on_detection(self._on_face_detected)
+        if any(w in task_lower for w in ["enroll", "register face", "add face"]):
+            return await self._handle_enroll(task, context)
+        if any(w in task_lower for w in ["audit", "security check", "scan"]):
+            return await self._tool_security_audit({})
+        if any(w in task_lower for w in ["alert", "alerts"]):
+            return await self._tool_get_alerts({"limit": 20})
+        if any(w in task_lower for w in ["start sentry", "enable sentry"]):
+            return await self.start_sentry()
+        if any(w in task_lower for w in ["stop sentry", "disable sentry"]):
+            return await self.stop_sentry()
+        if any(w in task_lower for w in ["monitor", "metrics", "status", "health"]):
+            return {
+                "security": await self._get_security_status(context),
+                "system": await self._tool_monitor_system({}),
+            }
 
-        logger.info("GuardianAgent initialized")
+        if self.llm_client:
+            messages = self._build_messages(task, context)
+            response = await self._call_llm(messages)
+            return {"agent": self.config.name, "response": response}
 
-    async def _agent_shutdown(self) -> None:
-        """Shutdown guardian."""
-        await self.stop_sentry()
+        return await self._get_security_status(context)
 
-        # Save identities
-        await self._save_identities()
+    async def process_task_stream(
+        self,
+        task: str,
+        context: AgentContext,
+    ) -> AsyncGenerator[str, None]:
+        result = await self.process_task(task, context)
+        yield json.dumps(result, indent=2, default=str) if not isinstance(result, str) else result
 
     # -------------------------------------------------------------------------
     # TOOL REGISTRATION
@@ -699,10 +719,10 @@ Never compromise security for convenience. When in doubt, deny and alert.""".
                 metric=metric,
                 mean=0.0,
                 std=1.0,
-                min_val=0.0,
-                max_val=100.0,
+                min_value=0.0,
+                max_value=100.0,
                 sample_count=0,
-                updated_at=time.time(),
+                last_updated=time.time(),
             )
 
     async def _handle_alerts(self, task: str, context: AgentContext) -> dict:

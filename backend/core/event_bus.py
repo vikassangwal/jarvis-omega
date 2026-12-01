@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Awaitable, Optional
 
@@ -247,6 +247,21 @@ class EventBus:
         )
         return await self.publish(event)
 
+    async def emit(
+        self,
+        event_type: str,
+        payload: dict | None = None,
+        source: str = "system",
+        **kwargs,
+    ) -> int:
+        """Alias for publish_sync used by agents and subsystems."""
+        return await self.publish_sync(
+            event_type=event_type,
+            source=source,
+            payload=payload or {},
+            **kwargs,
+        )
+
     def _find_handlers(self, event: Event) -> list[tuple[Callable, Optional[Callable]]]:
         """Find all handlers matching the event type."""
         handlers = []
@@ -404,7 +419,7 @@ class EventBus:
         try:
             # Load events from last 7 days
             for i in range(7):
-                date_str = (datetime.now().replace(day=datetime.now().day - i)).strftime("%Y%m%d")
+                date_str = (datetime.now() - timedelta(days=i)).strftime("%Y%m%d")
                 file_path = self.persistence_path / f"events_{date_str}.jsonl"
 
                 if file_path.exists():

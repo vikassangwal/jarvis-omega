@@ -44,11 +44,11 @@ class VoiceProfile:
     voice_id: str
     name: str
     display_name: str
-    description: str
+    description: str = ""
 
     # Language & Locale
-    language: str
-    locale: str
+    language: str = "en"
+    locale: str = "en-US"
 
     # Voice Characteristics
     gender: VoiceGender = VoiceGender.NEUTRAL

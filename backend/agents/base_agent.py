@@ -74,6 +74,17 @@ class AgentConfig:
 
 
 @dataclass
+class AgentCapability:
+    """Describes an individual capability exposed by an agent."""
+    name: str
+    description: str = ""
+    input_types: list[str] = field(default_factory=lambda: ["text"])
+    output_types: list[str] = field(default_factory=lambda: ["text"])
+    parameters: dict[str, Any] = field(default_factory=dict)
+    requires_confirmation: bool = False
+
+
+@dataclass
 class AgentMessage:
     """Structured message between agents."""
     message_id: str = field(default_factory=lambda: str(uuid.uuid4()))
@@ -296,12 +307,12 @@ class BaseAgent(ABC):
             if not self.llm_client:
                 await self._init_llm()
 
+            # Agent-specific initialization (may register tools)
+            await self._agent_initialize()
+
             # Initialize tools
             if self.config.tools and self.tool_registry:
                 await self._verify_tools()
-
-            # Agent-specific initialization
-            await self._agent_initialize()
 
             self._set_state(AgentState.IDLE)
             logger.info(f"Agent '{self.config.name}' initialized")
@@ -348,8 +359,9 @@ class BaseAgent(ABC):
 
     async def _init_llm(self) -> None:
         """Initialize LLM client from config."""
-        # This will be overridden by orchestrator with proper client
-        pass
+        if not self.llm_client:
+            from core.llm_client import get_llm_client
+            self.llm_client = get_llm_client()
 
     async def _verify_tools(self) -> None:
         """Verify all configured tools are available."""
@@ -376,11 +388,15 @@ class BaseAgent(ABC):
 
         # Emit event
         if self.event_bus:
-            asyncio.create_task(self.event_bus.emit("agent.state_change", {
-                "agent": self.config.name,
-                "old_state": old_state.value,
-                "new_state": state.value,
-            }))
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.event_bus.emit("agent.state_change", {
+                    "agent": self.config.name,
+                    "old_state": old_state.value,
+                    "new_state": state.value,
+                }))
+            except RuntimeError:
+                pass
 
     # -------------------------------------------------------------------------
     # MESSAGE PROCESSING
@@ -719,6 +735,8 @@ class BaseAgent(ABC):
     ) -> str | AsyncGenerator[str, None]:
         """Call LLM with messages."""
         if not self.llm_client:
+            await self._init_llm()
+        if not self.llm_client:
             raise RuntimeError("LLM client not initialized")
 
         temp = temperature if temperature is not None else self.config.temperature
@@ -736,8 +754,22 @@ class BaseAgent(ABC):
         max_tokens: int,
     ) -> str:
         """Complete LLM call (non-streaming)."""
-        # Override in subclass or use provided client
-        raise NotImplementedError("LLM client not configured")
+        if not self.llm_client:
+            await self._init_llm()
+        if not self.llm_client:
+            raise RuntimeError("LLM client not initialized")
+
+        if hasattr(self.llm_client, "chat"):
+            return await self.llm_client.chat(
+                messages=messages,
+                model=self.config.model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if hasattr(self.llm_client, "generate"):
+            prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
+            return await self.llm_client.generate(prompt, temperature=temperature, max_tokens=max_tokens)
+        raise RuntimeError("Configured LLM client does not implement chat() or generate()")
 
     async def _call_llm_stream(
         self,
@@ -746,8 +778,24 @@ class BaseAgent(ABC):
         max_tokens: int,
     ) -> AsyncGenerator[str, None]:
         """Streaming LLM call."""
-        # Override in subclass
-        raise NotImplementedError("LLM streaming not configured")
+        if not self.llm_client:
+            await self._init_llm()
+        if not self.llm_client:
+            raise RuntimeError("LLM client not initialized")
+
+        if hasattr(self.llm_client, "chat_stream"):
+            async for chunk in self.llm_client.chat_stream(
+                messages=messages,
+                model=self.config.model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            ):
+                yield chunk
+            return
+
+        # Fallback for non-streaming clients
+        response = await self._call_llm_complete(messages, temperature, max_tokens)
+        yield response
 
     def _build_messages(
         self,
@@ -861,6 +909,7 @@ class AgentFactory:
 __all__ = [
     "BaseAgent",
     "AgentConfig",
+    "AgentCapability",
     "AgentState",
     "AgentMessage",
     "MessageType",

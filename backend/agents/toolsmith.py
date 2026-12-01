@@ -5,7 +5,7 @@ Specialist agent for dynamic tool creation, API integration,
 workflow automation, and self-evolution capabilities.
 """
 
-from __future__ == annotations
+from __future__ import annotations
 
 import asyncio
 import logging

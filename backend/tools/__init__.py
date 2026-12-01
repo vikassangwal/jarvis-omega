@@ -1,19 +1,17 @@
-"""
-JARVIS OMEGA - Tools Module
-============================
-Tool registry and built-in tools.
-"""
+"""JARVIS OMEGA - Tools Package."""
 
 from .tool_registry import (
+    ToolParameter,
+    ToolMetadata,
+    RegisteredTool,
     ToolRegistry,
-    Tool,
-    ToolResult,
     get_tool_registry,
 )
 
 __all__ = [
+    "ToolParameter",
+    "ToolMetadata",
+    "RegisteredTool",
     "ToolRegistry",
-    "Tool",
-    "ToolResult",
     "get_tool_registry",
 ]

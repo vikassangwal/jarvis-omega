@@ -36,7 +36,6 @@ export function TaskPanel() {
   const { tasks, addTask, updateTask, completeTask, deleteTask } = useVegaStore(
     (state) => ({ tasks: state.tasks, addTask: state.addTask, updateTask: state.updateTask, completeTask: state.completeTask, deleteTask: state.deleteTask })
   )
-  const safeTasks = Array.isArray(tasks) ? tasks : []
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban')
   const [filterStatus, setFilterStatus] = useState<string | null>(null)
   const [filterPriority, setFilterPriority] = useState<string | null>(null)
@@ -45,7 +44,7 @@ export function TaskPanel() {
   const [newTaskTitle, setNewTaskTitle] = useState('')
 
   const filteredTasks = useMemo(() => {
-    return safeTasks.filter(task => {
+    return tasks.filter(task => {
       if (filterStatus && task.status !== filterStatus) return false
       if (filterPriority && task.priority !== filterPriority) return false
       if (searchQuery && !task.title.toLowerCase().includes(searchQuery.toLowerCase())) return false
@@ -197,9 +196,9 @@ export function TaskPanel() {
       {/* Content */}
       <div className="flex-1 overflow-hidden">
         {viewMode === 'kanban' ? (
-          <KanbanBoard />
+          <KanbanBoard groupedTasks={groupedTasks} onEdit={setEditingTask} />
         ) : (
-          <TaskList />
+          <TaskList tasks={filteredTasks} onEdit={setEditingTask} />
         )}
       </div>
 
@@ -242,7 +241,13 @@ export function TaskPanel() {
 // KANBAN BOARD
 // =============================================================================
 
-function KanbanBoard() {
+function KanbanBoard({
+  groupedTasks,
+  onEdit,
+}: {
+  groupedTasks: Record<string, Task[]>
+  onEdit: (task: Task) => void
+}) {
   const statuses: Array<{ key: Task['status']; label: string; icon: any }> = [
     { key: 'pending', label: 'Backlog', icon: Square },
     { key: 'in_progress', label: 'In Progress', icon: Loader2 },
@@ -267,22 +272,24 @@ function KanbanBoard() {
                   </span>
                 </div>
               </div>
-                {groupedTasks[key]?.length === 0 ? (
+              <div className="flex-1 overflow-y-auto space-y-2 p-3 min-h-[400px]">
+                {tasks.length === 0 ? (
                   <div className="text-center py-8 text-vega-accent/30 text-xs">
                     Drop tasks here
                   </div>
                 ) : (
-                  groupedTasks[key]?.map((task) => (
-                    <TaskCard key={task.id} task={task} onClick={() => setEditingTask(task)} />
+                  tasks.map((task) => (
+                    <TaskCard key={task.id} task={task} onClick={() => onEdit(task)} />
                   ))
                 )}
+              </div>
             </div>
           )
         })}
-        </div>
       </div>
-    )
-  }
+    </div>
+  )
+}
 
 // =============================================================================
 // TASK CARD
@@ -338,11 +345,17 @@ function TaskCard({ task, onClick }: { task: Task; onClick: () => void }) {
 // TASK LIST VIEW
 // =============================================================================
 
-function TaskList() {
+function TaskList({
+  tasks,
+  onEdit,
+}: {
+  tasks: Task[]
+  onEdit: (task: Task) => void
+}) {
   return (
     <div className="flex-1 overflow-y-auto p-4 space-y-2">
-      {filteredTasks.map((task) => (
-        <TaskCard key={task.id} task={task} onClick={() => setEditingTask(task)} />
+      {tasks.map((task) => (
+        <TaskCard key={task.id} task={task} onClick={() => onEdit(task)} />
       ))}
     </div>
   )
@@ -448,3 +461,5 @@ function TaskModal({ task, onClose, onSave }: { task: Task; onClose: () => void;
     </div>
   )
 }
+
+export default TaskPanel

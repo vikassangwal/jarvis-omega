@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
-from tools.builtin.file_tools import _workspace
 
 logger = logging.getLogger("vega.tools.file")
 
@@ -120,9 +119,17 @@ async def file_write(params: dict) -> dict:
             if encoding == "binary":
                 import base64
                 data = base64.b64decode(content)
-                path.write_bytes(data)
+                if mode == "a" and path.exists():
+                    with open(path, "ab") as f:
+                        f.write(data)
+                else:
+                    path.write_bytes(data)
             else:
-                path.write_text(content, encoding=encoding)
+                if mode == "a" and path.exists():
+                    with open(path, "a", encoding=encoding) as f:
+                        f.write(content)
+                else:
+                    path.write_text(content, encoding=encoding)
         else:
             return {"success": False, "error": "Content must be string"}
 

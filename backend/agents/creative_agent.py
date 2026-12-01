@@ -19,7 +19,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from agents.base_agent import BaseAgent, AgentConfig, AgentContext
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -136,7 +139,7 @@ Guidelines:
 6. For video/audio, warn about long generation times
 7. Suggest iterative refinement
 
-Output: Always provide local file paths, generation parameters, and suggestions for improvement.""".
+Output: Always provide local file paths, generation parameters, and suggestions for improvement."""
 
     # -------------------------------------------------------------------------
     # INITIALIZATION
@@ -144,9 +147,12 @@ Output: Always provide local file paths, generation parameters, and suggestions 
 
     async def _agent_initialize(self) -> None:
         """Initialize HTTP session."""
-        self._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=600),  # 10 min for video
-        )
+        if aiohttp is not None:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=600),  # 10 min for video
+            )
+        else:
+            self._session = None
         logger.info("CreativeAgent initialized")
 
     async def _agent_shutdown(self) -> None:
@@ -240,8 +246,8 @@ Output: Always provide local file paths, generation parameters, and suggestions 
                 category="creative",
                 parameters=params,
                 returns={"type": "object"},
-                sandboxed=extra.get("sandboxed", True),
-                requires_approval=extra.get("requires_approval", False),
+                sandboxed=True,
+                requires_approval=False,
                 tags=["creative", "generation"],
             )
             self.tool_registry.register(name, func, metadata)

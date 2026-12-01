@@ -27,7 +27,10 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
 

@@ -1,10 +1,22 @@
 """
-JARVIS OMEGA - Plugins Module
-==============================
-Plugin system for extensibility.
+JARVIS OMEGA - Plugin System
+Dynamic plugin loading, hot reload, sandboxing, and marketplace
 """
 
-# Placeholder for plugin system
-# Will be implemented as needed
+from .plugin_manager import PluginManager, PluginInfo
+from .manifest import PluginManifest, PluginPermission
+from .sandbox import PluginSandbox
+from .registry import PluginRegistry
+from .hot_reload import HotReloadManager
+from .marketplace import PluginMarketplace
 
-__all__ = []
+__all__ = [
+    "PluginManager",
+    "PluginInfo",
+    "PluginManifest",
+    "PluginPermission",
+    "PluginSandbox",
+    "PluginRegistry",
+    "HotReloadManager",
+    "PluginMarketplace",
+]

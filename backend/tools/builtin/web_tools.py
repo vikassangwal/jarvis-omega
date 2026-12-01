@@ -24,8 +24,15 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import aiohttp
-from bs4 import BeautifulSoup
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None  # type: ignore[assignment]
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
 from config import get_settings, settings

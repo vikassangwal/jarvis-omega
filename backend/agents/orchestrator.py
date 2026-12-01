@@ -95,7 +95,7 @@ class AgentRegistry:
         if scores:
             return max(scores, key=scores.get)
 
-        return "executor"  # Default
+        return "orchestrator"  # General conversation / direct LLM response
 
 
 @dataclass
@@ -220,7 +220,7 @@ Routing Rules:
 - Tool creation/automation -> toolsmith
 - Complex multi-step -> decompose and route to multiple agents
 
-Always think step-by-step. Be concise but thorough in delegation.""".
+Always think step-by-step. Be concise but thorough in delegation."""
 
     # -------------------------------------------------------------------------
     # INITIALIZATION
@@ -252,8 +252,9 @@ Always think step-by-step. Be concise but thorough in delegation.""".
 
     async def _init_planner_llm(self) -> None:
         """Initialize dedicated planner LLM."""
-        # This would use the configured planner model
-        # For now, use main LLM client
+        if not self.llm_client:
+            from core.llm_client import get_llm_client
+            self.llm_client = get_llm_client()
         self._planner_llm = self.llm_client
 
     # -------------------------------------------------------------------------
@@ -428,7 +429,7 @@ Respond with JSON:
             subtasks.append({"agent": "guardian", "task": f"Security: {task}", "depends_on": []})
 
         if not subtasks:
-            subtasks.append({"agent": "executor", "task": task, "depends_on": []})
+            subtasks.append({"agent": "orchestrator", "task": task, "depends_on": []})
 
         if len(subtasks) == 1:
             strategy = RoutingStrategy.DIRECT
@@ -482,24 +483,26 @@ Respond with JSON:
                 yield chunk
 
     async def _execute_direct(self, plan: TaskPlan, context: AgentContext) -> Any:
-        """Execute single agent task."""
+        """Execute single agent task or handle directly via Orchestrator LLM."""
         subtask = plan.subtasks[0]
         agent_name = subtask["agent"]
         task = subtask["task"]
 
+        if agent_name == "orchestrator":
+            messages = self._build_messages(task, context)
+            response = await self._call_llm(messages)
+            return {"agent": "orchestrator", "response": response}
+
         agent = self.registry.get_agent(agent_name)
         if not agent:
+            # Graceful fallback to direct LLM response
+            if self.llm_client:
+                messages = self._build_messages(task, context)
+                response = await self._call_llm(messages)
+                return {"agent": "orchestrator", "response": response, "note": f"Fallback from unavailable agent '{agent_name}'"}
             return {"error": f"Agent '{agent_name}' not available"}
 
         self._orchestrator_stats["tasks_delegated"] += 1
-
-        message = AgentMessage.create_request(
-            source="orchestrator",
-            target=agent_name,
-            task=task,
-            context={"parent_context": context.metadata},
-            conversation_id=context.conversation_id,
-        )
 
         result = await agent.process_task(task, context)
         return result
@@ -514,10 +517,23 @@ Respond with JSON:
         agent_name = subtask["agent"]
         task = subtask["task"]
 
+        if agent_name == "orchestrator":
+            messages = self._build_messages(task, context)
+            stream = await self._call_llm(messages, stream=True)
+            async for chunk in stream:
+                yield chunk
+            return
+
         yield f"🤖 Delegating to **{agent_name}**: {task[:100]}...\n\n"
 
         agent = self.registry.get_agent(agent_name)
         if not agent:
+            if self.llm_client:
+                messages = self._build_messages(task, context)
+                stream = await self._call_llm(messages, stream=True)
+                async for chunk in stream:
+                    yield chunk
+                return
             yield f"❌ Agent '{agent_name}' not available\n"
             return
 
@@ -833,19 +849,43 @@ Provide a unified, well-structured response."""
     # CHAT INTERFACE (for direct conversation)
     # -------------------------------------------------------------------------
 
-    async def chat(self, message: str, context: dict, stream: bool = False) -> Any:
+    async def chat(self, message: str, context: dict | None = None, stream: bool = False) -> Any:
         """Direct chat with orchestrator."""
+        ctx = context or {}
+        conv_id = ctx.get("conversation_id", str(uuid.uuid4()))
         agent_context = AgentContext(
-            conversation_id=context.get("conversation_id", str(uuid.uuid4())),
-            user_id=context.get("user_id"),
-            session_id=context.get("session_id"),
-            metadata=context,
+            conversation_id=conv_id,
+            user_id=ctx.get("user_id"),
+            session_id=ctx.get("session_id"),
+            metadata=ctx,
         )
 
         if stream:
             return self.process_task_stream(message, agent_context)
-        else:
-            return await self.process_task(message, agent_context)
+
+        result = await self.process_task(message, agent_context)
+        if isinstance(result, dict):
+            return {"conversation_id": conv_id, **result}
+        return {"conversation_id": conv_id, "response": str(result)}
+
+    async def execute_task(self, agent_name: str, task: str, context: dict | None = None) -> dict[str, Any]:
+        """Execute a task directly on a named agent (or orchestrator)."""
+        ctx = context or {}
+        conv_id = ctx.get("conversation_id", str(uuid.uuid4()))
+        agent_context = AgentContext(
+            conversation_id=conv_id,
+            user_id=ctx.get("user_id"),
+            session_id=ctx.get("session_id"),
+            metadata=ctx,
+        )
+        if agent_name == "orchestrator":
+            res = await self.process_task(task, agent_context)
+            return {"status": "success", "agent": agent_name, "result": res}
+        agent = self.registry.get_agent(agent_name)
+        if not agent:
+            return {"status": "error", "error": f"Agent '{agent_name}' is not registered"}
+        res = await agent.process_task(task, agent_context)
+        return {"status": "success", "agent": agent_name, "result": res}
 
     async def chat_stream(self, message: str, context: dict) -> AsyncGenerator[str, None]:
         """Streaming chat."""

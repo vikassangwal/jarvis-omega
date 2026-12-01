@@ -198,7 +198,15 @@ class MemoryManager:
                 pass
 
         # Shutdown backends
-        for backend in [self._episodic, self._semantic, self._graph]:
+        for backend in [
+            self._short_term,
+            self._working,
+            self._episodic,
+            self._semantic,
+            self._graph,
+            self._procedural,
+            self._reflective,
+        ]:
             if backend and hasattr(backend, 'shutdown'):
                 await backend.shutdown()
 
@@ -319,6 +327,53 @@ class MemoryManager:
         # Sort by importance and recency
         all_results.sort(key=lambda e: (e.importance, e.timestamp), reverse=True)
         return all_results[:limit]
+
+    async def search(
+        self,
+        query: str,
+        limit: int = 10,
+        tier: str | MemoryTier | None = None,
+        min_importance: float = 0.0,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """High-level search returning serializable results (used by REST API & agents)."""
+        resolved_tier = MemoryTier(tier) if isinstance(tier, str) else tier
+        entries = await self.retrieve(
+            query=query,
+            tier=resolved_tier,
+            limit=limit,
+            min_importance=min_importance,
+            tags=tags,
+        )
+        return {
+            "results": [e.to_dict() for e in entries],
+            "count": len(entries),
+        }
+
+    async def ingest(
+        self,
+        content: str,
+        metadata: dict | None = None,
+        tier: str | MemoryTier = MemoryTier.EPISODIC,
+        importance: float = 0.5,
+        tags: list[str] | None = None,
+        source: str = "user",
+    ) -> dict[str, Any]:
+        """High-level ingest returning entry metadata (used by REST API & agents)."""
+        resolved_tier = MemoryTier(tier) if isinstance(tier, str) else tier
+        entry_id = await self.store(
+            content=content,
+            tier=resolved_tier,
+            metadata=metadata or {},
+            importance=importance,
+            tags=tags or [],
+            source=source,
+        )
+        return {
+            "status": "stored",
+            "entry_id": entry_id,
+            "tier": resolved_tier.value,
+        }
 
     async def get_by_id(self, entry_id: str, tier: MemoryTier | None = None) -> MemoryEntry | None:
         """Get memory entry by ID."""

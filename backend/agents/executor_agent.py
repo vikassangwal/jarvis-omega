@@ -13,6 +13,7 @@ import logging
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -53,7 +54,7 @@ class SandboxConfig:
     cpu_limit: float = 2.0
     network_enabled: bool = False
     allow_internet: bool = False
-    working_dir: str = "/workspace"
+    working_dir: str = field(default_factory=lambda: str(Path.home() / ".jarvis-omega" / "workspace"))
 
 
 # =============================================================================
@@ -143,7 +144,7 @@ Security:
 - File operations limited to workspace
 - Process isolation enforced
 
-When user asks you to do something, think: what code/commands achieve this? Then execute step by step.""".
+When user asks you to do something, think: what code/commands achieve this? Then execute step by step."""
 
     # -------------------------------------------------------------------------
     # INITIALIZATION
@@ -243,7 +244,7 @@ When user asks you to do something, think: what code/commands achieve this? Then
     # -------------------------------------------------------------------------
 
     def _register_tools(self) -> None:
-        """Register all executor tools."""
+        """Register executor tools (builtin system/browser tools are provided by ToolRegistry)."""
         tools = {
             # Code execution
             "execute_python": self._tool_execute_python,
@@ -256,25 +257,11 @@ When user asks you to do something, think: what code/commands achieve this? Then
             "file_list": self._tool_file_list,
             "file_delete": self._tool_file_delete,
             "file_search": self._tool_file_search,
-            # Process control
-            "process_list": self._tool_process_list,
-            "process_kill": self._tool_process_kill,
-            "app_open": self._tool_app_open,
-            "app_close": self._tool_app_close,
-            # Browser
-            "browser_navigate": self._tool_browser_navigate,
-            "browser_click": self._tool_browser_click,
-            "browser_type": self._tool_browser_type,
-            "browser_screenshot": self._tool_browser_screenshot,
-            "browser_extract": self._tool_browser_extract,
-            # System
-            "system_info": self._tool_system_info,
-            "volume_control": self._tool_volume_control,
-            "screen_capture": self._tool_screen_capture,
         }
 
         for name, func in tools.items():
-            self.tool_registry.register(name, func)
+            if not self.tool_registry.has_tool(name):
+                self.tool_registry.register(name, func)
 
     # -------------------------------------------------------------------------
     # TASK PROCESSING
@@ -508,7 +495,7 @@ Return ONLY a JSON object with:
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "python3", "-u", script_path,
+                sys.executable, "-u", script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._working_dir,

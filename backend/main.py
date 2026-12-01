@@ -30,22 +30,49 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import Counter, Histogram, generate_latest
-from prometheus_client.core import CollectorRegistry
+
+try:
+    from prometheus_client import Counter, Histogram, generate_latest
+    from prometheus_client.core import CollectorRegistry
+    HAS_PROMETHEUS = True
+except ImportError:
+    HAS_PROMETHEUS = False
+
+    class CollectorRegistry:  # type: ignore[no-redef]
+        pass
+
+    class _NoopMetric:
+        def labels(self, *args, **kwargs):
+            return self
+        def inc(self, amount: float = 1.0):
+            pass
+        def observe(self, value: float):
+            pass
+
+    def Counter(*args, **kwargs):  # type: ignore[no-redef]
+        return _NoopMetric()
+
+    def Histogram(*args, **kwargs):  # type: ignore[no-redef]
+        return _NoopMetric()
+
+    def generate_latest(registry):  # type: ignore[no-redef]
+        return b"# prometheus_client not installed\n"
 
 from config import get_settings, settings
 from security.anonymizer import get_anonymizer
+from security.auth import get_auth_manager
 from api.voice_routes import router as voice_router
 
-# Configure logging
+# Configure logging (ensure log directory exists first)
+Path("logs").mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("logs/jarvis.log"),
+        logging.FileHandler("logs/jarvis.log", encoding="utf-8"),
     ],
 )
 logger = logging.getLogger("jarvis.main")
@@ -88,6 +115,8 @@ class AppState:
         self.event_bus = None
         self.state_manager = None
         self.memory_manager = None
+        self.tool_registry = None
+        self.llm_client = None
         self.voice_engine = None
         self.vision_engine = None
         self.background_tasks: set[asyncio.Task] = set()
@@ -282,18 +311,22 @@ class WebSocketManager:
     def _register_default_handlers(self) -> None:
         self.message_handlers.update({
             "ping": self._handle_ping,
+            "get_state": self._handle_get_state,
+            "chat": self._handle_chat,
             "subscribe": self._handle_subscribe,
             "unsubscribe": self._handle_unsubscribe,
             "agent_command": self._handle_agent_command,
             "voice_input": self._handle_voice_input,
             "vision_frame": self._handle_vision_frame,
+            "approval_response": self._handle_approval_response,
         })
 
     def register_handler(self, message_type: str, handler: callable) -> None:
         self.message_handlers[message_type] = handler
 
-    async def handle_connection(self, websocket: WebSocket, client_id: str) -> None:
-        await self.connection_manager.connect(websocket, client_id)
+    async def handle_connection(self, websocket: WebSocket, client_id: str, metadata: dict | None = None) -> None:
+        await self.connection_manager.connect(websocket, client_id, metadata=metadata)
+        await self.connection_manager.join_room(client_id, "hud")
 
         try:
             while True:
@@ -308,16 +341,19 @@ class WebSocketManager:
     async def _route_message(self, client_id: str, message: dict) -> None:
         message_type = message.get("type")
         payload = message.get("payload", {})
-        request_id = message.get("request_id")
+        request_id = message.get("request_id") or message.get("requestId")
+
+        WS_MESSAGES.labels(direction="inbound", type=str(message_type)).inc()
 
         handler = self.message_handlers.get(message_type)
         if handler:
             try:
                 response = await handler(client_id, payload)
-                if response and request_id:
+                if response is not None and request_id:
                     await self.connection_manager.send_personal_message(client_id, {
                         "type": "response",
                         "request_id": request_id,
+                        "requestId": request_id,
                         "payload": response,
                     })
             except Exception as e:
@@ -326,6 +362,7 @@ class WebSocketManager:
                     await self.connection_manager.send_personal_message(client_id, {
                         "type": "error",
                         "request_id": request_id,
+                        "requestId": request_id,
                         "payload": {"message": str(e), "code": "HANDLER_ERROR"},
                     })
         else:
@@ -334,11 +371,90 @@ class WebSocketManager:
                 await self.connection_manager.send_personal_message(client_id, {
                     "type": "error",
                     "request_id": request_id,
+                    "requestId": request_id,
                     "payload": {"message": f"Unknown message type: {message_type}", "code": "UNKNOWN_TYPE"},
                 })
 
     async def _handle_ping(self, client_id: str, payload: dict) -> dict:
         return {"pong": True, "timestamp": time.time()}
+
+    async def _handle_get_state(self, client_id: str, payload: dict) -> dict:
+        agents_state = {}
+        if app_state.orchestrator:
+            for name, agent in app_state.orchestrator.registry.agents.items():
+                agents_state[name] = {
+                    "name": name,
+                    "status": agent.state.value,
+                    "lastUpdate": time.time(),
+                }
+            agents_state["orchestrator"] = {
+                "name": "orchestrator",
+                "status": app_state.orchestrator.state.value,
+                "lastUpdate": time.time(),
+            }
+        return {
+            "connected": True,
+            "uptime": round(app_state.uptime, 2),
+            "agents": agents_state,
+        }
+
+    async def _handle_chat(self, client_id: str, payload: dict) -> dict:
+        if not app_state.orchestrator:
+            return {"error": "Orchestrator not initialized"}
+
+        message_text = payload.get("message", "")
+        context = dict(payload.get("context", {}))
+        stream = bool(payload.get("stream", False))
+        message_id = payload.get("message_id") or str(time.time())
+
+        if not message_text:
+            return {"error": "Message is required"}
+
+        if stream:
+            full_text = ""
+            async for chunk in app_state.orchestrator.chat_stream(message_text, context):
+                full_text += chunk
+                await self.connection_manager.send_personal_message(client_id, {
+                    "type": "chat_chunk",
+                    "payload": {
+                        "message_id": message_id,
+                        "chunk": chunk,
+                        "done": False,
+                    },
+                })
+            await self.connection_manager.send_personal_message(client_id, {
+                "type": "chat_complete",
+                "payload": {
+                    "message_id": message_id,
+                    "content": full_text,
+                    "done": True,
+                },
+            })
+            return {"status": "streamed", "message_id": message_id, "response": full_text}
+
+        result = await app_state.orchestrator.chat(message_text, context, stream=False)
+        content = result.get("response") if isinstance(result, dict) and "response" in result else result
+        if not isinstance(content, str):
+            import json as _json
+            content = _json.dumps(content, default=str)
+
+        await self.connection_manager.send_personal_message(client_id, {
+            "type": "chat_response",
+            "payload": {
+                "message_id": message_id,
+                "content": content,
+                "raw": result,
+            },
+        })
+        return {"status": "ok", "message_id": message_id, "response": content, "raw": result}
+
+    async def _handle_approval_response(self, client_id: str, payload: dict) -> dict:
+        if not app_state.orchestrator:
+            return {"error": "Orchestrator not initialized"}
+        approval_id = payload.get("approval_id", "")
+        approved = bool(payload.get("approved", False))
+        resolved = app_state.orchestrator.approve_task(approval_id, approved)
+        return {"resolved": resolved, "approval_id": approval_id, "approved": approved}
 
     async def _handle_subscribe(self, client_id: str, payload: dict) -> dict:
         room = payload.get("room")
@@ -356,10 +472,15 @@ class WebSocketManager:
 
     async def _handle_agent_command(self, client_id: str, payload: dict) -> dict:
         if app_state.orchestrator:
-            task = payload.get("task")
-            agent = payload.get("agent", "orchestrator")
+            if "command" in payload:
+                return await app_state.orchestrator.handle_command(client_id, payload)
+            task = payload.get("task", "")
+            agent = payload.get("agent")
             context = payload.get("context", {})
-            return await app_state.orchestrator.handle_command(agent, task, context)
+            return await app_state.orchestrator.handle_command(
+                client_id,
+                {"command": "execute", "args": {"task": task, "agent": agent, "context": context}},
+            )
         return {"error": "Orchestrator not initialized"}
 
     async def _handle_voice_input(self, client_id: str, payload: dict) -> dict:
@@ -439,46 +560,89 @@ async def startup() -> None:
         await app_state.memory_manager.initialize()
         logger.info("✅ Memory manager initialized")
 
+        # Initialize tool registry & LLM client
+        from tools.tool_registry import get_tool_registry
+        from core.llm_client import get_llm_client
+
+        app_state.tool_registry = get_tool_registry(register_builtin=True)
+        app_state.llm_client = get_llm_client()
+        logger.info("✅ Tool registry & LLM client initialized")
+
         # Initialize orchestrator (multi-agent brain)
         from agents.orchestrator import Orchestrator
+        from agents import (
+            ExecutorAgent,
+            ResearcherAgent,
+            CreativeAgent,
+            GuardianAgent,
+            PlannerAgent,
+            ToolsmithAgent,
+        )
+
         app_state.orchestrator = Orchestrator(
             event_bus=app_state.event_bus,
             memory_manager=app_state.memory_manager,
             task_queue=app_state.task_queue,
             websocket_manager=app_state.websocket_manager,
+            llm_client=app_state.llm_client,
         )
+        app_state.orchestrator.tool_registry = app_state.tool_registry
         await app_state.orchestrator.initialize()
-        logger.info("✅ Orchestrator initialized")
+
+        # Instantiate and register all specialist agents
+        specialist_classes = [
+            ExecutorAgent,
+            ResearcherAgent,
+            CreativeAgent,
+            GuardianAgent,
+            PlannerAgent,
+            ToolsmithAgent,
+        ]
+        for agent_cls in specialist_classes:
+            agent = agent_cls(
+                event_bus=app_state.event_bus,
+                memory_manager=app_state.memory_manager,
+                tool_registry=app_state.tool_registry,
+                llm_client=app_state.llm_client,
+            )
+            await agent.initialize()
+            app_state.orchestrator.register_agent(agent)
+
+        logger.info(
+            f"✅ Orchestrator initialized with {len(app_state.orchestrator.registry.agents)} specialist agents"
+        )
 
         # Initialize voice engine
         if get_settings().stt_enabled:
-            from senses.voice_engine import VoiceEngine
-            app_state.voice_engine = VoiceEngine(
-                websocket_manager=app_state.websocket_manager,
-                event_bus=app_state.event_bus,
-            )
-            await app_state.voice_engine.start()
-            logger.info("✅ Voice engine started")
+            try:
+                from senses.voice_engine import VoiceEngine
+                app_state.voice_engine = VoiceEngine(
+                    websocket_manager=app_state.websocket_manager,
+                    event_bus=app_state.event_bus,
+                )
+                await app_state.voice_engine.start()
+                logger.info("✅ Voice engine started")
+            except Exception as ve:
+                logger.warning(f"Voice engine startup skipped: {ve}")
 
         # Initialize vision engine
         if get_settings().vision_enabled:
-            from senses.vision_engine import VisionEngine
-            app_state.vision_engine = VisionEngine(
-                websocket_manager=app_state.websocket_manager,
-                event_bus=app_state.event_bus,
-            )
-            await app_state.vision_engine.start()
-            logger.info("✅ Vision engine started")
+            try:
+                from senses.vision_engine import VisionEngine
+                app_state.vision_engine = VisionEngine(
+                    websocket_manager=app_state.websocket_manager,
+                    event_bus=app_state.event_bus,
+                )
+                await app_state.vision_engine.start()
+                logger.info("✅ Vision engine started")
+            except Exception as vie:
+                logger.warning(f"Vision engine startup skipped: {vie}")
 
         # Start background monitoring
         task = asyncio.create_task(proactive_monitor())
         app_state.background_tasks.add(task)
         task.add_done_callback(app_state.background_tasks.discard)
         logger.info("✅ Proactive monitor started")
-
-        # Register WebSocket handlers with orchestrator
-        ws_manager = app_state.websocket_manager
-        ws_manager.register_handler("agent_command", app_state.orchestrator.handle_command)
 
         logger.info("🎉 JARVIS OMEGA startup complete!")
 
@@ -576,8 +740,8 @@ async def check_anomalies(metrics: dict) -> None:
         alerts.append({"type": "disk_high", "value": metrics["disk_percent"], "threshold": 90})
 
     for alert in alerts:
-        if get_settings().websocket_manager:
-            await get_settings().websocket_manager.broadcast_notification({
+        if app_state.websocket_manager:
+            await app_state.websocket_manager.broadcast_notification({
                 "id": f"anomaly_{alert['type']}_{int(time.time())}",
                 "level": "warning",
                 "title": f"System Alert: {alert['type'].replace('_', ' ').title()}",
@@ -612,9 +776,12 @@ app.add_middleware(
     expose_headers=["X-Request-ID"],
 )
 if not get_settings().debug:
+    allowed_hosts = ["jarvis.local", "localhost", "127.0.0.1"]
+    if get_settings().environment != "production":
+        allowed_hosts.append("testserver")
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["jarvis.local", "localhost", "127.0.0.1"],
+        allowed_hosts=allowed_hosts,
     )
 app.middleware("http")(audit_log_middleware)
 app.middleware("http")(security_headers_middleware)
@@ -728,8 +895,25 @@ async def metrics() -> PlainTextResponse:
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Main WebSocket endpoint for real-time communication."""
+    cfg = get_settings()
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+
+    claims = None
+    if cfg.require_auth:
+        claims = get_auth_manager().verify_token(token or "")
+        if not claims:
+            WS_CONNECTIONS.labels(status="rejected").inc()
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+
+    WS_CONNECTIONS.labels(status="accepted").inc()
     client_id = websocket.query_params.get("client_id", f"client_{id(websocket)}")
-    await app_state.websocket_manager.handle_connection(websocket, client_id)
+    metadata = {"user": claims.subject, "role": claims.role} if claims else {}
+    await app_state.websocket_manager.handle_connection(websocket, client_id, metadata=metadata)
 
 
 # =============================================================================
@@ -757,16 +941,40 @@ async def get_status() -> dict[str, Any]:
     }
 
 
+@app.post("/api/v1/auth/token", tags=["Auth"])
+async def issue_auth_token(request: Request) -> dict[str, Any]:
+    """Issue a JWT token for HTTP and WebSocket authentication."""
+    body = await request.json()
+    subject = str(body.get("user_id") or body.get("username") or "jarvis_user")
+    role = str(body.get("role", "user"))
+    cfg = get_settings()
+    if cfg.api_key and body.get("api_key") != cfg.api_key and cfg.require_auth:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"error": "Invalid API key"},
+        )
+    token = get_auth_manager().issue_token(subject=subject, role=role)
+    return {"access_token": token, "token_type": "bearer", "subject": subject, "role": role}
+
+
 @app.get("/api/v1/agents", tags=["Agents"])
 async def list_agents() -> dict[str, Any]:
-    """List all available agents and their status."""
+    """List all available agents and their live status."""
     agents_info = {}
+    registered = app_state.orchestrator.registry.agents if app_state.orchestrator else {}
     for name, config in get_settings().agents.items():
+        live = registered.get(name)
         agents_info[name] = {
             "name": name,
             "model": config.get("model"),
             "temperature": config.get("temperature"),
             "enabled": True,
+            "registered": live is not None or name == "orchestrator",
+            "status": (
+                app_state.orchestrator.state.value
+                if name == "orchestrator" and app_state.orchestrator
+                else (live.state.value if live else "offline")
+            ),
         }
     return {"agents": agents_info}
 
@@ -820,7 +1028,13 @@ async def chat(request: Request) -> dict[str, Any]:
             content={"error": "Orchestrator not initialized"},
         )
 
-    result = await app_state.orchestrator.chat(message, context, stream)
+    if stream:
+        async def event_stream():
+            async for chunk in app_state.orchestrator.chat_stream(message, context):
+                yield chunk
+        return StreamingResponse(event_stream(), media_type="text/plain")
+
+    result = await app_state.orchestrator.chat(message, context, stream=False)
     return result
 
 
@@ -864,8 +1078,8 @@ async def ingest_memory(request: Request) -> dict[str, Any]:
 @app.get("/api/v1/tools", tags=["Tools"])
 async def list_tools() -> dict[str, Any]:
     """List all available tools."""
-    from tools.tool_registry import ToolRegistry
-    registry = ToolRegistry()
+    from tools.tool_registry import get_tool_registry
+    registry = app_state.tool_registry or get_tool_registry()
     tools = await registry.list_tools()
     return {"tools": tools}
 
@@ -873,8 +1087,8 @@ async def list_tools() -> dict[str, Any]:
 @app.post("/api/v1/tools/execute", tags=["Tools"])
 async def execute_tool(request: Request) -> dict[str, Any]:
     """Execute a tool by name."""
-    from tools.tool_registry import ToolRegistry
-    registry = ToolRegistry()
+    from tools.tool_registry import get_tool_registry
+    registry = app_state.tool_registry or get_tool_registry()
 
     body = await request.json()
     tool_name = body.get("tool")
@@ -886,8 +1100,19 @@ async def execute_tool(request: Request) -> dict[str, Any]:
             content={"error": "Tool name is required"},
         )
 
-    result = await registry.execute(tool_name, params)
-    return result
+    try:
+        result = await registry.execute(tool_name, params)
+        return {"status": "success", "tool": tool_name, "result": result}
+    except KeyError as e:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": str(e)},
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": str(e)},
+        )
 
 
 # =============================================================================

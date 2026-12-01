@@ -192,7 +192,7 @@ Routing Rules:
 - Tool creation/automation -> toolsmith
 - Complex multi-step -> decompose and route to multiple agents
 
-Always think step-by-step. Be concise but thorough in delegation.""".
+Always think step-by-step. Be concise but thorough in delegation."""
 
     async def _agent_initialize(self) -> None:
         if self.tool_registry:
@@ -414,7 +414,7 @@ Respond with JSON:
             results[agent_name] = result
             previous_result = result
 
-        return self._synthesize_results(results, plan)
+        return await self._synthesize_results(results, plan)
 
     async def _execute_sequential_stream(self, plan: TaskPlan, context: "AgentContext") -> AsyncGenerator[str, None]:
         previous_result = None
@@ -468,7 +468,7 @@ Respond with JSON:
                 else:
                     result_map[agent_name] = result
 
-        return self._synthesize_results(result_map, plan)
+        return await self._synthesize_results(result_map, plan)
 
     async def _execute_parallel_stream(self, plan: TaskPlan, context: "AgentContext") -> AsyncGenerator[str, None]:
         yield f"⚡ **Parallel execution** ({len(plan.subtasks)} agents)\n\n"
@@ -499,7 +499,7 @@ Respond with JSON:
     async def _execute_hierarchical(self, plan: TaskPlan, context: "AgentContext") -> Any:
         return await self._execute_sequential(plan, context)
 
-    def _synthesize_results(self, results: dict[str, Any], plan: TaskPlan) -> Any:
+    async def _synthesize_results(self, results: dict[str, Any], plan: TaskPlan) -> Any:
         if len(results) == 1:
             return list(results.values())[0]
 

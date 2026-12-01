@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useVegaStore } from '@stores/vegaStore'
-import { useSettingsStore } from '@stores/settingsStore'
-import { Send, Mic, X, Loader2, Bot, User, Copy, Check } from 'lucide-react'
+import { useWebSocket } from '@hooks/useWebSocket'
+import { Send, X, Loader2, Bot, Check } from 'lucide-react'
 
 interface Message {
   id: string
@@ -13,43 +13,73 @@ interface Message {
 }
 
 export function ChatPanel() {
-  const { messages, addMessage, clearMessages, isStreaming } = useVegaStore(
-    (state) => ({ messages: state.messages || [], addMessage: state.addMessage, clearMessages: state.clearMessages, isStreaming: state.isStreaming })
+  const { messages, addMessage, clearMessages, isStreaming, setStreaming } = useVegaStore(
+    (state) => ({
+      messages: state.messages,
+      addMessage: state.addMessage,
+      clearMessages: state.clearMessages,
+      isStreaming: state.isStreaming,
+      setStreaming: state.setStreaming,
+    })
   )
-  const safeMessages = Array.isArray(messages) ? messages : []
-  const { settings } = useSettingsStore()
+  const { isConnected, send } = useWebSocket()
   const [input, setInput] = useState('')
   const [isComposing, setIsComposing] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const isMobile = window.innerWidth < 768
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [safeMessages])
+  }, [messages])
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!input.trim() || isComposing) return
+    if (!input.trim() || isComposing || isStreaming) return
 
     const text = input.trim()
     setInput('')
-    setIsComposing(true)
 
-    // Add user message
     const userMessage = {
       id: crypto.randomUUID(),
       role: 'user' as const,
       content: text,
       timestamp: Date.now(),
     }
-    // Would dispatch to store: addMessage(userMessage)
+    addMessage(userMessage)
+    setStreaming(true)
 
-    // Send to backend via WebSocket
-    // wsManager.send({ type: 'chat', payload: { message: text } })
+    try {
+      let replyText = ''
+      if (isConnected) {
+        const res = await send('chat', { message: text, stream: false })
+        replyText = res?.response ?? (typeof res === 'string' ? res : JSON.stringify(res, null, 2))
+      } else {
+        const resp = await fetch('/api/v1/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text, stream: false }),
+        })
+        const data = await resp.json()
+        replyText = data?.response ?? data?.error ?? JSON.stringify(data, null, 2)
+      }
 
-    setIsComposing(false)
-  }, [])
+      addMessage({
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: replyText || 'No response received.',
+        timestamp: Date.now(),
+      })
+    } catch (err) {
+      addMessage({
+        id: crypto.randomUUID(),
+        role: 'system',
+        content: `Error: ${err instanceof Error ? err.message : String(err)}`,
+        timestamp: Date.now(),
+      })
+    } finally {
+      setStreaming(false)
+    }
+  }, [input, isComposing, isStreaming, isConnected, send, addMessage, setStreaming])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -73,7 +103,7 @@ export function ChatPanel() {
   }
 
   const clearChat = () => {
-    // clearMessages()
+    clearMessages()
   }
 
   return (
@@ -86,7 +116,7 @@ export function ChatPanel() {
           </div>
           <div>
             <h3 className="panel-title">Chat</h3>
-            <p className="text-xs text-vega-accent/60">{safeMessages.length} messages</p>
+            <p className="text-xs text-vega-accent/60">{messages.length} messages</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -103,7 +133,7 @@ export function ChatPanel() {
 
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4" ref={messagesEndRef}>
-        {safeMessages.length === 0 ? (
+        {messages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-vega-accent/40">
             <Bot className="w-12 h-12 mb-4 opacity-50" />
             <p className="text-center text-vega-accent/50">
@@ -115,7 +145,7 @@ export function ChatPanel() {
           </div>
         ) : (
           <div className="space-y-4">
-            {safeMessages.map((message) => (
+            {messages.map((message) => (
               <MessageBubble
                 key={message.id}
                 message={message}
@@ -140,8 +170,8 @@ export function ChatPanel() {
               onKeyDown={handleKeyDown}
               onCompositionStart={handleCompositionStart}
               onCompositionEnd={handleCompositionEnd}
-              className="flex-1 min-h-[44px] max-h-48 px-4 py-3 bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-xl text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 resize-none text-sm leading-relaxed"
               placeholder="Message JARVIS... (Enter to send, Shift+Enter for new line)"
+              className="flex-1 min-h-[44px] max-h-48 px-4 py-3 bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-xl text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 resize-none text-sm leading-relaxed"
               disabled={isStreaming}
             />
             <button
@@ -213,7 +243,7 @@ function MessageBubble({ message, onCopy }: MessageBubbleProps) {
           }`}
         >
           <div className="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">
-            {isStreaming && message.streaming ? (
+            {message.streaming ? (
               <span className="relative inline-block">
                 {message.content}
                 <span className="absolute inset-0 animate-pulse bg-gradient-to-r from-transparent via-vega-accent/50 to-transparent" />

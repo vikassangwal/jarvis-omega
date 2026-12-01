@@ -684,7 +684,7 @@ def handler(event, context):
     """Cloud function entry point."""
     try:
         # Parse event
-        body = json.loads(event.get("body", "{}"))
+        body = json.loads(event.get("body", "{{}}"))
         message = body.get("message", "")
 
         agent = get_agent()

@@ -18,7 +18,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from agents.base_agent import BaseAgent, AgentConfig, AgentContext
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -144,7 +147,7 @@ Output Format:
 - Key Findings (bulleted, with citations)
 - Detailed Analysis (sections with evidence)
 - Sources (numbered with URLs and access dates)
-- Confidence Assessment""".
+- Confidence Assessment"""
 
     # -------------------------------------------------------------------------
     # INITIALIZATION
@@ -153,21 +156,17 @@ Output Format:
     async def _agent_initialize(self) -> None:
         """Initialize HTTP session and search clients."""
         try:
-            import aiohttp
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=30),
-                headers={"User-Agent": "VEGA/1.0 (compatible; Research Bot)"},
-            )
+            if aiohttp is not None:
+                self._session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=30),
+                    headers={"User-Agent": "VEGA/1.0 (compatible; Research Bot)"},
+                )
+            else:
+                self._session = None
 
             # Initialize search providers
-            self._search_providers: list[SearchProvider] = [
-                DuckDuckGoSearch(self._session),
-            ]
-
-            # Add Brave if API key available
-            brave_key = get_settings().get("brave_api_key") if hasattr(get_settings(), 'brave_api_key') else None
-            if brave_key:
-                self._search_providers.append(BraveSearch(self._session, brave_key))
+            from tools.builtin.web_tools import DuckDuckGoSearch
+            self._search_providers = [DuckDuckGoSearch(self._session)] if self._session else []
 
             logger.info("ResearcherAgent initialized")
             return True

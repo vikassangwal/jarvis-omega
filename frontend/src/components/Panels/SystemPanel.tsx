@@ -38,8 +38,7 @@ interface SystemMetrics {
 }
 
 export function SystemPanel() {
-  const { systemMetrics: storeMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
-  const systemMetrics = storeMetrics || getEmptyMetrics()
+  const { systemMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
   const { settings } = useSettingsStore()
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
     cpu: true,
@@ -97,7 +96,7 @@ export function SystemPanel() {
           </div>
         </div>
         <div className="flex items-center gap-1">
-          {Icon}
+          <span className={color}>{Icon}</span>
           {trend && (
             <span className={`text-xs font-mono ${trend === 'up' ? 'text-vega-green' : trend === 'down' ? 'text-vega-red' : 'text-vega-accent/50'}`}>
               {trend === 'up' ? <TrendingUp className="w-3 h-3" /> : trend === 'down' ? <TrendingDown className="w-3 h-3" /> : null}
@@ -327,11 +326,11 @@ export function SystemPanel() {
                     style={{ width: `${systemMetrics?.disk_percent || 0}%` }}
                   />
                 </div>
-              </div>
-            )}
-          </section>
+                </div>
+              )}
+            </section>
 
-          {/* Network Section */}
+            {/* Network Section */}
             <section className="space-y-3">
               <div className="flex items-center justify-between mb-3">
                 <h4 className="flex items-center gap-2 text-sm font-medium text-vega-accent">
@@ -559,10 +558,10 @@ export function SystemPanel() {
                 </div>
               )}
             </section>
+          </div>
         </div>
-      </div>
-    )
-  }
+  )
+}
 
 // Helper functions
 function getEmptyMetrics(): SystemMetrics {
@@ -600,6 +599,8 @@ function getUsageColor(percent: number): string {
   return 'text-vega-green'
 }
 
-function getTrend(metric: string): 'up' | 'down' | 'stable' {
+function getTrend(_metric: string): 'up' | 'down' | 'stable' {
   return 'stable'
 }
+
+export default SystemPanel

@@ -55,7 +55,7 @@ function App() {
               gl={{ antialias: true, alpha: true, preserveDrawingBuffer: false }}
               style={{ width: '100%', height: '100%' }}
             >
-              <color attach="background" args={['#0a0a0f', 0]} />
+              <color attach="background" args={['#0a0a0f']} />
               <fog attach="fog" args={['#0a0a0f', 1, 100]} />
               <HolographicHUD />
             </Canvas>

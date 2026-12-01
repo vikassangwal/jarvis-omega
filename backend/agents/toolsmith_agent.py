@@ -21,6 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
@@ -207,7 +208,7 @@ Safety:
 - Resource limits (CPU, memory, time)
 - Audit trail for all tool calls
 
-Output: Complete, production-ready tool code with tests and documentation.""".
+Output: Complete, production-ready tool code with tests and documentation."""
 
     # -------------------------------------------------------------------------
     # INITIALIZATION
@@ -483,16 +484,24 @@ Return JSON list of test cases:
         for test_case in test_cases:
             start = time.time()
             try:
-                # Import and run tool
-                # This would dynamically import the module and call the function
-                # Simplified for now
-                result = {"success": True, "output": "mock"}
+                spec_mod = importlib.util.spec_from_file_location(tool.module_name, tool.file_path)
+                if not spec_mod or not spec_mod.loader:
+                    raise RuntimeError(f"Could not load module from {tool.file_path}")
+                module = importlib.util.module_from_spec(spec_mod)
+                spec_mod.loader.exec_module(module)
+                func = getattr(module, tool.spec.name, None)
+                if not callable(func):
+                    raise AttributeError(f"Function '{tool.spec.name}' not found in {tool.file_path}")
+
+                params = test_case.input_params if hasattr(test_case, "input_params") else {}
+                res = func(params) if not asyncio.iscoroutinefunction(func) else await func(params)
                 execution_time = time.time() - start
 
                 passed += 1
                 results.append({
                     "test": test_case.name,
                     "passed": True,
+                    "output": res,
                     "execution_time": execution_time,
                 })
 

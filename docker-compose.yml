@@ -54,7 +54,7 @@ services:
     restart: unless-stopped
     environment:
       - VITE_API_URL=http://jarvis-api:8080
-      - VITE_WS_URL=ws://jarvis-api:8081
+      - VITE_WS_URL=ws://jarvis-api:8080/ws
     ports:
       - "3000:80"
     volumes:
@@ -89,16 +89,12 @@ services:
         reservations:
           cpus: '4'
           memory: 8G
-    networks:
-      - jarvis-network
-    # GPU support for NVIDIA
-    deploy:
-      resources:
-        reservations:
           devices:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+    networks:
+      - jarvis-network
 
   # =============================================================================
   # DATA SERVICES
@@ -262,7 +258,8 @@ services:
   # =============================================================================
 
   backup:
-    image: offsite-backup/backup:latest
+    image: offen/docker-volume-backup:latest
+    profiles: ["backup"]
     container_name: jarvis-backup
     restart: unless-stopped
     environment:
