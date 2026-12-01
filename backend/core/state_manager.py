@@ -90,14 +90,16 @@ class StateManager:
 
     def set(self, key: str, value: Any) -> None:
         """Set value by dot-notation key."""
+        old_value = self.get(key)
         keys = key.split(".")
         current = self._state
         for k in keys[:-1]:
-            if k not in current:
+            if k not in current or not isinstance(current[k], dict):
                 current[k] = {}
             current = current[k]
         current[keys[-1]] = value
         self._mark_dirty()
+        self._notify_subscribers(key, old_value, value)
 
     def delete(self, key: str) -> bool:
         """Delete key by dot-notation."""

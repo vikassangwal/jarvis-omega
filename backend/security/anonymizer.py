@@ -12,6 +12,7 @@ References:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import re
@@ -203,7 +204,7 @@ class Anonymizer:
             # Deterministic hash-based token
             hash_input = f"{self._salt}:{entity_type.value}:{original}"
             hash_bytes = hashlib.sha256(hash_input.encode()).digest()[:8]
-            token = hashlib.base64.urlsafe_b64encode(hash_bytes).decode().rstrip('=')
+            token = base64.urlsafe_b64encode(hash_bytes).decode().rstrip('=')
         else:
             # Random UUID-based token
             token = str(uuid.uuid4())[:16]
@@ -249,7 +250,7 @@ class Anonymizer:
         # Sort entity types by pattern length (longer first to avoid partial matches)
         sorted_types = sorted(
             [et for et in entity_types if et in self._compiled_patterns],
-            key=lambda et: len(self.PATTERNS.get(et.value, "")),
+            key=lambda et: len(self.PATTERNS.get(et, "")),
             reverse=True
         )
 
@@ -306,18 +307,30 @@ class Anonymizer:
             if isinstance(value, str):
                 anonymized, meta = self.anonymize(value)
                 if meta["replacements_made"] > 0:
-                    result[key] = meta["anonymized_text"]
+                    result[key] = anonymized
                     metadata["fields_anonymized"].append(key)
                     metadata["total_replacements"] += meta["replacements_made"]
                 else:
                     result[key] = value
             elif isinstance(value, dict):
                 result[key], sub_meta = self.anonymize_dict(value)
-                if sub_meta["replacements_made"] > 0:
+                if sub_meta["total_replacements"] > 0:
                     metadata["fields_anonymized"].extend([f"{key}.{f}" for f in sub_meta["fields_anonymized"]])
                     metadata["total_replacements"] += sub_meta["total_replacements"]
             elif isinstance(value, list):
-                result[key] = [self.anonymize_dict(item) if isinstance(item, dict) else item for item in value]
+                new_list = []
+                for item in value:
+                    if isinstance(item, dict):
+                        anon_item, sub_meta = self.anonymize_dict(item)
+                        new_list.append(anon_item)
+                        metadata["total_replacements"] += sub_meta["total_replacements"]
+                    elif isinstance(item, str):
+                        anon_item, sub_meta = self.anonymize(item)
+                        new_list.append(anon_item)
+                        metadata["total_replacements"] += sub_meta["replacements_made"]
+                    else:
+                        new_list.append(item)
+                result[key] = new_list
             else:
                 result[key] = value
 

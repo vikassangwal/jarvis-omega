@@ -27,15 +27,22 @@ export function useVoice(): UseVoiceReturn {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
+  const streamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
+  const processorRef = useRef<ScriptProcessorNode | null>(null)
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const silenceThresholdRef = useRef(0.01)
   const silenceDurationRef = useRef(1500) // ms
+  const isListeningRef = useRef(isListening)
+  isListeningRef.current = isListening
   const [isSupported, setIsSupported] = useState(false)
+  const isSupportedRef = useRef(false)
 
   // Check browser support
   useEffect(() => {
     const supported = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    isSupportedRef.current = supported
     setIsSupported(supported)
   }, [])
 
@@ -47,9 +54,36 @@ export function useVoice(): UseVoiceReturn {
     return audioContextRef.current
   }, [])
 
+  const stopListening = useCallback(() => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    }
+
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null
+      processorRef.current.disconnect()
+      processorRef.current = null
+    }
+    if (streamSourceRef.current) {
+      streamSourceRef.current.disconnect()
+      streamSourceRef.current = null
+    }
+
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current)
+      silenceTimerRef.current = null
+    }
+
+    if (mediaRecorderRef.current?.stream) {
+      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop())
+    }
+
+    setListening(false)
+  }, [setListening])
+
   // Start listening
   const startListening = useCallback(async () => {
-    if (isListening || !isSupported) return
+    if (isListeningRef.current || !isSupportedRef.current) return
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -65,6 +99,8 @@ export function useVoice(): UseVoiceReturn {
       const audioContext = initAudioContext()
       const source = audioContext.createMediaStreamSource(stream)
       const processor = audioContext.createScriptProcessor(4096, 1, 1)
+      streamSourceRef.current = source
+      processorRef.current = processor
 
       // Silence detection
       processor.onaudioprocess = (e) => {
@@ -76,16 +112,12 @@ export function useVoice(): UseVoiceReturn {
         const rms = Math.sqrt(sum / inputData.length)
 
         if (rms > silenceThresholdRef.current) {
-          // Voice detected
           if (silenceTimerRef.current) {
             clearTimeout(silenceTimerRef.current)
             silenceTimerRef.current = null
           }
         } else if (!silenceTimerRef.current) {
-          // Start silence timer
           silenceTimerRef.current = setTimeout(() => {
-            // Silence detected, could auto-stop
-            console.log('[Voice] Silence detected, stopping...')
             stopListening()
           }, silenceDurationRef.current)
         }
@@ -94,8 +126,11 @@ export function useVoice(): UseVoiceReturn {
       source.connect(processor)
       processor.connect(audioContext.destination)
 
-      // Also record for STT
-      const recorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' })
+      // Also record for STT using supported MIME type
+      const mimeType = typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : undefined
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
       mediaRecorderRef.current = recorder
       audioChunksRef.current = []
 
@@ -106,43 +141,27 @@ export function useVoice(): UseVoiceReturn {
       }
 
       recorder.onstop = async () => {
-        const _blob = new Blob(audioChunksRef.current, { type: 'audio/webm' })
+        const _blob = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' })
         void _blob
       }
 
-      recorder.start(100) // Collect data every 100ms
+      recorder.start(100)
       setListening(true)
     } catch (error) {
       console.error('[Voice] Failed to start listening:', error)
     }
-  }, [])
-
-  const stopListening = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop()
-    }
-
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current)
-      silenceTimerRef.current = null
-    }
-
-    // Clean up audio context
-    if (mediaRecorderRef.current?.stream) {
-      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop())
-    }
-
-    setListening(false)
-  }, [setListening])
+  }, [initAudioContext, setListening, stopListening])
 
   // Speak text using TTS
   const speak = useCallback(async (text: string, _options?: { emotion?: string; priority?: number }) => {
     if (!text.trim()) return
 
     setSpeaking(true)
+    const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
+    const ttsUrl = isTauri ? 'http://127.0.0.1:8080/api/voice/synthesize' : '/api/voice/synthesize'
 
     try {
-      const response = await fetch('/api/voice/synthesize', {
+      const response = await fetch(ttsUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -162,22 +181,24 @@ export function useVoice(): UseVoiceReturn {
       const audioBlob = new Blob([bytes], { type: 'audio/mp3' })
       const audioUrl = URL.createObjectURL(audioBlob)
       const audio = new Audio(audioUrl)
+      currentAudioRef.current = audio
       audio.volume = settings.voiceVolume
 
       audio.onended = () => {
         URL.revokeObjectURL(audioUrl)
+        if (currentAudioRef.current === audio) currentAudioRef.current = null
         setSpeaking(false)
       }
 
       audio.onerror = () => {
         URL.revokeObjectURL(audioUrl)
+        if (currentAudioRef.current === audio) currentAudioRef.current = null
         setSpeaking(false)
       }
 
       await audio.play()
     } catch (error) {
       console.error('[Voice] Speech synthesis failed:', error)
-      setSpeaking(false)
 
       // Fallback to browser SpeechSynthesis
       if ('speechSynthesis' in window) {
@@ -188,16 +209,20 @@ export function useVoice(): UseVoiceReturn {
         utterance.onend = () => setSpeaking(false)
         utterance.onerror = () => setSpeaking(false)
         speechSynthesis.speak(utterance)
-      }
-    } finally {
-      if (!('speechSynthesis' in window && !('speechSynthesis' in window && speechSynthesis.speaking))) {
+      } else {
         setSpeaking(false)
       }
     }
   }, [settings, setSpeaking])
 
   const cancelSpeech = useCallback(() => {
-    speechSynthesis.cancel()
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause()
+      currentAudioRef.current = null
+    }
+    if ('speechSynthesis' in window) {
+      speechSynthesis.cancel()
+    }
     setSpeaking(false)
   }, [setSpeaking])
 

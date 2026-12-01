@@ -225,88 +225,90 @@ class TaskQueue:
         start_time = time.time()
         last_exception = None
 
-        for attempt in range(task.max_retries + 1):
-            try:
-                # Execute with timeout
-                if asyncio.iscoroutinefunction(task.coro):
-                    result = await asyncio.wait_for(
-                        task.coro(*task.args, **task.kwargs),
-                        timeout=task.timeout,
+        try:
+            for attempt in range(task.max_retries + 1):
+                try:
+                    # Execute with timeout
+                    if asyncio.iscoroutinefunction(task.coro):
+                        result = await asyncio.wait_for(
+                            task.coro(*task.args, **task.kwargs),
+                            timeout=task.timeout,
+                        )
+                    else:
+                        result = await asyncio.wait_for(
+                            asyncio.to_thread(task.coro, *task.args, **task.kwargs),
+                            timeout=task.timeout,
+                        )
+
+                    result_obj = TaskResult(
+                        task_id=task.task_id,
+                        success=True,
+                        result=result,
+                        execution_time=time.time() - start_time,
+                        retries=task.retries,
                     )
+
+                    self._completed[task.task_id] = result_obj
+                    self._stats["completed"] += 1
+
+                    # Trigger completion callbacks
+                    for cb in self._event_callbacks["completed"]:
+                        try:
+                            cb(task, result)
+                        except Exception:
+                            pass
+
+                    return
+
+                except asyncio.TimeoutError:
+                    last_exception = TimeoutError(f"Task timed out after {task.timeout}s")
+                    task.retries += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    last_exception = e
+                    task.retries += 1
+
+                if task.retries <= task.max_retries:
+                    # Exponential backoff
+                    wait_time = min(2 ** task.retries, 60)
+                    logger.warning(f"Task {task.task_id} failed (attempt {task.retries}), retrying in {wait_time}s: {last_exception}")
+                    await asyncio.sleep(wait_time)
+                    self._stats["retried"] += 1
+
+                    # Trigger retry callbacks
+                    for cb in self._event_callbacks["retried"]:
+                        try:
+                            cb(task, last_exception)
+                        except Exception:
+                            pass
                 else:
-                    result = await asyncio.wait_for(
-                        asyncio.to_thread(task.coro, *task.args, **task.kwargs),
-                        timeout=task.timeout,
-                    )
+                    break
 
-                execution_time = time.time() - start_time
-                result_obj = TaskResult(
-                    task_id=task.task_id,
-                    success=True,
-                    result=result,
-                    execution_time=time.time() - start_time,
-                    retries=task.retries,
-                )
+            # All retries exhausted
+            error_msg = str(last_exception) if last_exception else "Unknown error"
 
-                self._completed[task.task_id] = result_obj
-                self._stats["completed"] += 1
+            result_obj = TaskResult(
+                task_id=task.task_id,
+                success=False,
+                error=error_msg,
+                execution_time=time.time() - start_time,
+                retries=task.retries,
+            )
 
-                # Trigger completion callbacks
-                for cb in self._event_callbacks["completed"]:
-                    try:
-                        cb(task, result)
-                    except Exception:
-                        pass
+            self._completed[task.task_id] = result_obj
+            self._failed[task.task_id] = last_exception
+            self._stats["failed"] += 1
 
-                return
+            for cb in self._event_callbacks["failed"]:
+                try:
+                    cb(task, last_exception)
+                except Exception:
+                    pass
 
-            except asyncio.TimeoutError:
-                last_exception = TimeoutError(f"Task timed out after {task.timeout}s")
-                task.retries += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                last_exception = e
-                task.retries += 1
-
-            if task.retries <= task.max_retries:
-                # Exponential backoff
-                wait_time = min(2 ** task.retries, 60)
-                logger.warning(f"Task {task.task_id} failed (attempt {task.retries}), retrying in {wait_time}s: {last_exception}")
-                await asyncio.sleep(wait_time)
-                self._stats["retried"] += 1
-
-                # Trigger retry callbacks
-                for cb in self._event_callbacks["retried"]:
-                    try:
-                        cb(task, last_exception)
-                    except Exception:
-                        pass
-            else:
-                break
-
-        # All retries exhausted
-        execution_time = time.time() - start_time
-        error_msg = str(last_exception) if last_exception else "Unknown error"
-
-        result_obj = TaskResult(
-            task_id=task.task_id,
-            success=False,
-            error=error_msg,
-            execution_time=time.time() - start_time,
-            retries=task.retries,
-        )
-
-        self._failed[task.task_id] = last_exception
-        self._stats["failed"] += 1
-
-        for cb in self._event_callbacks["failed"]:
-            try:
-                cb(task, last_exception)
-            except Exception:
-                pass
-
-        logger.error(f"Task failed after {task.retries} retries: {task_id} - {last_exception}")
+            logger.error(f"Task failed after {task.retries} retries: {task_id} - {last_exception}")
+        finally:
+            self._running.pop(task_id, None)
 
     def on_event(self, event: str, callback: Callable) -> None:
         """Register event callback."""

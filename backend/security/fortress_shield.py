@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("jarvis.security.fortress_shield")
 
@@ -99,14 +99,12 @@ class ProcessBaseline:
 class FirewallManager:
     """Cross-platform firewall management."""
 
-    def __init__(self):
+    def __init__(self, enforce_os_blocking: bool = False):
+        self.enforce_os_blocking = enforce_os_blocking
         self._rules: dict[str, NetworkRule] = {}
         self._blocked_ips: set[str] = set()
         self._blocked_ports: set[int] = set()
         self._allowed_processes: set[str] = set()
-
-        # Default deny rules for known telemetry
-        self._init_default_rules()
 
     def _init_default_rules(self) -> None:
         """Initialize default blocking rules."""
@@ -175,7 +173,9 @@ class FirewallManager:
             return False
 
     def _add_to_hosts(self, domain: str) -> None:
-        """Add domain to hosts file."""
+        """Add domain to hosts file when OS enforcement is explicitly enabled."""
+        if not self.enforce_os_blocking:
+            return
         hosts_path = Path("/etc/hosts") if not IS_WINDOWS else Path(r"C:\Windows\System32\drivers\etc\hosts")
         try:
             entry = f"127.0.0.1 {domain} # JARVIS_BLOCKED\n"
@@ -189,6 +189,8 @@ class FirewallManager:
 
     def _apply_ip_block(self, ip: str) -> None:
         """Apply IP block at OS level."""
+        if not self.enforce_os_blocking:
+            return
         if IS_WINDOWS:
             subprocess.run([
                 "netsh", "advfirewall", "firewall", "add", "rule",
@@ -202,6 +204,8 @@ class FirewallManager:
 
     def _apply_ip_unblock(self, ip: str) -> None:
         """Remove IP block at OS level."""
+        if not self.enforce_os_blocking:
+            return
         if IS_WINDOWS:
             subprocess.run([
                 "netsh", "advfirewall", "firewall", "delete", "rule",
@@ -214,6 +218,8 @@ class FirewallManager:
 
     def _apply_port_block(self, port: int, protocol: str) -> None:
         """Apply port block at OS level."""
+        if not self.enforce_os_blocking:
+            return
         if IS_WINDOWS:
             subprocess.run([
                 "netsh", "advfirewall", "firewall", "add", "rule",
@@ -228,6 +234,8 @@ class FirewallManager:
     def allow_process(self, process_name: str) -> None:
         """Allow a process through firewall."""
         self._allowed_processes.add(process_name.lower())
+        if not self.enforce_os_blocking:
+            return
         if IS_WINDOWS:
             subprocess.run([
                 "netsh", "advfirewall", "firewall", "add", "rule",
@@ -253,6 +261,7 @@ class ProcessWatchdog:
 
     def __init__(self):
         self._baselines: dict[str, ProcessBaseline] = {}
+        self.auto_terminate = False
         self._monitoring = False
         self._monitor_task: asyncio.Task | None = None
         self._callbacks: list[Callable[[ThreatDetection], Awaitable[None]]] = []
@@ -309,6 +318,7 @@ class ProcessWatchdog:
 
                 # Check for crypto miners
                 if self._is_crypto_miner(info):
+                    action = "terminated" if self.auto_terminate else "alerted"
                     await self._emit_threat(ThreatDetection(
                         detection_id=f"miner_{info['pid']}_{int(time.time())}",
                         timestamp=time.time(),
@@ -317,14 +327,16 @@ class ProcessWatchdog:
                         process_name=info['name'],
                         pid=info['pid'],
                         details={"reason": "Known crypto miner process name", "cmdline": info.get('cmdline', [])},
-                        action_taken="terminated",
-                        blocked=True,
+                        action_taken=action,
+                        blocked=self.auto_terminate,
                     ))
-                    proc.kill()
+                    if self.auto_terminate:
+                        proc.kill()
                     continue
 
                 # Check for keyloggers
                 if self._is_keylogger(info):
+                    action = "terminated" if self.auto_terminate else "alerted"
                     await self._emit_threat(ThreatDetection(
                         detection_id=f"keylogger_{info['pid']}_{int(time.time())}",
                         timestamp=time.time(),
@@ -333,10 +345,11 @@ class ProcessWatchdog:
                         process_name=info['name'],
                         pid=info['pid'],
                         details={"reason": "Known keylogger signature", "path": info.get('exe', '')},
-                        action_taken="terminated",
-                        blocked=True,
+                        action_taken=action,
+                        blocked=self.auto_terminate,
                     ))
-                    proc.kill()
+                    if self.auto_terminate:
+                        proc.kill()
                     continue
 
                 # Check for suspicious behavior
@@ -393,11 +406,13 @@ class ProcessWatchdog:
         pid = info['pid']
 
         # Establish baseline if new
+        mem_info = info.get('memory_info')
+        mem_rss_mb = (getattr(mem_info, 'rss', mem_info or 0) / 1024 / 1024) if mem_info else 0.0
         if name not in self._baselines:
             self._baselines[name] = ProcessBaseline(
                 process_name=name,
                 typical_cpu_percent=info.get('cpu_percent', 0),
-                typical_memory_mb=info.get('memory_info', 0) / 1024 / 1024 if info.get('memory_info') else 0,
+                typical_memory_mb=mem_rss_mb,
                 typical_network_connections=len(info.get('connections', [])) if info.get('connections') else 0,
                 typical_file_handles=info.get('num_handles', 0),
             )
@@ -405,7 +420,7 @@ class ProcessWatchdog:
 
         baseline = self._baselines[name]
         current_cpu = info.get('cpu_percent', 0)
-        current_mem = info.get('memory_info', 0) / 1024 / 1024 if info.get('memory_info') else 0
+        current_mem = mem_rss_mb
 
         # Check for anomalies
         anomalies = []

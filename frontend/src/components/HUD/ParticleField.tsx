@@ -10,11 +10,10 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function ParticleField({ count = 500 }: { count?: number }) {
-  const { scene } = useThree()
-  const { hudMode } = useVegaStore()
-  const { settings } = useSettingsStore()
+  const { hudMode, hudVisible } = useVegaStore()
+  useSettingsStore()
 
-  const particleRef = useMemo(() => {
+  const particlePoints = useMemo(() => {
     const positions = new Float32Array(count * 3)
     const sizes = new Float32Array(count)
     const colors = new Float32Array(count * 3)
@@ -76,13 +75,13 @@ export function ParticleField({ count = 500 }: { count?: number }) {
   }, [count])
 
   useFrame((state, delta) => {
-    const particles = particleRef.current
+    const particles = particlePoints
     if (!particles || !hudVisible) return
 
-    const positions = particles.geometry.attributes.position.array
-    const velocities = particles.geometry.attributes.velocity.array
-    const alphas = particles.geometry.attributes.alpha.array
-    const time = state.clock.getElapsedTime()
+    const positions = particles.geometry.attributes.position.array as Float32Array
+    const velocities = particles.geometry.attributes.velocity.array as Float32Array
+    const alphas = particles.geometry.attributes.alpha.array as Float32Array
+    void state.clock.getElapsedTime()
 
     for (let i = 0; i < count; i++) {
       const i3 = i * 3
@@ -127,5 +126,5 @@ export function ParticleField({ count = 500 }: { count?: number }) {
 
   if (!hudVisible) return null
 
-  return <points ref={particleRef} />
+  return <primitive object={particlePoints} />
 }

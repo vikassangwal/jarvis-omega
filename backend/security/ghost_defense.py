@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("jarvis.security.ghost_defense")
 
@@ -417,11 +417,15 @@ class DataWiper:
                             f.write(pattern_chunk[:chunk])
                             written += chunk
 
+                    # Flush file handle while still open
+                    f.flush()
+                    os.fsync(f.fileno())
+
                 report.passes_completed = pass_num + 1
                 report.bytes_wiped = file_size
 
-                # Flush to disk
-                await asyncio.to_thread(os.sync)
+                if hasattr(os, "sync"):
+                    await asyncio.to_thread(os.sync)
 
             except Exception as e:
                 report.errors.append(f"Pass {pass_num + 1}: {e}")

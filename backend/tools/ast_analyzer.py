@@ -104,15 +104,15 @@ class ASTAnalyzer:
         try:
             tree = ast.parse(content)
         except SyntaxError as e:
-            return [{
-                "type": "error",
-                "name": "syntax_error",
-                "code": f"# Syntax error: {e}",
-                "language": "python",
-                "file_path": file_path,
-                "start_line": e.lineno or 0,
-                "end_line": e.lineno or 0,
-            }]
+            return [CodeElement(
+                type="error",
+                name="syntax_error",
+                code=f"# Syntax error: {e}",
+                language="python",
+                file_path=file_path,
+                start_line=e.lineno or 0,
+                end_line=e.lineno or 0,
+            )]
 
         # Extract module docstring
         module_docstring = ast.get_docstring(tree)

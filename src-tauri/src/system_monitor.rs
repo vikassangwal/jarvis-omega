@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use std::time::Duration;
 use tokio::time::interval;
-use sysinfo::System;
+use sysinfo::{Disks, Networks, System};
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 
@@ -180,6 +180,32 @@ impl SystemMonitor {
             .collect();
         top_processes.sort_by(|a, b| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal));
 
+        let disks = Disks::new_with_refreshed_list();
+        let (mut disk_total, mut disk_free) = (0u64, 0u64);
+        for disk in disks.list() {
+            disk_total = disk_total.saturating_add(disk.total_space());
+            disk_free = disk_free.saturating_add(disk.available_space());
+        }
+        let disk_used = disk_total.saturating_sub(disk_free);
+        let disk_percent = if disk_total > 0 {
+            (disk_used as f32 / disk_total as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        let networks = Networks::new_with_refreshed_list();
+        let (mut net_bytes_sent, mut net_bytes_recv, mut net_packets_sent, mut net_packets_recv, mut net_errors) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        for (_name, data) in networks.list() {
+            net_bytes_sent = net_bytes_sent.saturating_add(data.total_transmitted());
+            net_bytes_recv = net_bytes_recv.saturating_add(data.total_received());
+            net_packets_sent = net_packets_sent.saturating_add(data.total_packets_transmitted());
+            net_packets_recv = net_packets_recv.saturating_add(data.total_packets_received());
+            net_errors = net_errors
+                .saturating_add(data.total_errors_on_received())
+                .saturating_add(data.total_errors_on_transmitted());
+        }
+
         SystemMetrics {
             cpu_percent,
             cpu_per_core,
@@ -190,17 +216,17 @@ impl SystemMonitor {
             memory_used,
             memory_percent,
             swap_percent,
-            disk_total: 0,
-            disk_used: 0,
-            disk_free: 0,
-            disk_percent: 0.0,
+            disk_total,
+            disk_used,
+            disk_free,
+            disk_percent,
             disk_io_read_mb: 0.0,
             disk_io_write_mb: 0.0,
-            net_bytes_sent: 0,
-            net_bytes_recv: 0,
-            net_packets_sent: 0,
-            net_packets_recv: 0,
-            net_errors: 0,
+            net_bytes_sent,
+            net_bytes_recv,
+            net_packets_sent,
+            net_packets_recv,
+            net_errors,
             net_drop: 0,
             interfaces: HashMap::new(),
             battery_percent: None,

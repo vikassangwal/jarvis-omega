@@ -3,6 +3,8 @@ JARVIS OMEGA - GitHub Webhook Handler
 Handles GitHub webhook events for auto-sync and automation
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import hmac
@@ -10,7 +12,10 @@ import hashlib
 from typing import Optional, Any, Callable
 from dataclasses import dataclass
 from enum import Enum
-from aiohttp import web
+try:
+    from aiohttp import web
+except ImportError:
+    web = None  # type: ignore[assignment]
 
 from .auth import GitHubAuth, AuthType, create_auth_from_env
 from .client import GitHubAPIClient
@@ -131,7 +136,7 @@ class GitHubWebhookHandler:
     def verify_signature(self, payload: bytes, signature: str) -> bool:
         """Verify webhook signature"""
         if not self.secret:
-            return True  # No secret configured, skip verification
+            return False  # Fail closed when webhook secret is not configured
 
         expected = "sha256=" + hmac.new(
             self.secret.encode(),

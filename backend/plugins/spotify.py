@@ -16,7 +16,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from .plugin_loader import BasePlugin, PluginManifest, PluginToolMixin
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter

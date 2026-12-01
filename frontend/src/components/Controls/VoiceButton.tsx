@@ -20,9 +20,9 @@ export function VoiceButton({ size = 'md', onClick, showLabel = true }: VoiceBut
   )
   const { settings } = useSettingsStore()
 
-  const [isHovered, setIsHovered] = useState(false)
+  const [, setIsHovered] = useState(false)
   const [pulseScale, setPulseScale] = useState(1)
-  const pulseRef = useRef<number>()
+  const pulseRef = useRef<number | null>(null)
 
   // Pulse animation when listening
   useEffect(() => {
@@ -31,14 +31,14 @@ export function VoiceButton({ size = 'md', onClick, showLabel = true }: VoiceBut
         setPulseScale(prev => prev === 1 ? 1.1 : 1)
       }, 500)
     } else {
-      if (pulseRef.current) {
+      if (pulseRef.current !== null) {
         clearInterval(pulseRef.current)
         pulseRef.current = null
       }
       setPulseScale(1)
     }
     return () => {
-      if (pulseRef.current) clearInterval(pulseRef.current)
+      if (pulseRef.current !== null) clearInterval(pulseRef.current)
     }
   }, [isListening])
 

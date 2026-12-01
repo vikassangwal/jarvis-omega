@@ -54,7 +54,7 @@ class SandboxConfig:
     tmpfs: dict = field(default_factory=dict)  # path: size
     security_opt: list[str] = field(default_factory=list)
     capabilities: list[str] = field(default_factory=list)  # Linux capabilities to add
-    capabilities_drop: list[str] = field(default_factory=["ALL"])  # Capabilities to drop
+    capabilities_drop: list[str] = field(default_factory=lambda: ["ALL"])  # Capabilities to drop
 
 
 @dataclass

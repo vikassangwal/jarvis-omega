@@ -14,7 +14,13 @@ from pathlib import Path
 from PIL import Image
 import io
 
-from .models import Screenshot, Element, BrowserAction, BrowserActionType
+from .models import Screenshot
+try:
+    from ..browser.models import Element, BrowserAction, BrowserActionType
+except ImportError:
+    Element = Any  # type: ignore
+    BrowserAction = Any  # type: ignore
+    BrowserActionType = Any  # type: ignore
 
 
 @dataclass

@@ -253,8 +253,13 @@ class PluginManager:
         for tool_name in info.manifest.tools:
             tool_func = getattr(info.module, tool_name, None)
             if tool_func and callable(tool_func):
-                description = getattr(tool_func, "__doc__", f"Plugin tool: {tool_name}")
-                self.tool_registry.register(tool_name, tool_func, description)
+                description = getattr(tool_func, "__doc__", f"Plugin tool: {tool_name}") or f"Plugin tool: {tool_name}"
+                try:
+                    from tools.tool_registry import ToolMetadata
+                    meta = ToolMetadata(name=tool_name, description=description, category="plugin")
+                except Exception:
+                    meta = None
+                self.tool_registry.register(tool_name, tool_func, meta)
                 info.module.__registered_tools__ = getattr(info.module, "__registered_tools__", [])
                 info.module.__registered_tools__.append(tool_name)
 

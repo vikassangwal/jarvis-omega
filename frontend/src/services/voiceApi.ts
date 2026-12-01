@@ -229,11 +229,14 @@ class VoiceApiClient {
   // WEBSOCKET (Real-time Audio Streaming)
   // -------------------------------------------------------------------------
 
+  private manualDisconnect = false
+
   connectWebSocket(onMessage: (data: any) => void, onOpen?: () => void, onClose?: () => void): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.ws?.readyState === WebSocket.OPEN || this.ws?.readyState === WebSocket.CONNECTING) {
       return
     }
 
+    this.manualDisconnect = false
     this.ws = new WebSocket(`${this.wsUrl}/ws/voice`)
 
     this.ws.onopen = () => {
@@ -260,7 +263,9 @@ class VoiceApiClient {
     this.ws.onclose = () => {
       console.log('[VoiceAPI] WebSocket disconnected')
       onClose?.()
-      this.attemptReconnect(onMessage, onOpen, onClose)
+      if (!this.manualDisconnect) {
+        this.attemptReconnect(onMessage, onOpen, onClose)
+      }
     }
 
     this.ws.onerror = (error) => {
@@ -284,6 +289,7 @@ class VoiceApiClient {
   }
 
   disconnectWebSocket(): void {
+    this.manualDisconnect = true
     if (this.ws) {
       this.ws.close()
       this.ws = null
@@ -372,7 +378,12 @@ class VoiceApiClient {
       offset += chunk.length
     }
 
-    await this.playAudioBase64(btoa(String.fromCharCode(...allData)))
+    let binary = ''
+    const chunkSize = 0x8000
+    for (let i = 0; i < allData.length; i += chunkSize) {
+      binary += String.fromCharCode(...allData.subarray(i, i + chunkSize))
+    }
+    await this.playAudioBase64(btoa(binary))
   }
 
   // Cleanup

@@ -118,24 +118,31 @@ pub async fn execute_shell_command(command: String, args: Vec<String>) -> Result
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Disallowed URL scheme: {}", other)),
+    }
+    let validated_url = parsed.to_string();
+
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", &url])
+            .args(["/C", "start", "", &validated_url])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open")
-            .arg(&url)
+            .arg(&validated_url)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(&validated_url)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -459,10 +466,7 @@ pub async fn system_get_info() -> Result<HostSystemInfo, String> {
         arch: std::env::consts::ARCH.to_string(),
         hostname: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "localhost".to_string()),
         kernel: std::env::consts::OS.to_string(),
-        uptime: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        uptime: sysinfo::System::uptime(),
     })
 }
 
@@ -472,26 +476,26 @@ pub async fn system_get_info() -> Result<HostSystemInfo, String> {
 
 #[tauri::command]
 pub async fn file_read(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    tokio::fs::read_to_string(&path).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_write(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| e.to_string())
+    tokio::fs::write(&path, content).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_delete(path: String) -> Result<(), String> {
-    std::fs::remove_file(&path).map_err(|e| e.to_string())
+    tokio::fs::remove_file(&path).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_list(path: String) -> Result<Vec<FileEntry>, String> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    let mut dir = tokio::fs::read_dir(&path).await.map_err(|e| e.to_string())?;
+    while let Some(entry) = dir.next_entry().await.map_err(|e| e.to_string())? {
         let entry_path = entry.path();
-        let metadata = entry.metadata().map_err(|e| e.to_string())?;
+        let metadata = entry.metadata().await.map_err(|e| e.to_string())?;
         entries.push(FileEntry {
             name: entry.file_name().to_string_lossy().to_string(),
             path: entry_path.to_string_lossy().to_string(),

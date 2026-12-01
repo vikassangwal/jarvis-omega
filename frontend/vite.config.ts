@@ -43,11 +43,27 @@ export default defineConfig(({ mode }) => {
       minify: 'esbuild',
       rollupOptions: {
         output: {
-          manualChunks: {
-            vendor: ['react', 'react-dom', 'react-router-dom'],
-            three: ['three', '@react-three/fiber', '@react-three/drei'],
-            zustand: ['zustand'],
-            ui: ['lucide-react', 'framer-motion', 'recharts'],
+          manualChunks(id) {
+            if (id.includes('node_modules/three/')) {
+              return 'three';
+            }
+            if (
+              id.includes('node_modules/react/') ||
+              id.includes('node_modules/react-dom/') ||
+              id.includes('node_modules/react-router') ||
+              id.includes('node_modules/scheduler/') ||
+              id.includes('node_modules/@react-three/') ||
+              id.includes('node_modules/zustand/')
+            ) {
+              return 'react-vendor';
+            }
+            if (
+              id.includes('node_modules/lucide-react/') ||
+              id.includes('node_modules/framer-motion/') ||
+              id.includes('node_modules/recharts/')
+            ) {
+              return 'ui';
+            }
           },
         },
       },

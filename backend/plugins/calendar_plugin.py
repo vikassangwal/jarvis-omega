@@ -16,7 +16,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from .plugin_loader import BasePlugin, PluginManifest, PluginToolMixin
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -514,32 +517,42 @@ class CalDAVClient:
             logger.error(f"CalDAV init failed: {e}")
             return False
 
-    def get_calendars(self) -> list[dict]:
-        return [{"id": cal.url, "name": cal.name, "description": cal.description} for cal in self._calendars]
+    async def list_calendars(self) -> list[dict]:
+        return self.get_calendars()
 
-    def list_events(
+    def get_calendars(self) -> list[dict]:
+        return [{"id": str(cal.url), "name": cal.name, "description": getattr(cal, "description", "")} for cal in getattr(self, "_calendars", [])]
+
+    async def list_events(
         self,
         calendar_url: str,
         start: datetime.datetime,
         end: datetime.datetime,
+        max_results: int = 50,
+        query: str | None = None,
     ) -> list[CalendarEvent]:
         calendar = self._client.calendar(url=calendar_url)
         events = calendar.date_search(start, end)
         results = []
         for event in events:
             vevent = event.vobject_instance.vevent
+            summary = vevent.summary.value
+            if query and query.lower() not in summary.lower():
+                continue
             results.append(CalendarEvent(
                 id=vevent.uid.value,
-                summary=vevent.summary.value,
+                summary=summary,
                 description=getattr(vevent, "description", "").value if hasattr(vevent, "description") else "",
                 location=getattr(vevent, "location", "").value if hasattr(vevent, "location") else "",
                 start=vevent.dtstart.value if hasattr(vevent.dtstart.value, "tzinfo") else datetime.datetime.combine(vevent.dtstart.value, datetime.time.min),
                 end=vevent.dtend.value if hasattr(vevent.dtend.value, "tzinfo") else datetime.datetime.combine(vevent.dtend.value, datetime.time.min),
                 all_day=not hasattr(vevent.dtstart.value, "hour"),
             ))
+            if len(results) >= max_results:
+                break
         return results
 
-    def create_event(self, event: CalendarEvent, calendar_url: str) -> CalendarEvent | None:
+    async def create_event(self, event: CalendarEvent, calendar_url: str) -> CalendarEvent | None:
         calendar = self._client.calendar(url=calendar_url)
         new_event = calendar.add_event(
             dtstart=event.start,
@@ -548,7 +561,8 @@ class CalDAVClient:
             description=event.description,
             location=event.location,
         )
-        event.id = vevent.uid.value
+        if hasattr(new_event, "vobject_instance") and hasattr(new_event.vobject_instance, "vevent"):
+            event.id = new_event.vobject_instance.vevent.uid.value
         return event
 
 

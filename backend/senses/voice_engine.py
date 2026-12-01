@@ -61,7 +61,8 @@ class VoiceEngine:
                 voice=payload.get("voice"),
                 interrupt=payload.get("interrupt", True),
             )
-            encoded = base64.b64encode(audio_out).decode("ascii") if audio_out else ""
+            raw_audio = audio_out.to_bytes() if hasattr(audio_out, "to_bytes") else bytes(audio_out or b"")
+            encoded = base64.b64encode(raw_audio).decode("ascii") if raw_audio else ""
             return {"status": "ok", "audio_base64": encoded, "text": text}
 
         if not audio_b64:

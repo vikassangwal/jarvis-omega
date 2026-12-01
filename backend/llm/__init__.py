@@ -3,7 +3,7 @@ JARVIS OMEGA - LLM Client Package
 Provides unified interface for multiple LLM providers (Ollama, OpenAI, Anthropic)
 """
 
-from .base import LLMClient, LLMConfig, Message, CompletionResponse
+from .base import LLMClient, LLMConfig, Message, MessageRole, CompletionResponse
 from .ollama_client import OllamaClient
 from .openai_client import OpenAIClient
 from .anthropic_client import AnthropicClient
@@ -14,6 +14,7 @@ __all__ = [
     "LLMClient",
     "LLMConfig",
     "Message",
+    "MessageRole",
     "CompletionResponse",
     "OllamaClient",
     "OpenAIClient",

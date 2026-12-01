@@ -3,8 +3,12 @@ JARVIS OMEGA - Browser Tools Registration
 ToolRegistry integration for browser automation
 """
 
-from typing import Any, Optional
-from playwright.async_api import Page
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
+else:
+    from .client import Page
 
 from .client import PlaywrightBrowserClient
 from .models import (
@@ -337,7 +341,16 @@ def register_browser_tools(tool_registry):
         ("browser_get_session", browser_get_session, "Get current browser session"),
     ]
 
+    try:
+        from ..tools.tool_registry import ToolMetadata
+    except ImportError:
+        from tools.tool_registry import ToolMetadata
+
     for name, func, description in tools:
-        tool_registry.register(name, func, description)
+        tool_registry.register(
+            name,
+            func,
+            ToolMetadata(name=name, description=description, category="browser"),
+        )
 
     return tools

@@ -93,10 +93,11 @@ class TestRunner:
         """Run pytest and parse results"""
         cmd = [sys.executable, "-m", "pytest"]
 
+        report_path = Path(tempfile.gettempdir()) / f"pytest_report_{os.getpid()}.json"
         if args:
             cmd.extend(args)
         else:
-            cmd.extend(["-v", "--tb=short", "--json-report", "--json-report-file=/tmp/pytest_report.json"])
+            cmd.extend(["-v", "--tb=short", "--json-report", f"--json-report-file={report_path}"])
 
         if path:
             cmd.append(path)
@@ -130,7 +131,6 @@ class TestRunner:
         error_output = stderr.decode("utf-8", errors="replace")
 
         # Try to parse JSON report
-        report_path = Path("/tmp/pytest_report.json")
         test_cases = []
         passed = failed = skipped = errors = 0
 
@@ -232,10 +232,11 @@ class TestRunner:
         """Run jest and parse results"""
         cmd = ["npx", "jest"]
 
+        report_path = Path(tempfile.gettempdir()) / f"jest_report_{os.getpid()}.json"
         if args:
             cmd.extend(args)
         else:
-            cmd.extend(["--json", "--outputFile=/tmp/jest_report.json"])
+            cmd.extend(["--json", f"--outputFile={report_path}"])
 
         if path:
             cmd.append(path)
@@ -263,7 +264,6 @@ class TestRunner:
         error_output = stderr.decode("utf-8", errors="replace")
 
         # Parse JSON report
-        report_path = Path("/tmp/jest_report.json")
         test_cases = []
         passed = failed = skipped = errors = 0
 

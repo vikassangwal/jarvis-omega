@@ -251,15 +251,16 @@ class ConnectionManager:
                 room.discard(client_id)
 
     async def send_personal_message(self, client_id: str, message: dict) -> bool:
+        websocket = None
         async with self._lock:
             websocket = self.active_connections.get(client_id)
-            if websocket:
-                try:
-                    await websocket.send_json(message)
-                    return True
-                except Exception as e:
-                    logger.error(f"Failed to send personal message to {client_id}: {e}")
-                    await self.disconnect(client_id, code=1011, reason=f"Send failed: {e}")
+        if websocket:
+            try:
+                await websocket.send_json(message)
+                return True
+            except Exception as e:
+                logger.error(f"Failed to send personal message to {client_id}: {e}")
+                await self.disconnect(client_id, code=1011, reason=f"Send failed: {e}")
         return False
 
     async def broadcast(self, message: dict, room: str | None = None, exclude: str | None = None) -> int:
@@ -273,14 +274,22 @@ class ConnectionManager:
             if exclude:
                 targets.discard(exclude)
 
-            for client_id in list(targets):
-                websocket = self.active_connections.get(client_id)
-                if websocket:
-                    try:
-                        await websocket.send_json(message)
-                        sent += 1
-                    except Exception:
-                        await self.disconnect(client_id, code=1011, reason="Broadcast failed")
+            snapshot = [
+                (client_id, self.active_connections.get(client_id))
+                for client_id in list(targets)
+            ]
+
+        failed_clients: list[str] = []
+        for client_id, websocket in snapshot:
+            if websocket:
+                try:
+                    await websocket.send_json(message)
+                    sent += 1
+                except Exception:
+                    failed_clients.append(client_id)
+
+        for client_id in failed_clients:
+            await self.disconnect(client_id, code=1011, reason="Broadcast failed")
 
         return sent
 
@@ -697,7 +706,7 @@ async def proactive_monitor() -> None:
             metrics = {
                 "cpu_percent": psutil.cpu_percent(interval=1),
                 "memory_percent": psutil.virtual_memory().percent,
-                "disk_percent": psutil.disk_usage("/").percent,
+                "disk_percent": psutil.disk_usage(os.path.abspath(os.sep)).percent,
                 "battery_percent": psutil.sensors_battery().percent if psutil.sensors_battery() else None,
                 "timestamp": time.time(),
             }
@@ -759,9 +768,9 @@ app = FastAPI(
     title="JARVIS OMEGA",
     description="Advanced Autonomous AI Assistant - 1000x JARVIS",
     version="1.0.0",
-    docs_url="/docs" if not get_settings().debug else None,
-    redoc_url="/redoc" if not get_settings().debug else None,
-    openapi_url="/openapi.json" if not get_settings().debug else None,
+    docs_url="/docs" if get_settings().debug else None,
+    redoc_url="/redoc" if get_settings().debug else None,
+    openapi_url="/openapi.json" if get_settings().debug else None,
     lifespan=lifespan,
 )
 
@@ -804,6 +813,7 @@ async def health_check() -> dict[str, Any]:
     }
 
     # Check database
+    engine = None
     try:
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy import text
@@ -814,6 +824,9 @@ async def health_check() -> dict[str, Any]:
     except Exception as e:
         checks["components"]["database"] = f"unhealthy: {e}"
         checks["status"] = "degraded"
+    finally:
+        if engine is not None:
+            await engine.dispose()
 
     # Check Redis
     try:
@@ -926,7 +939,7 @@ async def get_status() -> dict[str, Any]:
     return {
         "name": "JARVIS OMEGA",
         "version": "1.0.0",
-        "environment": "production",
+        "environment": get_settings().environment,
         "uptime_seconds": round(app_state.uptime, 2),
         "features": {
             "voice": True,
@@ -941,6 +954,25 @@ async def get_status() -> dict[str, Any]:
     }
 
 
+def _require_http_auth(request: Request) -> Optional[JSONResponse]:
+    """Enforce Bearer JWT or API key when require_auth is enabled."""
+    cfg = get_settings()
+    if not cfg.require_auth:
+        return None
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
+    api_key = request.headers.get("x-api-key", "")
+    if cfg.api_key and api_key == cfg.api_key:
+        return None
+    claims = get_auth_manager().verify_token(token) if token else None
+    if not claims:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"error": "Authentication required"},
+        )
+    return None
+
+
 @app.post("/api/v1/auth/token", tags=["Auth"])
 async def issue_auth_token(request: Request) -> dict[str, Any]:
     """Issue a JWT token for HTTP and WebSocket authentication."""
@@ -948,11 +980,12 @@ async def issue_auth_token(request: Request) -> dict[str, Any]:
     subject = str(body.get("user_id") or body.get("username") or "jarvis_user")
     role = str(body.get("role", "user"))
     cfg = get_settings()
-    if cfg.api_key and body.get("api_key") != cfg.api_key and cfg.require_auth:
-        return JSONResponse(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"error": "Invalid API key"},
-        )
+    if cfg.require_auth:
+        if not cfg.api_key or body.get("api_key") != cfg.api_key:
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"error": "Invalid API key"},
+            )
     token = get_auth_manager().issue_token(subject=subject, role=role)
     return {"access_token": token, "token_type": "bearer", "subject": subject, "role": role}
 
@@ -982,6 +1015,8 @@ async def list_agents() -> dict[str, Any]:
 @app.post("/api/v1/agents/{agent_name}/execute", tags=["Agents"])
 async def execute_agent(agent_name: str, request: Request) -> dict[str, Any]:
     """Execute a task on a specific agent."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
     if agent_name not in get_settings().agents:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1011,6 +1046,8 @@ async def execute_agent(agent_name: str, request: Request) -> dict[str, Any]:
 @app.post("/api/v1/chat", tags=["Chat"])
 async def chat(request: Request) -> dict[str, Any]:
     """Main chat endpoint - routes to orchestrator."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
     body = await request.json()
     message = body.get("message")
     context = body.get("context", {})
@@ -1039,8 +1076,10 @@ async def chat(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/memory/search", tags=["Memory"])
-async def search_memory(q: str, limit: int = 10, tier: str | None = None) -> dict[str, Any]:
+async def search_memory(request: Request, q: str, limit: int = 10, tier: str | None = None) -> dict[str, Any]:
     """Search memory across tiers."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
     if not app_state.memory_manager:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1054,6 +1093,8 @@ async def search_memory(q: str, limit: int = 10, tier: str | None = None) -> dic
 @app.post("/api/v1/memory/ingest", tags=["Memory"])
 async def ingest_memory(request: Request) -> dict[str, Any]:
     """Ingest content into memory."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
     if not app_state.memory_manager:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1087,6 +1128,8 @@ async def list_tools() -> dict[str, Any]:
 @app.post("/api/v1/tools/execute", tags=["Tools"])
 async def execute_tool(request: Request) -> dict[str, Any]:
     """Execute a tool by name."""
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
     from tools.tool_registry import get_tool_registry
     registry = app_state.tool_registry or get_tool_registry()
 

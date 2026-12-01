@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import platform
 import psutil
 import time
@@ -350,7 +351,7 @@ class MonitoringDaemon:
         memory_percent = mem.percent
 
         # Disk
-        disk = psutil.disk_usage('/')
+        disk = psutil.disk_usage(os.path.abspath(os.sep))
         disk_percent = disk.percent
 
         # Network

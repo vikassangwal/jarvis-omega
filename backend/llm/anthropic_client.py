@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
-from .base import LLMClient, LLMConfig, Message, CompletionResponse
+from .base import LLMClient, LLMConfig, Message, MessageRole, CompletionResponse
 from .models import ModelRegistry, get_model_registry, ModelCapability
 
 

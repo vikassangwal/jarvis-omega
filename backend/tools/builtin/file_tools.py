@@ -230,12 +230,12 @@ async def file_search(params: dict) -> dict:
                 except Exception:
                     continue
 
-                matches.append({
-                    "path": str(f.relative_to(_workspace.workspace_root)),
-                })
+            matches.append({
+                "path": str(f.relative_to(_workspace.workspace_root)),
+            })
 
-                if len(matches) >= max_results:
-                    break
+            if len(matches) >= max_results:
+                break
 
         return {"success": True, "matches": matches, "count": len(matches)}
     except Exception as e:
@@ -352,14 +352,23 @@ async def file_extract(params: dict) -> dict:
     _workspace.ensure_parent(output)
 
     try:
+        output_root = output.resolve()
         if format == "zip" or (not format and archive.suffix == ".zip"):
             import zipfile
             with zipfile.ZipFile(archive, "r") as zf:
-                zf.extractall(output)
+                for member in zf.infolist():
+                    dest = (output_root / member.filename).resolve()
+                    if not dest.is_relative_to(output_root):
+                        return {"success": False, "error": f"Unsafe archive path: {member.filename}"}
+                zf.extractall(output_root)
         elif format in ["tar.gz", "tgz"] or (not format and archive.suffix in [".tar.gz", ".tgz"]):
             import tarfile
             with tarfile.open(archive, "r:gz") as tf:
-                tf.extractall(output)
+                for member in tf.getmembers():
+                    dest = (output_root / member.name).resolve()
+                    if not dest.is_relative_to(output_root) or member.issym() or member.islnk():
+                        return {"success": False, "error": f"Unsafe archive member: {member.name}"}
+                tf.extractall(output_root)
         else:
             return {"success": False, "error": f"Unsupported format: {format}"}
 

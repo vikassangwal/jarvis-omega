@@ -3,15 +3,30 @@ JARVIS OMEGA - Hot Reload Manager
 File watching and graceful plugin reloading without restart
 """
 
+from __future__ import annotations
+
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Optional, Callable, Awaitable
+from typing import TYPE_CHECKING, Any, Optional, Callable, Awaitable
 from dataclasses import dataclass, field
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileModifiedEvent, FileCreatedEvent, FileDeletedEvent
 
-from .plugin_manager import PluginManager, PluginInfo
+if TYPE_CHECKING:
+    from .plugin_manager import PluginManager, PluginInfo
+try:
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler, FileModifiedEvent, FileCreatedEvent, FileDeletedEvent
+    WATCHDOG_AVAILABLE = True
+except ImportError:
+    WATCHDOG_AVAILABLE = False
+    Observer = None
+    FileModifiedEvent = Any
+    FileCreatedEvent = Any
+    FileDeletedEvent = Any
+
+    class FileSystemEventHandler:
+        pass
+
 from .manifest import PluginManifest
 
 
@@ -29,9 +44,10 @@ class ReloadEvent:
 class PluginFileHandler(FileSystemEventHandler):
     """File system event handler for plugin directories"""
 
-    def __init__(self, hot_reload_manager: "HotReloadManager"):
+    def __init__(self, hot_reload_manager: "HotReloadManager", loop: Optional[asyncio.AbstractEventLoop] = None):
         self.manager = hot_reload_manager
-        self._debounce_timers: dict[str, asyncio.Task] = {}
+        self._loop = loop
+        self._debounce_timers: dict[str, asyncio.TimerHandle] = {}
 
     def on_modified(self, event: FileModifiedEvent):
         if not event.is_directory:
@@ -46,17 +62,23 @@ class PluginFileHandler(FileSystemEventHandler):
             self._schedule_reload(event.src_path, "deleted")
 
     def _schedule_reload(self, file_path: str, event_type: str):
-        """Debounce reload events"""
-        # Cancel existing timer for this file
-        if file_path in self._debounce_timers:
-            self._debounce_timers[file_path].cancel()
+        """Debounce reload events safely from the watchdog thread."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
 
-        # Create new timer
-        async def delayed_reload():
-            await asyncio.sleep(0.5)  # Debounce delay
-            await self.manager._handle_file_change(file_path, event_type)
+        def enqueue_debounce():
+            if file_path in self._debounce_timers:
+                self._debounce_timers[file_path].cancel()
 
-        self._debounce_timers[file_path] = asyncio.create_task(delayed_reload())
+            async def delayed_reload():
+                await self.manager._handle_file_change(file_path, event_type)
+
+            self._debounce_timers[file_path] = loop.call_later(
+                0.5, lambda: asyncio.ensure_future(delayed_reload(), loop=loop)
+            )
+
+        loop.call_soon_threadsafe(enqueue_debounce)
 
 
 class HotReloadManager:
@@ -76,11 +98,11 @@ class HotReloadManager:
 
     async def start(self):
         """Start file watching"""
-        if self._running:
+        if self._running or not WATCHDOG_AVAILABLE:
             return
 
         self._observer = Observer()
-        self._handler = PluginFileHandler(self)
+        self._handler = PluginFileHandler(self, loop=asyncio.get_running_loop())
         self._running = True
 
         # Watch all plugin directories

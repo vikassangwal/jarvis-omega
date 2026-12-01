@@ -5,11 +5,10 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function AvatarCore() {
-  const { scene, camera } = useThree()
-  const { hudMode } = useVegaStore()
-  const { settings } = useSettingsStore()
+  const { hudMode, hudVisible } = useVegaStore()
+  useSettingsStore()
 
-  const avatarRef = useMemo(() => {
+  const avatarGroup = useMemo(() => {
     const group = new THREE.Group()
 
     // Core orb
@@ -101,8 +100,8 @@ export function AvatarCore() {
 
   // Animation
   useFrame((state, delta) => {
-    const group = avatarRef.current
-    if (!group) return
+    const group = avatarGroup
+    if (!group || !hudVisible) return
 
     const time = state.clock.getElapsedTime()
     const { core, ring, particles, orb } = group.userData
@@ -128,7 +127,6 @@ export function AvatarCore() {
       particles.rotation.x += delta * 0.01
 
       const positions = particles.geometry.attributes.position.array
-      const time = state.clock.getElapsedTime()
       for (let i = 0; i < particles.geometry.attributes.position.count; i++) {
         const i3 = i * 3
         positions[i3 + 1] += Math.sin(time * 2 + i) * 0.001
@@ -140,30 +138,25 @@ export function AvatarCore() {
     if (orb) {
       orb.rotation.y += delta * 0.05
       orb.rotation.x += delta * 0.02
-    }
 
-    // State-based color changes
-    const { hudMode } = useVegaStore()
-    if (orb) {
-      const colors = {
+      const modeColors: Record<string, number> = {
         idle: 0x00d4ff,
         listening: 0x00ff88,
         processing: 0xffaa00,
         speaking: 0xff3366,
         interrupted: 0xff0044,
+        full: 0x00d4ff,
+        compact: 0x00ff88,
+        minimal: 0x0099cc,
       }
-      const targetColor = colors[hudMode] || colors.idle
+      const targetColor = modeColors[hudMode] || modeColors.idle
       orb.material.color.lerp(new THREE.Color(targetColor), 0.05)
     }
   })
 
   if (!hudVisible) return null
 
-  return (
-    <group ref={avatarRef}>
-      <AvatarCore />
-    </group>
-  )
+  return <primitive object={avatarGroup} />
 }
 
 // HUD Camera rig for orthographic overlay

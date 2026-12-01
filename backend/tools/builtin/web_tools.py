@@ -152,7 +152,7 @@ class WebTools:
                 DuckDuckGoSearch(self._session),
             ]
 
-            brave_key = get_settings().get("brave_api_key") if hasattr(get_settings(), 'brave_api_key') else None
+            brave_key = getattr(get_settings(), "brave_api_key", None)
             if brave_key:
                 self._search_providers.append(BraveSearch(self._session, brave_key))
 

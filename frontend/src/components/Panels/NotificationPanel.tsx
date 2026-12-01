@@ -134,7 +134,7 @@ export function NotificationPanel() {
         <div className="flex items-center gap-2">
           <select
             value={filter}
-            onChange={(e) => setFilter(e.target.value)}
+            onChange={(e) => setFilter(e.target.value as 'all' | 'unread' | 'unacknowledged')}
             className="input-primary text-xs py-1 px-2 rounded-lg"
           >
             <option value="all">All</option>
@@ -143,7 +143,7 @@ export function NotificationPanel() {
           </select>
           <select
             value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value)}
+            onChange={(e) => setGroupBy(e.target.value as 'none' | 'type' | 'source' | 'time')}
             className="input-primary text-xs py-1 px-2 rounded-lg"
           >
             <option value="time">Group by Time</option>
@@ -153,14 +153,14 @@ export function NotificationPanel() {
           </select>
           <div className="flex items-center gap-1">
             <button
-              onClick={() => { /* markAllAsRead() */ }}
+              onClick={() => markAllAsRead()}
               className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
               title="Mark all as read"
             >
               <Check className="w-4 h-4" />
             </button>
             <button
-              onClick={() => { /* clearAll() */ }}
+              onClick={() => clearAll()}
               className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-red text-vega-red/60 transition-colors"
               title="Clear all"
             >
@@ -280,17 +280,20 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
   const isUnacknowledged = !notification.acknowledged
 
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onToggle}
-      className={`group relative w-full transition-all duration-200 ${
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle() } }}
+      className={`group relative w-full text-left cursor-pointer transition-all duration-200 ${
         notification.read ? 'opacity-70' : 'opacity-100'
       } ${isExpanded ? 'bg-vega-accent/5' : 'hover:bg-vega-panel/30'} rounded-xl border border-vega-border/50 p-3`}
     >
       {/* Main Content */}
       <div className="flex gap-3">
         {/* Icon & Type Badge */}
-        <div className="flex-shrink-0">
-          <div className={`relative p-2 rounded-lg ${config.bg}`}>
+        <div className="relative flex-shrink-0">
+          <div className={`p-2 rounded-lg ${config.bg}`}>
             <config.icon className={`w-5 h-5 ${config.color}`} />
           </div>
           {notification.acknowledged && (
@@ -421,7 +424,7 @@ function NotificationItem({ notification, isExpanded, onToggle, onRead, onAcknow
           </div>
         </div>
       </div>
-    </button>
+    </div>
   )
 }
 

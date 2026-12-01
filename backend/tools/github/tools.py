@@ -473,7 +473,13 @@ def register_github_tools(tool_registry):
         ("github_sync_fork", github_sync_fork, "Sync fork with upstream"),
     ]
 
+    from tools.tool_registry import ToolMetadata
+
     for name, func, description in tools:
-        tool_registry.register(name, func, description)
+        tool_registry.register(
+            name,
+            func,
+            ToolMetadata(name=name, description=description, category="github"),
+        )
 
     return tools

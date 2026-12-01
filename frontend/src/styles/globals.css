@@ -33,6 +33,10 @@
   --color-text-secondary: #a0a0b0;
   --color-text-muted: #606070;
 
+  --z-popover: 40;
+  --z-modal: 50;
+  --z-tooltip: 60;
+
   /* Spacing */
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -318,14 +322,14 @@ pre code {
 .input-primary:focus {
   outline: none;
   border-color: var(--vega-accent);
-  box-shadow: 0 0 0 3px var(--vega-accent/20);
+  box-shadow: 0 0 0 3px rgba(0, 212, 255, 0.2);
 }
 
 .input-primary::placeholder {
   color: var(--color-text-muted);
 }
 
-.input-primary::disabled {
+.input-primary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -743,7 +747,7 @@ select.input-primary {
 }
 
 .dropdown-item:hover {
-  background: var(--vega-accent/10);
+  background: rgba(0, 212, 255, 0.1);
   color: var(--vega-accent);
 }
 

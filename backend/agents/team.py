@@ -26,9 +26,14 @@ from .supervisor import (
     PlannerAgent,
     create_standard_agents,
 )
-from ..core.graph_state import GraphState, get_state_store
-from ..core.human_in_loop import get_human_in_loop, InterruptType
-from ..llm import get_llm_client, LLMConfig, Message, MessageRole
+try:
+    from ..core.graph_state import GraphState, get_state_store
+    from ..core.human_in_loop import get_human_in_loop, InterruptType
+    from ..llm import get_llm_client, LLMConfig, Message, MessageRole
+except ImportError:
+    from core.graph_state import GraphState, get_state_store
+    from core.human_in_loop import get_human_in_loop, InterruptType
+    from llm import get_llm_client, LLMConfig, Message, MessageRole
 
 
 class TeamRole(str, Enum):
@@ -342,6 +347,7 @@ class AgentTeam:
     async def _execute_swarm(self, goal: str) -> Any:
         """Swarm: all agents work on same task iteratively"""
         current_output = None
+        previous_swarm_output = None
 
         for iteration in range(self.config.max_retries):
             if not self._running:
@@ -361,6 +367,7 @@ class AgentTeam:
                 member_results[role.value] = result
 
             # Combine results
+            previous_swarm_output = current_output
             current_output = await self._combine_results(member_results)
 
             self._task_history.append({
@@ -371,8 +378,8 @@ class AgentTeam:
 
             await self._state.checkpoint(f"swarm_iteration_{iteration}")
 
-            # Check convergence (simplified)
-            if iteration > 0 and current_output == self._task_history[-2]["combined"]:
+            # Check convergence against previous swarm iteration (not _execute_member history entry)
+            if iteration > 0 and current_output == previous_swarm_output:
                 break
 
         return current_output

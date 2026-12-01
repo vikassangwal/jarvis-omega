@@ -4,7 +4,13 @@ Secure code execution using Docker containers
 """
 
 import asyncio
-import docker
+import base64
+try:
+    import docker
+    HAS_DOCKER = True
+except ImportError:
+    docker = None  # type: ignore
+    HAS_DOCKER = False
 import os
 import tempfile
 import uuid
@@ -29,14 +35,16 @@ class DockerSandboxClient(SandboxClient):
 
     def __init__(self, config: SandboxConfig):
         super().__init__(config)
-        self._client: Optional[docker.DockerClient] = None
-        self._sessions: dict[str, docker.models.containers.Container] = {}
+        self._client: Optional[Any] = None
+        self._sessions: dict[str, Any] = {}
         self._security_policy = SecurityPolicy()
         self._network_policy = NetworkPolicy()
         self._filesystem_policy = FilesystemPolicy()
 
-    async def _get_client(self) -> docker.DockerClient:
+    async def _get_client(self) -> Any:
         """Get or create Docker client"""
+        if not HAS_DOCKER or docker is None:
+            raise RuntimeError("docker package is not installed")
         if self._client is None:
             # Run in thread pool since docker-py is synchronous
             loop = asyncio.get_event_loop()
@@ -83,10 +91,15 @@ class DockerSandboxClient(SandboxClient):
             main_file = tmpdir_path / lang_config["filename"]
             main_file.write_text(code)
 
-            # Write additional files
+            # Write additional files safely within tmpdir_path
             if files:
+                base_dir = tmpdir_path.resolve()
                 for filepath, content in files.items():
-                    file_path = tmpdir_path / filepath
+                    file_path = (base_dir / filepath.lstrip("/\\")).resolve()
+                    try:
+                        file_path.relative_to(base_dir)
+                    except ValueError:
+                        raise ValueError(f"Unsafe file path outside sandbox: {filepath}")
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     file_path.write_text(content)
 
@@ -168,10 +181,15 @@ class DockerSandboxClient(SandboxClient):
             main_file = tmpdir_path / lang_config["filename"]
             main_file.write_text(code)
 
-            # Write additional files
+            # Write additional files safely within tmpdir_path
             if files:
+                base_dir = tmpdir_path.resolve()
                 for filepath, content in files.items():
-                    file_path = tmpdir_path / filepath
+                    file_path = (base_dir / filepath.lstrip("/\\")).resolve()
+                    try:
+                        file_path.relative_to(base_dir)
+                    except ValueError:
+                        raise ValueError(f"Unsafe file path outside sandbox: {filepath}")
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     file_path.write_text(content)
 
@@ -262,18 +280,8 @@ class DockerSandboxClient(SandboxClient):
                     memory_used = 0
                     cpu_used = 0.0
 
-                # Collect artifacts (files created in working dir)
-                artifacts = []
-                try:
-                    # List files in working dir
-                    exec_result = await asyncio.get_event_loop().run_in_executor(
-                        None,
-                        lambda: container.exec_run(f"ls -la {cfg.working_dir}"),
-                    )
-                    if exec_result.exit_code == 0:
-                        artifacts = exec_result.output.decode("utf-8").splitlines()
-                except Exception:
-                    pass
+                # Collect artifacts (files created in working dir before container cleanup)
+                artifacts = [p.name for p in tmpdir_path.iterdir()]
 
                 # Cleanup
                 await asyncio.get_event_loop().run_in_executor(None, container.remove, True)
@@ -409,13 +417,12 @@ class DockerSandboxClient(SandboxClient):
         lang_config = self._get_language_config(language)
 
         try:
-            # Write code to a temp file in container
+            # Write code safely via base64 to prevent heredoc injection
             filename = f"/tmp/exec_{uuid.uuid4().hex[:8]}{lang_config['file_extension']}"
-
-            # Use exec_run to write file and execute
-            write_cmd = f"cat > {filename} << 'EOF'\n{code}\nEOF"
+            encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+            write_cmd = ["sh", "-c", f"printf '%s' '{encoded}' | base64 -d > {filename}"]
             exec_result = await asyncio.get_event_loop().run_in_executor(
-                None, container.exec_run, write_cmd, {"workdir": "/tmp"}
+                None, lambda: container.exec_run(write_cmd, workdir="/tmp")
             )
 
             if exec_result.exit_code != 0:
@@ -428,8 +435,11 @@ class DockerSandboxClient(SandboxClient):
 
             # Execute the file
             exec_cmd = lang_config["command"] + [filename]
-            exec_result = await asyncio.get_event_loop().run_in_executor(
-                None, container.exec_run, exec_cmd, {"workdir": "/tmp", "timeout": 30}
+            exec_result = await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(
+                    None, lambda: container.exec_run(exec_cmd, workdir="/tmp")
+                ),
+                timeout=30,
             )
 
             stdout = exec_result.output.decode("utf-8", errors="replace") if exec_result.output else ""

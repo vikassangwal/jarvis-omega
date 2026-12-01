@@ -7,9 +7,9 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 import {
-  Search, X, Zap, Terminal, Code, FileText, Image, Video, Settings, HelpCircle,
+  Search, X, Code, FileText, Image, Video, Settings, HelpCircle,
   Sparkles, Globe, Mic, MicOff, Volume2, VolumeX, Palette, Monitor, RotateCcw,
-  Moon, Power, FolderOpen, Save, FilePlus, Play, GitBranch, Clock, Bookmark,
+  Moon, Power, Lock, FolderOpen, Save, FilePlus, Play, GitBranch, Clock, Bookmark,
   MessageSquare, FileSearch, PlusSquare, ListTodo, Calendar, Pause, SkipForward,
   SkipBack, Sun, BookOpen, Info,
 } from 'lucide-react'
@@ -27,14 +27,25 @@ interface Command {
 }
 
 export function CommandPalette() {
-  const { isOpen, openPalette, closePalette } = useVegaStore(
-    (state) => ({ isOpen: state.isCommandPaletteOpen, openPalette: state.openCommandPalette, closePalette: state.closeCommandPalette })
+  const { isOpen, closePalette, setPanelOpen, setListening, setTheme, theme, hudVisible, setHUDVisible, clearMessages } = useVegaStore(
+    (state) => ({
+      isOpen: state.isCommandPaletteOpen,
+      closePalette: state.closeCommandPalette,
+      setPanelOpen: state.setPanelOpen,
+      setListening: state.setListening,
+      setTheme: state.setTheme,
+      theme: state.theme,
+      hudVisible: state.hudVisible,
+      setHUDVisible: state.setHUDVisible,
+      clearMessages: state.clearMessages,
+    })
   )
-  const { settings } = useSettingsStore()
+  const { updateSettings } = useSettingsStore()
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [searchHistory, setSearchHistory] = useState<string[]>([])
   const inputRef = useRef<HTMLInputElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
   // Command definitions
@@ -92,9 +103,12 @@ export function CommandPalette() {
     { id: 'media.prev', title: 'Previous Track', description: 'Go to previous', category: 'Media', keywords: ['previous', 'back'], icon: SkipBack, shortcut: 'Ctrl+Left', action: () => { /* previous */ }, tags: ['media', 'control'] },
     { id: 'media.volume', title: 'Volume Control', description: 'Adjust volume', category: 'Media', keywords: ['volume', 'sound', 'audio'], icon: Volume2, shortcut: 'Ctrl+Shift+V', action: () => { /* volume panel */ }, tags: ['media', 'volume'] },
 
-    // Settings
-    { id: 'settings.open', title: 'Settings', description: 'Open settings', category: 'Settings', keywords: ['settings', 'preferences', 'config'], icon: Settings, shortcut: 'Ctrl+Comma', action: () => { /* open settings */ }, tags: ['settings', 'preferences'] },
-    { id: 'settings.theme', title: 'Toggle Theme', description: 'Toggle dark/light theme', category: 'Settings', keywords: ['theme', 'dark mode', 'light mode'], icon: Sun, shortcut: 'Ctrl+Shift+T', action: () => { /* toggle theme */ }, tags: ['settings', 'theme'] },
+    // Settings & UI
+    { id: 'settings.open', title: 'Settings', description: 'Open settings', category: 'Settings', keywords: ['settings', 'preferences', 'config'], icon: Settings, shortcut: 'Ctrl+Comma', action: () => { setPanelOpen('settings', true) }, tags: ['settings', 'preferences'] },
+    { id: 'settings.theme', title: 'Toggle Theme', description: 'Toggle dark/light theme', category: 'Settings', keywords: ['theme', 'dark mode', 'light mode'], icon: Sun, shortcut: 'Ctrl+Shift+T', action: () => { const next = theme === 'dark' ? 'light' : 'dark'; setTheme(next); updateSettings({ theme: next }) }, tags: ['settings', 'theme'] },
+    { id: 'hud.toggle', title: 'Toggle 3D HUD', description: 'Show or hide 3D holographic HUD', category: 'View', keywords: ['hud', '3d', 'canvas', 'toggle'], icon: Monitor, action: () => { setHUDVisible(!hudVisible) }, tags: ['hud', 'view'] },
+    { id: 'chat.clear', title: 'Clear Chat History', description: 'Clear all messages in chat panel', category: 'AI', keywords: ['clear', 'chat', 'reset'], icon: MessageSquare, action: () => { clearMessages() }, tags: ['ai', 'chat'] },
+    { id: 'voice.listen.toggle', title: 'Toggle Voice Listening', description: 'Start or stop voice input', category: 'Voice', keywords: ['voice', 'mic', 'listen'], icon: Mic, action: () => { setListening(true) }, tags: ['voice', 'input'] },
 
     // Help
     { id: 'help.shortcuts', title: 'Keyboard Shortcuts', description: 'Show all keyboard shortcuts', category: 'Help', keywords: ['shortcuts', 'hotkeys', 'keys'], icon: HelpCircle, shortcut: 'Ctrl+/', action: () => { /* show shortcuts */ }, tags: ['help', 'shortcuts'] },
@@ -107,8 +121,9 @@ export function CommandPalette() {
 
   const filteredCommands = useMemo(() => {
     if (!query.trim()) {
-      // Show recent/history when empty
-      return allCommands.filter(cmd => searchHistory.includes(cmd.id)).slice(0, 8)
+      const recent = allCommands.filter(cmd => searchHistory.includes(cmd.id))
+      const rest = allCommands.filter(cmd => !searchHistory.includes(cmd.id))
+      return [...recent, ...rest].slice(0, 20)
     }
 
     const queryLower = query.toLowerCase()
@@ -121,22 +136,25 @@ export function CommandPalette() {
       .filter(cmd => cmd.matchScore > 0)
       .sort((a, b) => b.matchScore - a.matchScore)
       .slice(0, 20)
-  }, [query, searchHistory])
+  }, [allCommands, query, searchHistory])
+
+  function escapeRegExp(str: string): string {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
 
   function calculateMatchScore(query: string, text: string): number {
     if (!query) return 0
     const queryWords = query.split(' ').filter(Boolean)
     let score = 0
     for (const word of queryWords) {
-      if (text.includes(word)) {
-        // Exact word match
-        if (new RegExp(`\\b${word}\\b`, 'i').test(text)) score += 10
-        // Partial match
-        else if (text.includes(word)) score += 5
-        // Prefix match
-        else if (text.startsWith(word)) score += 3
-        // Fuzzy match
-        else if (similarity(word, text) > 0.6) score += 1
+      if (text.startsWith(word)) {
+        score += 12
+      } else if (new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(text)) {
+        score += 10
+      } else if (text.includes(word)) {
+        score += 5
+      } else if (similarity(word, text) > 0.6) {
+        score += 1
       }
     }
     return score
@@ -164,11 +182,21 @@ export function CommandPalette() {
     return matrix[b.length][a.length]
   }
 
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+  const executeCommand = useCallback((command: Command) => {
+    try {
+      command.action()
+      setSearchHistory(prev => [command.id, ...prev.filter(id => id !== command.id)].slice(0, 50))
+      closePalette()
+    } catch (error) {
+      console.error('Command execution failed:', error)
+    }
+  }, [closePalette])
+
+  const handleKeyDown = useCallback((e: React.KeyboardEvent | KeyboardEvent) => {
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault()
-        setSelectedIndex(i => Math.min(i + 1, filteredCommands.length - 1))
+        setSelectedIndex(i => Math.min(i + 1, Math.max(0, filteredCommands.length - 1)))
         break
       case 'ArrowUp':
         e.preventDefault()
@@ -187,25 +215,13 @@ export function CommandPalette() {
         e.preventDefault()
         if (filteredCommands[selectedIndex]) {
           const cmd = filteredCommands[selectedIndex]
-          if (cmd.shortcut) {
-            navigator.clipboard.writeText(cmd.shortcut)
-            // show toast "Copied!"
+          if (cmd.shortcut && navigator.clipboard) {
+            navigator.clipboard.writeText(cmd.shortcut).catch(() => {})
           }
         }
         break
     }
-  }, [filteredCommands, closePalette])
-
-  const executeCommand = useCallback((command: Command) => {
-    try {
-      command.action()
-      // Add to history
-      setSearchHistory(prev => [command.id, ...prev.filter(id => id !== command.id)].slice(0, 50))
-      closePalette()
-    } catch (error) {
-      console.error('Command execution failed:', error)
-    }
-  }, [closePalette])
+  }, [filteredCommands, selectedIndex, executeCommand, closePalette])
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setQuery(e.target.value)
@@ -227,25 +243,26 @@ export function CommandPalette() {
   // Close on outside click
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (listRef.current && !listRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         closePalette()
       }
     }
+    const handleDocKeyDown = (e: KeyboardEvent) => handleKeyDown(e)
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside)
-      document.addEventListener('keydown', handleKeyDown)
+      document.addEventListener('keydown', handleDocKeyDown)
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside)
-      document.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('keydown', handleDocKeyDown)
     }
-  }, [isOpen, closePalette])
+  }, [isOpen, closePalette, handleKeyDown])
 
   if (!isOpen) return null
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-16 pointer-events-none" role="dialog" aria-modal="true" aria-label="Command Palette">
-      <div className="pointer-events-auto w-full max-w-2xl animate-slide-down">
+      <div ref={containerRef} className="pointer-events-auto w-full max-w-2xl animate-slide-down">
         {/* Input */}
         <div className="bg-vega-panel/95 backdrop-blur-xl rounded-2xl border border-vega-border/50 shadow-2xl shadow-vega-accent/10 overflow-hidden">
           <div className="flex items-center gap-3 px-4 py-3 border-b border-vega-border/50">
@@ -266,7 +283,6 @@ export function CommandPalette() {
               type="text"
               value={query}
               onChange={handleInputChange}
-              onKeyDown={handleKeyDown}
               placeholder="Type a command or search..."
               className="w-full pl-10 pr-10 py-3 bg-vega-bg/50 backdrop-blur-sm border-none focus:outline-none focus:ring-2 focus:ring-vega-accent/50 text-white placeholder-vega-accent/40 text-base"
               autoComplete="off"

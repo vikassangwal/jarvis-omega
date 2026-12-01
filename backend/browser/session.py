@@ -7,9 +7,16 @@ import asyncio
 import json
 import os
 import pickle
+import re
 import uuid
 from datetime import datetime
 from typing import Optional, Any
+
+try:
+    from playwright.async_api import BrowserContext
+except ImportError:
+    BrowserContext = Any  # type: ignore
+
 from pathlib import Path
 from dataclasses import asdict
 
@@ -117,7 +124,7 @@ class BrowserSessionManager:
             session.last_activity = datetime.now()
 
             # Save to file
-            session_file = self.sessions_dir / f"{session_id}.json"
+            session_file = self._safe_session_path(session_id)
             with open(session_file, "w") as f:
                 json.dump(session.to_dict(), f, indent=2)
 
@@ -128,7 +135,7 @@ class BrowserSessionManager:
 
     async def _restore_session(self, client: PlaywrightBrowserClient, session_id: str):
         """Restore session state from disk"""
-        session_file = self.sessions_dir / f"{session_id}.json"
+        session_file = self._safe_session_path(session_id)
         if not session_file.exists():
             return
 
@@ -140,20 +147,26 @@ class BrowserSessionManager:
             if data.get("cookies"):
                 await client.context.add_cookies(data["cookies"])
 
-            # Restore local storage
-            if data.get("local_storage"):
-                for key, value in data["local_storage"].items():
-                    await client.page.evaluate(f"localStorage.setItem('{key}', '{json.dumps(value)}')")
-
-            # Restore session storage
-            if data.get("session_storage"):
-                for key, value in data["session_storage"].items():
-                    await client.page.evaluate(f"sessionStorage.setItem('{key}', '{json.dumps(value)}')")
-
-            # Navigate to last URL if not about:blank
+            # Navigate to last URL first so origin matches storage
             last_url = data.get("url", "about:blank")
             if last_url != "about:blank":
                 await client.page.goto(last_url, wait_until="domcontentloaded")
+
+            # Restore local storage safely via argument passing
+            if data.get("local_storage") and client.page.url != "about:blank":
+                for key, value in data["local_storage"].items():
+                    await client.page.evaluate(
+                        "([k, v]) => localStorage.setItem(k, v)",
+                        [str(key), json.dumps(value)],
+                    )
+
+            # Restore session storage safely via argument passing
+            if data.get("session_storage") and client.page.url != "about:blank":
+                for key, value in data["session_storage"].items():
+                    await client.page.evaluate(
+                        "([k, v]) => sessionStorage.setItem(k, v)",
+                        [str(key), json.dumps(value)],
+                    )
 
         except Exception as e:
             print(f"Failed to restore session {session_id}: {e}")
@@ -179,7 +192,7 @@ class BrowserSessionManager:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete saved session file"""
-        session_file = self.sessions_dir / f"{session_id}.json"
+        session_file = self._safe_session_path(session_id)
         if session_file.exists():
             session_file.unlink()
             return True
@@ -211,9 +224,9 @@ class BrowserSessionManager:
     async def create_context(self, session_id: Optional[str] = None) -> BrowserContext:
         """Create a new isolated context within a session"""
         client = await self.get_session(session_id)
-        if not client:
+        if not client or not getattr(client, "_browser", None):
             raise ValueError(f"Session not found: {session_id or self._active_session_id}")
-        return await client.context.new_context()
+        return await client._browser.new_context()
 
     @property
     def active_session_id(self) -> Optional[str]:
@@ -303,7 +316,3 @@ async def browser_session_save(session_id: Optional[str] = None) -> bool:
     if session_id:
         return await manager.save_session(session_id)
     return False
-
-
-# Import for type hints
-from playwright.async_api import BrowserContext

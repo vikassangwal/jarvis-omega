@@ -17,10 +17,15 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 from datetime import datetime
 
-import cv2
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+    HAS_CV2 = False
 import numpy as np
 import requests
 from PIL import Image
@@ -409,37 +414,38 @@ class AdvancedVisionEngine:
     async def analyze_frame(self, frame: np.ndarray) -> VisionResult:
         """Analyze a single frame with all active vision modes."""
         start_time = time.time()
+        default_mode = next(iter(self.active_modes), VisionMode.OBJECT_DETECTION)
         result = VisionResult(
             timestamp=datetime.now(),
-            mode=self.active_modes.pop() if self.active_modes else VisionMode.OBJECT_DETECTION
+            mode=default_mode,
         )
 
         try:
             # Run all active vision modes in parallel
-            tasks = []
+            scheduled: list[tuple[VisionMode, Any]] = []
 
             if VisionMode.OBJECT_DETECTION in self.active_modes:
-                tasks.append(self._detect_objects(frame))
+                scheduled.append((VisionMode.OBJECT_DETECTION, self._detect_objects(frame)))
             if VisionMode.FACE_RECOGNITION in self.active_modes:
-                tasks.append(self._recognize_faces(frame))
+                scheduled.append((VisionMode.FACE_RECOGNITION, self._recognize_faces(frame)))
             if VisionMode.GESTURE_RECOGNITION in self.active_modes:
-                tasks.append(self._recognize_gestures(frame))
-            if VisionMode.OBJECT_DETECTION in self.active_modes:
-                tasks.append(self._detect_objects(frame))
+                scheduled.append((VisionMode.GESTURE_RECOGNITION, self._recognize_gestures(frame)))
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            mode_results = await asyncio.gather(
+                *(coro for _, coro in scheduled),
+                return_exceptions=True,
+            )
 
             # Process results
-            for i, result in enumerate(tasks):
-                mode = list(self.active_modes)[i] if i < len(self.active_modes) else VisionMode.OBJECT_DETECTION
-                if isinstance(result, Exception):
-                    print(f"Error in {mode}: {result}")
+            for (mode, _), mode_res in zip(scheduled, mode_results):
+                if isinstance(mode_res, Exception):
+                    print(f"Error in {mode}: {mode_res}")
                 elif mode == VisionMode.OBJECT_DETECTION:
-                    result.objects = result
+                    result.objects = mode_res
                 elif mode == VisionMode.FACE_RECOGNITION:
-                    result.faces = result
+                    result.faces = mode_res
                 elif mode == VisionMode.GESTURE_RECOGNITION:
-                    result.gestures = result
+                    result.gestures = mode_res
 
         except Exception as e:
             print(f"Vision analysis failed: {e}")

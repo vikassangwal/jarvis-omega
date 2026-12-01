@@ -19,9 +19,8 @@ interface StatusRingData {
 }
 
 export function StatusRings() {
-  const { scene } = useThree()
-  const { agents, systemMetrics } = useVegaStore()
-  const { settings } = useSettingsStore()
+  const { systemMetrics, hudVisible } = useVegaStore()
+  useSettingsStore()
 
   const ringData = useMemo((): StatusRingData[] => [
     {
@@ -74,7 +73,7 @@ export function StatusRings() {
     },
   ], [])
 
-  const ringsRef = useMemo(() => {
+  const ringsGroup = useMemo(() => {
     const group = new THREE.Group()
     group.name = 'status-rings'
 
@@ -151,8 +150,8 @@ export function StatusRings() {
   }, [])
 
   // Update ring progress based on system metrics
-  useFrame((state, delta) => {
-    if (!ringsRef.current || !hudVisible) return
+  useFrame(() => {
+    if (!ringsGroup || !hudVisible) return
 
     const metrics = systemMetrics
 
@@ -179,14 +178,17 @@ export function StatusRings() {
           break
       }
 
-      const ring = ringsRef.current.children[index]
+      const ring = ringsGroup.children[index]
       if (ring) {
-        const progressRing = ring.getObjectByName(`progress-ring-${ringData[index].label}`)
-        const valueSprite = ring.getObjectByName(`value-sprite-${ringData[index].label}`)
+        const rounded = Math.round(value)
+        if (ring.userData.lastRounded === rounded) return
+        ring.userData.lastRounded = rounded
+
+        const progressRing = ring.getObjectByName(`progress-ring-${ringData[index].label}`) as THREE.Mesh | undefined
+        const valueSprite = ring.getObjectByName(`value-sprite-${ringData[index].label}`) as THREE.Sprite | undefined
 
         if (progressRing) {
-          // Animate progress
-          const targetAngle = (ringData[index].value / ringData[index].max) * Math.PI * 2
+          const targetAngle = (Math.max(0, Math.min(100, value)) / ringData[index].max) * Math.PI * 2
           progressRing.geometry.dispose()
           progressRing.geometry = new THREE.RingGeometry(
             ringData[index].radius - 0.05,
@@ -198,8 +200,9 @@ export function StatusRings() {
           )
         }
 
-        if (valueSprite && valueSprite.material.map) {
-          // Update value text
+        if (valueSprite && valueSprite.material) {
+          const mat = valueSprite.material as THREE.SpriteMaterial
+          mat.map?.dispose()
           const canvas = document.createElement('canvas')
           canvas.width = 128
           canvas.height = 64
@@ -207,12 +210,12 @@ export function StatusRings() {
           ctx.fillStyle = '#00d4ff'
           ctx.font = 'bold 24px Orbitron, monospace'
           ctx.textAlign = 'center'
-          ctx.fillText(`${Math.round(value)}%`, 64, 40)
+          ctx.fillText(`${rounded}%`, 64, 40)
 
           const texture = new THREE.CanvasTexture(canvas)
           texture.needsUpdate = true
-          valueSprite.material.map = texture
-          valueSprite.material.needsUpdate = true
+          mat.map = texture
+          mat.needsUpdate = true
         }
       }
     })
@@ -220,7 +223,7 @@ export function StatusRings() {
 
   if (!hudVisible) return null
 
-  return <group ref={ringsRef} />
+  return <primitive object={ringsGroup} />
 }
 
 function createLabelTexture(text: string): THREE.Texture {

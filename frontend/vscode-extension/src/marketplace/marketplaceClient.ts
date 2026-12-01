@@ -4,7 +4,6 @@
  */
 
 import * as vscode from 'vscode';
-import { PluginManifest } from '../plugins/manifest';
 
 export interface MarketplacePlugin {
     name: string;

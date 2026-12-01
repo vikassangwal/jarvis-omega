@@ -143,6 +143,9 @@ class HumanInLoop:
         except asyncio.TimeoutError:
             interrupt.status = InterruptStatus.TIMEOUT
             interrupt.resolved_at = time.time()
+            self._response_handlers.pop(interrupt.id, None)
+            if thread_id and interrupt.id in self._pending_by_thread[thread_id]:
+                self._pending_by_thread[thread_id].remove(interrupt.id)
             return interrupt.default
 
     def respond(self, interrupt_id: str, response: Any) -> bool:
@@ -159,7 +162,7 @@ class HumanInLoop:
         interrupt.resolved_at = time.time()
 
         # Resolve future
-        future = self._response_handlers.get(interrupt_id)
+        future = self._response_handlers.pop(interrupt_id, None)
         if future and not future.done():
             future.set_result(response)
 
@@ -168,7 +171,6 @@ class HumanInLoop:
         if thread_id and interrupt_id in self._pending_by_thread[thread_id]:
             self._pending_by_thread[thread_id].remove(interrupt_id)
 
-        del self._response_handlers[interrupt_id]
         return True
 
     def reject(self, interrupt_id: str, reason: str = "") -> bool:
@@ -181,7 +183,7 @@ class HumanInLoop:
         interrupt.response = {"rejected": True, "reason": reason}
         interrupt.resolved_at = time.time()
 
-        future = self._response_handlers.get(interrupt_id)
+        future = self._response_handlers.pop(interrupt_id, None)
         if future and not future.done():
             future.set_exception(ValueError(f"Rejected: {reason}"))
 
@@ -189,7 +191,6 @@ class HumanInLoop:
         if thread_id and interrupt_id in self._pending_by_thread[thread_id]:
             self._pending_by_thread[thread_id].remove(interrupt_id)
 
-        del self._response_handlers[interrupt_id]
         return True
 
     def modify(self, interrupt_id: str, modified_response: Any) -> bool:
@@ -202,9 +203,13 @@ class HumanInLoop:
         interrupt.response = modified_response
         interrupt.resolved_at = time.time()
 
-        future = self._response_handlers.get(interrupt_id)
+        future = self._response_handlers.pop(interrupt_id, None)
         if future and not future.done():
             future.set_result(modified_response)
+
+        thread_id = interrupt.context.get("thread_id")
+        if thread_id and interrupt_id in self._pending_by_thread[thread_id]:
+            self._pending_by_thread[thread_id].remove(interrupt_id)
 
         return True
 

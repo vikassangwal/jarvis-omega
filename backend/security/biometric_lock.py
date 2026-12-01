@@ -17,7 +17,9 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import secrets
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -28,6 +30,11 @@ from typing import Any, Optional
 import numpy as np
 
 logger = logging.getLogger("jarvis.security.biometric_lock")
+
+SYSTEM = platform.system().lower()
+IS_WINDOWS = SYSTEM == "windows"
+IS_MACOS = SYSTEM == "darwin"
+IS_LINUX = SYSTEM == "linux"
 
 
 # =============================================================================
@@ -803,10 +810,9 @@ class BiometricLock:
         # Determine overall result
         avg_confidence = total_confidence / max(1, passed_factors)
 
-        # Require at least 2 factors for success
-        if passed_factors >= 2:
-            overall_result = VerificationResult.SUCCESS
-        elif passed_factors == 1 and avg_confidence > 0.9:
+        # Require at least 2 factors when multiple factors are requested (prevent single-factor PIN/device bypass)
+        min_required = min(2, len(required_factors)) if len(required_factors) > 1 else 1
+        if passed_factors >= min_required and passed_factors > 0:
             overall_result = VerificationResult.SUCCESS
         else:
             overall_result = VerificationResult.FAILED

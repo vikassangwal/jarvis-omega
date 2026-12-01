@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
+import { useShallow } from 'zustand/react/shallow'
 
 export interface AgentStatus {
   name: string
@@ -11,11 +12,11 @@ export interface AgentStatus {
 
 export interface VisionDetection {
   id: string
-  type: 'object' | 'face' | 'gesture' | 'text' | 'screen'
+  type: 'object' | 'face' | 'gesture' | 'hand' | 'pose' | 'text' | 'screen' | 'screen_ui'
   label: string
   confidence: number
   bbox: { x: number; y: number; width: number; height: number }
-  metadata?: Record<string, unknown>
+  metadata?: Record<string, any>
   source: 'webcam' | 'screen'
   timestamp: number
 }
@@ -312,12 +313,15 @@ export const useVegaStore = create<VEGAState>()(
     setHUDMode: (mode) => set({ hudMode: mode }),
 
     // Agents
-    updateAgentStatus: (name, status) => set((state) => ({
-      agents: {
-        ...state.agents,
-        [name]: { ...state.agents[name], ...status, lastUpdate: Date.now() }
+    updateAgentStatus: (name, status) => set((state) => {
+      const existing = state.agents[name] || { name, status: 'offline' as const, lastUpdate: 0 }
+      return {
+        agents: {
+          ...state.agents,
+          [name]: { ...existing, ...status, name, lastUpdate: Date.now() },
+        },
       }
-    })),
+    }),
 
     setActiveAgent: (name) => set({ activeAgent: name }),
 
@@ -372,24 +376,34 @@ export const useVegaStore = create<VEGAState>()(
       unreadCount: state.unreadCount + 1
     })),
 
-    markNotificationRead: (id) => set((state) => ({
-      notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n),
-      unreadCount: Math.max(0, state.unreadCount - 1)
-    })),
+    markNotificationRead: (id) => set((state) => {
+      const next = state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
+      return {
+        notifications: next,
+        unreadCount: next.filter(n => !n.read).length,
+      }
+    }),
 
-    markAsRead: (id) => set((state) => ({
-      notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n),
-      unreadCount: Math.max(0, state.unreadCount - 1)
-    })),
+    markAsRead: (id) => set((state) => {
+      const next = state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
+      return {
+        notifications: next,
+        unreadCount: next.filter(n => !n.read).length,
+      }
+    }),
 
     markAllAsRead: () => set((state) => ({
       notifications: state.notifications.map(n => ({ ...n, read: true })),
       unreadCount: 0,
     })),
 
-    acknowledgeNotification: (id) => set((state) => ({
-      notifications: state.notifications.map(n => n.id === id ? { ...n, acknowledged: true, read: true } : n),
-    })),
+    acknowledgeNotification: (id) => set((state) => {
+      const next = state.notifications.map(n => n.id === id ? { ...n, acknowledged: true, read: true } : n)
+      return {
+        notifications: next,
+        unreadCount: next.filter(n => !n.read).length,
+      }
+    }),
 
     dismissNotification: (id) => set((state) => ({
       notifications: state.notifications.filter(n => n.id !== id),
@@ -443,13 +457,13 @@ export const useMessages = () => useVegaStore(s => s.messages)
 export const useTasks = () => useVegaStore(s => s.tasks)
 export const useNotifications = () => useVegaStore(s => s.notifications)
 export const useUnreadCount = () => useVegaStore(s => s.unreadCount)
-export const useVoiceState = () => useVegaStore(s => ({
+export const useVoiceState = () => useVegaStore(useShallow(s => ({
   isListening: s.isListening,
   isSpeaking: s.isSpeaking,
   volume: s.voiceVolume
-}))
+})))
 export const usePanelState = () => useVegaStore(s => s.panelOpen)
-export const useHUDState = () => useVegaStore(s => ({
+export const useHUDState = () => useVegaStore(useShallow(s => ({
   visible: s.hudVisible,
   mode: s.hudMode
-}))
+})))

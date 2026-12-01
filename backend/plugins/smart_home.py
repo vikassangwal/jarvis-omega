@@ -13,7 +13,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore[assignment]
 
 from .plugin_loader import BasePlugin, PluginManifest, PluginToolMixin
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
@@ -393,8 +396,9 @@ class SmartHomePlugin(BasePlugin, PluginToolMixin):
 
         # Helper to wrap async client methods
         def make_tool(method_name: str, description: str, params: list):
+            target_name = method_name.removeprefix("ha_")
             async def tool_func(params_dict: dict) -> dict:
-                method = getattr(self.client, method_name)
+                method = getattr(self.client, method_name, None) or getattr(self.client, target_name)
                 return await method(**params_dict)
             return tool_func
 

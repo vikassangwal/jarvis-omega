@@ -342,22 +342,29 @@ class PluginLoader:
 # BUILT-IN PLUGIN REGISTRY
 # =============================================================================
 
-# Import built-in plugins
-from .spotify import SpotifyPlugin
-from .smart_home import SmartHomePlugin
-from .email_plugin import EmailPlugin
-from .calendar_plugin import CalendarPlugin
-from .notion_plugin import NotionPlugin
-from .obsidian_plugin import ObsidianPlugin
+# Lazy built-in plugin registry to avoid circular imports with sibling plugin modules
+BUILTIN_PLUGINS: dict[str, type[BasePlugin]] = {}
 
-BUILTIN_PLUGINS: dict[str, type[BasePlugin]] = {
-    "spotify": SpotifyPlugin,
-    "smart_home": SmartHomePlugin,
-    "email": EmailPlugin,
-    "calendar": CalendarPlugin,
-    "notion": NotionPlugin,
-    "obsidian": ObsidianPlugin,
-}
+
+def _load_builtin_plugins() -> dict[str, type[BasePlugin]]:
+    """Populate BUILTIN_PLUGINS on first use so importing individual plugins never hits cycles."""
+    if not BUILTIN_PLUGINS:
+        from .spotify import SpotifyPlugin
+        from .smart_home import SmartHomePlugin
+        from .email_plugin import EmailPlugin
+        from .calendar_plugin import CalendarPlugin
+        from .notion_plugin import NotionPlugin
+        from .obsidian_plugin import ObsidianPlugin
+
+        BUILTIN_PLUGINS.update({
+            "spotify": SpotifyPlugin,
+            "smart_home": SmartHomePlugin,
+            "email": EmailPlugin,
+            "calendar": CalendarPlugin,
+            "notion": NotionPlugin,
+            "obsidian": ObsidianPlugin,
+        })
+    return BUILTIN_PLUGINS
 
 
 # =============================================================================

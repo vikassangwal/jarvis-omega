@@ -11,10 +11,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Callable
 
-from ..tools.test_runner import TestRunner, TestResult, get_test_runner
-from ..tools.error_analyzer import ErrorAnalyzer, ErrorAnalysis, FixSuggestion, get_error_analyzer
-from ..sandbox import get_sandbox, SandboxConfig, Language
-from ..llm import get_llm_client, LLMConfig, Message, MessageRole
+try:
+    from ..tools.test_runner import TestRunner, TestResult, get_test_runner
+    from ..tools.error_analyzer import ErrorAnalyzer, ErrorAnalysis, FixSuggestion, get_error_analyzer
+    from ..sandbox import get_sandbox, SandboxConfig
+    from ..sandbox.models import Language
+    from ..llm import get_llm_client, LLMConfig, Message, MessageRole
+except ImportError:
+    from tools.test_runner import TestRunner, TestResult, get_test_runner
+    from tools.error_analyzer import ErrorAnalyzer, ErrorAnalysis, FixSuggestion, get_error_analyzer
+    from sandbox import get_sandbox, SandboxConfig
+    from sandbox.models import Language
+    from llm import get_llm_client, LLMConfig, Message, MessageRole
 
 
 @dataclass

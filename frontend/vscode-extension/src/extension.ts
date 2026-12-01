@@ -74,7 +74,7 @@ export interface Checkpoint {
     };
 }
 
-class JarvisExtension {
+export class JarvisExtension {
     private context: vscode.ExtensionContext;
     private config: JarvisConfig;
     private ws: WebSocket | null = null;
@@ -88,15 +88,21 @@ class JarvisExtension {
     private toolsProvider: ToolsViewProvider;
     private memoryProvider: MemoryViewProvider;
     private checkpointsProvider: CheckpointsViewProvider;
-    private terminalProvider: TerminalViewProvider;
+    public terminalProvider: TerminalViewProvider;
     private marketplaceProvider: MarketplaceViewProvider;
 
     // Managers
-    private diffProvider: DiffProvider;
+    public diffProvider: DiffProvider;
     private checkpointManager: CheckpointManager;
     private settingsManager: SettingsManager;
     private telemetryManager: TelemetryManager;
     private voiceManager: VoiceManager;
+
+    // Status bar & timers
+    private statusBarItem: vscode.StatusBarItem;
+    private usageBarItem: vscode.StatusBarItem;
+    private intervals: NodeJS.Timeout[] = [];
+    private reconnectTimer: NodeJS.Timeout | null = null;
 
     // State
     private agents: Map<string, AgentStatus> = new Map();
@@ -126,8 +132,14 @@ class JarvisExtension {
         this.telemetryManager = new TelemetryManager(context, this);
         this.voiceManager = new VoiceManager(context, this);
 
+        // Initialize status bar items once
+        this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+        this.usageBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
+        this.context.subscriptions.push(this.statusBarItem, this.usageBarItem);
+
         // Register views
         this.registerViews();
+        vscode.commands.executeCommand('setContext', 'jarvis-omega.active', true);
 
         // Register commands
         this.registerCommands();
@@ -147,7 +159,7 @@ class JarvisExtension {
         console.log('JARVIS OMEGA extension activated');
     }
 
-    private loadConfig(): JarvisConfig {
+    public loadConfig(): JarvisConfig {
         const config = vscode.workspace.getConfiguration('jarvis-omega');
         return {
             backendUrl: config.get('backendUrl', 'http://localhost:8080'),
@@ -178,6 +190,11 @@ class JarvisExtension {
             vscode.window.registerTreeDataProvider('jarvis-omega.memory', this.memoryProvider),
             vscode.window.registerTreeDataProvider('jarvis-omega.checkpoints', this.checkpointsProvider),
             vscode.window.registerTreeDataProvider('jarvis-omega.terminal', this.terminalProvider)
+        );
+
+        // Register webview providers
+        this.context.subscriptions.push(
+            vscode.window.registerWebviewViewProvider(MarketplaceViewProvider.viewType, this.marketplaceProvider)
         );
 
         // Register diff provider
@@ -362,7 +379,7 @@ class JarvisExtension {
         }
     }
 
-    private send(type: string, data: any): void {
+    public send(type: string, data: any): void {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type, data, id: uuidv4() }));
         }
@@ -509,26 +526,26 @@ class JarvisExtension {
 
     private onFileChange(data: any): void {
         // Handle file changes from backend
-        this.checkpointManager.maybeCreateCheckpoint(data.file);
+        if (data?.file) {
+            this.checkpointManager.maybeCreateCheckpoint({ fileName: String(data.file) } as vscode.TextDocument);
+        }
     }
 
     // UI helpers
 
     private updateStatusBar(status: 'connected' | 'disconnected' | 'running' | 'error'): void {
-        const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-        statusBar.text = `$(sync~spin) JARVIS: ${status}`;
-        statusBar.tooltip = 'JARVIS OMEGA Status';
-        statusBar.show();
-        this.context.subscriptions.push(statusBar);
+        this.statusBarItem.text = `$(sync~spin) JARVIS: ${status}`;
+        this.statusBarItem.tooltip = 'JARVIS OMEGA Status';
+        this.statusBarItem.show();
     }
 
     private updateStatusBarUsage(): void {
         if (this.config.showTokenUsage) {
-            const usageBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
-            usageBar.text = `$(pulse) ${this.formatTokens(this.tokenUsage.total)} tokens • $${this.tokenUsage.cost.toFixed(4)}`;
-            usageBar.tooltip = 'Token Usage';
-            usageBar.show();
-            this.context.subscriptions.push(usageBar);
+            this.usageBarItem.text = `$(pulse) ${this.formatTokens(this.tokenUsage.total)} tokens • $${this.tokenUsage.cost.toFixed(4)}`;
+            this.usageBarItem.tooltip = 'Token Usage';
+            this.usageBarItem.show();
+        } else {
+            this.usageBarItem.hide();
         }
     }
 
@@ -614,21 +631,59 @@ class JarvisExtension {
 
     private startPeriodicTasks(): void {
         // Save state periodically
-        setInterval(() => this.saveState(), 30000);
+        this.intervals.push(setInterval(() => this.saveState(), 30000));
 
         // Create periodic checkpoints
-        setInterval(() => {
+        this.intervals.push(setInterval(() => {
             if (this.config.autoSave && this.activeTaskId) {
                 this.createCheckpoint('Auto-checkpoint');
             }
-        }, this.config.checkpointInterval * 60000);
+        }, this.config.checkpointInterval * 60000));
 
         // Send heartbeat
-        setInterval(() => {
+        this.intervals.push(setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                 this.ws.send(JSON.stringify({ type: 'ping' }));
             }
-        }, 10000);
+        }, 10000));
+    }
+
+    // Chat, Agent, Tool & Checkpoint helpers
+
+    public clearChat(): void {
+        this.chatHistory = [];
+        this.chatProvider.refresh();
+        this.send('chat_clear', {});
+    }
+
+    public async exportChat(): Promise<void> {
+        const uri = await vscode.window.showSaveDialog({ filters: { JSON: ['json'] } });
+        if (uri) {
+            await vscode.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(this.chatHistory, null, 2)));
+        }
+    }
+
+    public selectAgent(agent: string): void {
+        this.send('agent_select', { agent });
+    }
+
+    public stopAgent(agent: string): void {
+        this.send('agent_stop', { agent });
+    }
+
+    public async configureTool(tool: string): Promise<void> {
+        const cfg = await vscode.window.showInputBox({ placeHolder: `Configuration JSON for ${tool}` });
+        if (cfg) {
+            this.send('tool_configure', { tool, config: cfg });
+        }
+    }
+
+    public showCheckpoints(): void {
+        vscode.commands.executeCommand('jarvis-omega.checkpoints.focus');
+    }
+
+    public exportCheckpoint(checkpoint: Checkpoint): void {
+        this.send('checkpoint_export', { checkpointId: checkpoint?.id });
     }
 
     // Checkpoint management
@@ -694,8 +749,17 @@ class JarvisExtension {
 
     dispose(): void {
         this.saveState();
+        for (const timer of this.intervals) {
+            clearInterval(timer);
+        }
+        this.intervals = [];
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         if (this.ws) {
             this.ws.close();
+            this.ws = null;
         }
     }
 }

@@ -72,6 +72,7 @@ class OCRResult:
     processing_time: float = 0.0
     engine: str = ""
     image_size: tuple[int, int] = (0, 0)
+    error: Optional[str] = None
 
 
 @dataclass

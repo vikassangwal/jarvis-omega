@@ -3,6 +3,8 @@ JARVIS OMEGA - Graph State Management
 LangGraph-style shared state with checkpoints for multi-agent workflows
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import pickle
@@ -15,7 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Callable, Awaitable
 
-import redis.asyncio as redis
+try:
+    import redis.asyncio as redis
+    HAS_REDIS = True
+except ImportError:
+    redis = None  # type: ignore[assignment]
+    HAS_REDIS = False
 
 
 @dataclass

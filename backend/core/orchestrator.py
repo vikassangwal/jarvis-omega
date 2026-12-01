@@ -113,7 +113,7 @@ class OrchestratorConfig:
 # ORCHESTRATOR
 # =============================================================================
 
-class Orchestrator:
+class Orchestrator(BaseAgent):
     """
     Master orchestrator - The Butler.
     Coordinates all specialist agents, plans tasks, routes work.
@@ -436,8 +436,11 @@ Respond with JSON:
             self._orchestrator_stats["tasks_delegated"] += 1
 
             if agent.config.stream_response:
+                chunks = []
                 async for chunk in agent.process_task_stream(task, context):
+                    chunks.append(chunk)
                     yield chunk
+                result = "".join(chunks)
             else:
                 result = await agent.process_task(task, context)
                 yield str(result) + "\n\n"
@@ -448,25 +451,25 @@ Respond with JSON:
 
     async def _execute_parallel(self, plan: TaskPlan, context: "AgentContext") -> Any:
         tasks = []
+        scheduled_agents = []
+        result_map = {}
         for subtask in plan.subtasks[:self.orchestrator_config.max_parallel_agents]:
             agent_name = subtask["agent"]
             task = subtask["task"]
             agent = self.registry.get_agent(agent_name)
             if not agent:
+                result_map[agent_name] = {"error": f"Agent '{agent_name}' not available"}
                 continue
             self._orchestrator_stats["tasks_delegated"] += 1
+            scheduled_agents.append(agent_name)
             tasks.append(agent.process_task(task, context))
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        result_map = {}
-        for i, subtask in enumerate(plan.subtasks):
-            agent_name = subtask["agent"]
-            if i < len(results):
-                result = results[i]
-                if isinstance(result, Exception):
-                    result_map[agent_name] = {"error": str(result)}
-                else:
-                    result_map[agent_name] = result
+        for agent_name, result in zip(scheduled_agents, results):
+            if isinstance(result, Exception):
+                result_map[agent_name] = {"error": str(result)}
+            else:
+                result_map[agent_name] = result
 
         return await self._synthesize_results(result_map, plan)
 

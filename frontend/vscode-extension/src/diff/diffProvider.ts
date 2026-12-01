@@ -20,7 +20,7 @@ export class DiffProvider implements vscode.TextDocumentContentProvider {
     }
 
     provideTextDocumentContent(uri: vscode.Uri): string | Thenable<string> {
-        const diff = this.diffs.get(uri.toString());
+        const diff = this.diffs.get(uri.fsPath) || this.diffs.get(uri.path) || this.diffs.get(uri.toString());
         if (!diff) {
             return 'Diff not found';
         }

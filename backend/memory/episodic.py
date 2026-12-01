@@ -147,6 +147,15 @@ class EpisodicMemory:
 
         return True
 
+    async def _call_mem0(self, method_name: str, *args, **kwargs):
+        """Invoke sync or async Mem0 client method safely."""
+        import inspect
+        fn = getattr(self._mem0_client, method_name)
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
     async def _store_mem0(self, entry: Any) -> None:
         """Store entry in Mem0."""
         # Mem0 expects specific format
@@ -161,7 +170,7 @@ class EpisodicMemory:
             },
             "memory_type": "episodic",
         }
-        await self._mem0_client.add(memory)
+        await self._call_mem0("add", memory)
 
     async def get_by_id(self, entry_id: str) -> Any | None:
         """Get entry by ID."""
@@ -175,7 +184,8 @@ class EpisodicMemory:
         # Try Mem0
         if self._mem0_client:
             try:
-                memories = await self._mem0_client.search(
+                memories = await self._call_mem0(
+                    "search",
                     query=f"id:{entry_id}",
                     limit=1,
                 )
@@ -201,7 +211,8 @@ class EpisodicMemory:
         # Search Mem0 first
         if self._mem0_client:
             try:
-                memories = await self._mem0_client.search(
+                memories = await self._call_mem0(
+                    "search",
                     query=query,
                     limit=limit * 2,
                 )

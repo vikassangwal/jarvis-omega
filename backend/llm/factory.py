@@ -11,7 +11,7 @@ from .base import LLMClient, LLMConfig
 from .ollama_client import OllamaClient
 from .openai_client import OpenAIClient
 from .anthropic_client import AnthropicClient
-from .models import ModelRegistry, get_model_registry, ModelProvider, ModelCapability
+from .models import ModelRegistry, get_model_registry, ModelProvider, ModelCapability, ModelConfig
 
 
 class LLMProvider(str, Enum):

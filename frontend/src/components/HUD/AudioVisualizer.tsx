@@ -10,55 +10,10 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function AudioVisualizer() {
-  const { scene } = useThree()
   const { isSpeaking, isListening } = useVegaStore()
-  const { settings } = useSettingsStore()
+  useSettingsStore()
 
-  const visualizerRef = useMemo(() => {
-    const group = new THREE.Group()
-    group.name = 'audio-visualizer'
-
-    // Waveform bars
-    const barCount = 64
-    const barGeometry = new THREE.BoxGeometry(0.02, 1, 0.02)
-    const bars: THREE.Mesh[] = []
-
-    for (let i = 0; i < barCount; i++) {
-      const material = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color().setHSL(0.55 + (i / 120), 1, 0.5),
-        metalness: 0.2,
-        roughness: 0.3,
-        transparent: true,
-        opacity: 0.8,
-      })
-
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(0.02, 1, 0.02),
-        material
-      )
-      mesh.position.x = (i - 31.5) * 0.03
-      mesh.userData = { baseY: 0, index: i }
-      group.add(mesh)
-      bars.push(mesh)
-    }
-
-    // Circular waveform
-    const ringGeometry = new THREE.RingGeometry(1.5, 1.8, 64)
-    const ringMaterial = new THREE.MeshBasicMaterial({
-      color: 0x00d4ff,
-      transparent: true,
-      opacity: 0.3,
-      side: THREE.DoubleSide,
-    })
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(1.5, 1.8, 128),
-      ringMaterial
-    )
-    ring.rotation.x = -Math.PI / 2
-    group.add(ring)
-
-    return group
-  }, [])
+  const visualizerRef = useRef<THREE.Group>(null)
 
   // Audio data from WebSocket/VoiceManager would come here
   const audioDataRef = useRef<Float32Array>(new Float32Array(64))
@@ -75,7 +30,7 @@ export function AudioVisualizer() {
   }, [])
 
   // Animation
-  useFrame((state, delta) => {
+  useFrame((state) => {
     const group = visualizerRef.current
     if (!group) return
 
@@ -83,13 +38,14 @@ export function AudioVisualizer() {
     const audioData = audioDataRef.current
 
     // Get bars
-    const bars = group.children.filter(obj => obj.userData.index !== undefined)
+    const barsGroup = group.getObjectByName('waveform-bars')
+    const bars = barsGroup ? barsGroup.children : group.children.filter(obj => obj.userData.index !== undefined)
 
     bars.forEach((bar, index) => {
       let height = 0.1
-      if (visualizerRef.current && visualizerRef.current.audioData) {
-        const dataIndex = Math.floor(index / visualizerRef.current.length * visualizerRef.current.audioData.length)
-        height = Math.max(0.1, visualizerRef.current.audioData[dataIndex] * 3)
+      if (audioData && audioData.length > 0 && audioData.some(v => v > 0)) {
+        const dataIndex = Math.floor((index / Math.max(1, bars.length)) * audioData.length)
+        height = Math.max(0.1, audioData[dataIndex] * 3)
       } else {
         // Idle animation
         height = 0.1 + Math.sin(time * 3 + index * 0.3) * 0.3
@@ -100,24 +56,26 @@ export function AudioVisualizer() {
     })
 
     // Ring pulse
-    const ring = group.children.find(obj => obj.geometry instanceof THREE.RingGeometry)
+    const ring = group.children.find(
+      (obj): obj is THREE.Mesh => (obj as THREE.Mesh).geometry instanceof THREE.RingGeometry
+    )
     if (ring) {
-      const pulse = 1 + Math.sin(time * 4) * 0.1
       ring.scale.setScalar(1 + Math.sin(time * 2) * 0.05)
-      ring.material.opacity = 0.2 + Math.sin(time * 3) * 0.1
+      ;(ring.material as THREE.Material).opacity = 0.2 + Math.sin(time * 3) * 0.1
     }
 
     // Speaking/Listening state indicators
-    const core = group.children.find(obj => obj.name === 'voice-core')
+    const core = group.children.find((obj): obj is THREE.Mesh => obj.name === 'voice-core')
     if (core) {
+      const mat = core.material as THREE.MeshPhysicalMaterial
       if (isSpeaking) {
-        core.material.color.setHex(0x00ff88)
+        mat.color.setHex(0x00ff88)
         core.scale.setScalar(1 + Math.sin(time * 8) * 0.2)
       } else if (isListening) {
-        core.material.color.setHex(0x00d4ff)
+        mat.color.setHex(0x00d4ff)
         core.scale.setScalar(1 + Math.sin(time * 4) * 0.1)
       } else {
-        core.material.color.setHex(0x00d4ff)
+        mat.color.setHex(0x00d4ff)
         core.scale.setScalar(1)
       }
     }

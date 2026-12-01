@@ -38,7 +38,8 @@ interface SystemMetrics {
 }
 
 export function SystemPanel() {
-  const { systemMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
+  const { systemMetrics: storeMetrics } = useVegaStore((state) => ({ systemMetrics: state.systemMetrics }))
+  const systemMetrics = storeMetrics || getEmptyMetrics()
   const { settings } = useSettingsStore()
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
     cpu: true,
@@ -121,8 +122,8 @@ export function SystemPanel() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <span className="px-2 py-1 text-xs font-mono bg-vega-bg/50 text-vega-accent/60 rounded px-2 py-0.5">
-            {systemMetrics ? 'LIVE' : 'OFFLINE'}
+          <span className="px-2 py-1 text-xs font-mono bg-vega-bg/50 text-vega-accent/60 rounded">
+            {storeMetrics ? 'LIVE' : 'STANDBY'}
           </span>
         </div>
       </div>
@@ -172,13 +173,6 @@ export function SystemPanel() {
                   icon={<Cpu className="w-4 h-4" />}
                   color="text-vega-green"
                 />
-                <MetricCard
-                  label="Frequency"
-                  value={systemMetrics?.cpu_freq_mhz ? formatFreq(systemMetrics.cpu_freq_mhz) : '0'}
-                  unit=""
-                  icon={<Zap className="w-4 h-4" />}
-                  color="text-vega-gold"
-                />
               </div>
 
               {systemMetrics?.cpu_per_core && systemMetrics.cpu_per_core.length > 0 && (
@@ -189,12 +183,12 @@ export function SystemPanel() {
                       <div key={i} className="space-y-1">
                         <div className="flex justify-between text-xs">
                           <span className="text-vega-accent/60">Core {i}</span>
-                          <span className="font-mono text-white">{systemMetrics.cpu_per_core[i].toFixed(1)}%</span>
+                          <span className="font-mono text-white">{usage.toFixed(1)}%</span>
                         </div>
                         <div className="h-1.5 bg-vega-border/50 rounded-full overflow-hidden">
                           <div
                             className="h-full bg-gradient-to-r from-vega-accent to-vega-gold transition-all duration-300"
-                            style={{ width: `${Math.min(systemMetrics.cpu_per_core[i], 100)}%` }}
+                            style={{ width: `${Math.min(usage, 100)}%` }}
                           />
                         </div>
                       </div>
@@ -262,9 +256,9 @@ export function SystemPanel() {
                   />
                 </div>
 
-                {systemMetrics.swap_percent && systemMetrics.swap_percent > 0 && (
+                {Boolean(systemMetrics.swap_percent && systemMetrics.swap_percent > 0) && (
                   <div className="text-xs text-vega-accent/60">
-                    Swap: {systemMetrics.swap_percent.toFixed(1)}%
+                    Swap: {systemMetrics.swap_percent?.toFixed(1)}%
                   </div>
                 )}
               </div>
@@ -402,7 +396,7 @@ export function SystemPanel() {
             </section>
 
             {/* GPU Section */}
-            {systemMetrics.gpu_percent !== undefined && (
+            {systemMetrics.gpu_percent !== undefined && systemMetrics.gpu_percent !== null && (
               <section className="space-y-3">
                 <div className="flex items-center justify-between mb-3">
                   <h4 className="flex items-center gap-2 text-sm font-medium text-vega-accent">
@@ -452,7 +446,7 @@ export function SystemPanel() {
             )}
 
             {/* Battery Section */}
-            {systemMetrics.battery_percent !== null && (
+            {systemMetrics.battery_percent !== null && systemMetrics.battery_percent !== undefined && (
               <section className="space-y-3">
                 <div className="flex items-center justify-between mb-3">
                   <h4 className="flex items-center gap-2 text-sm font-medium text-vega-accent">

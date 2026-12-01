@@ -305,14 +305,24 @@ class PluginRegistry:
                 cache_file = self.cache_dir / f"{entry.name}-{entry.version}.zip"
                 cache_file.write_bytes(content)
 
-                # Extract (assuming zip)
+                # Extract safely (prevent Zip Slip)
                 import zipfile
                 import io
 
                 with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                    zf.extractall(target_path)
+                    self._safe_extract_zip(zf, target_path)
 
         return target_path
+
+    @staticmethod
+    def _safe_extract_zip(zf, target_path: Path) -> None:
+        """Safely extract zip archive preventing path traversal (Zip Slip)."""
+        root = target_path.resolve()
+        for member in zf.infolist():
+            dest = (root / member.filename).resolve()
+            if not dest.is_relative_to(root):
+                raise ValueError(f"Unsafe zip member path detected: {member.filename}")
+        zf.extractall(root)
 
     async def _get_cached_plugin(self, entry: PluginIndexEntry) -> Optional[Path]:
         """Get plugin from cache"""
@@ -321,13 +331,12 @@ class PluginRegistry:
             return None
 
         import zipfile
-        import io
 
         target_path = self.cache_dir / "extracted" / f"{entry.name}-{entry.version}"
         target_path.mkdir(parents=True, exist_ok=True)
 
         with zipfile.ZipFile(cache_file) as zf:
-            zf.extractall(target_path)
+            self._safe_extract_zip(zf, target_path)
 
         return target_path
 

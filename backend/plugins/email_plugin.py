@@ -64,7 +64,7 @@ class EmailClient:
                 self._smtp = smtplib.SMTP(self.config.smtp_host, self.config.smtp_port)
                 if self.config.use_tls:
                     self._smtp.starttls(context=ssl.create_default_context())
-            self._smtp.login(self.config.username, self.password)
+            self._smtp.login(self.config.username, self.config.password)
         return self._smtp
 
     def _get_imap(self) -> imaplib.IMAP4:
@@ -74,7 +74,7 @@ class EmailClient:
                 self._imap = imaplib.IMAP4_SSL(self.config.imap_host, self.config.imap_port)
             else:
                 self._imap = imaplib.IMAP4(self.config.imap_host, self.config.imap_port)
-            self._imap.login(self.config.username, self.password)
+            self._imap.login(self.config.username, self.config.password)
         return self._imap
 
     def connect(self) -> bool:

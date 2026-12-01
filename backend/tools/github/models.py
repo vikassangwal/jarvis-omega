@@ -3,6 +3,8 @@ JARVIS OMEGA - GitHub Models
 Data models for GitHub API entities
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime

@@ -10,11 +10,10 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function CornerBrackets() {
-  const { scene } = useThree()
   const { hudMode, hudVisible } = useVegaStore()
-  const { settings } = useSettingsStore()
+  useSettingsStore()
 
-  const bracketsRef = useMemo(() => {
+  const bracketsGroup = useMemo(() => {
     const bracketSize = 0.3
     const bracketThickness = 0.02
     const bracketLength = 0.5
@@ -64,24 +63,20 @@ export function CornerBrackets() {
   }, [])
 
   // Animation
-  useFrame((state, delta) => {
-    const brackets = bracketsRef.current
+  useFrame((state) => {
+    const brackets = bracketsGroup
     if (!brackets || !hudVisible) return
 
     const time = state.clock.getElapsedTime()
-    const lines = brackets.children[0]
+    const lines = brackets.children[0] as THREE.LineSegments | undefined
 
     if (lines && lines.material) {
-      // Pulse opacity
-      lines.material.opacity = 0.5 + Math.sin(time * 2) * 0.3
-
-      // Rotate subtly
-      const bracketGroup = bracketsRef.current
-      bracketGroup.rotation.z = Math.sin(time * 0.5) * 0.02
+      ;(lines.material as THREE.LineBasicMaterial).opacity = 0.5 + Math.sin(time * 2) * 0.3
+      brackets.rotation.z = Math.sin(time * 0.5) * 0.02
     }
-  }, [])
+  })
 
   if (!hudVisible || hudMode !== 'full') return null
 
-  return <group ref={bracketsRef} />
+  return <primitive object={bracketsGroup} />
 }

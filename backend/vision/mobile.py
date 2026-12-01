@@ -4,8 +4,10 @@ Appium/ADB integration for Android/iOS automation
 """
 
 import asyncio
+import base64
 import json
 import os
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -161,6 +163,24 @@ class MobileAutomation:
 
     # Element finding
 
+    async def _find_raw_element(
+        self,
+        selector: str,
+        by: str = "id",
+    ):
+        """Find raw Appium element"""
+        if not self.driver:
+            return None
+
+        try:
+            by_type = self._get_by_type(by)
+            return await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: self.driver.find_element(by_type, selector)
+            )
+        except Exception:
+            return None
+
     async def find_element(
         self,
         selector: str,
@@ -168,15 +188,10 @@ class MobileAutomation:
         timeout: int = 10,
     ) -> Optional[MobileElement]:
         """Find single element"""
-        if not self.driver:
+        element = await self._find_raw_element(selector, by)
+        if not element:
             return None
-
         try:
-            by_type = self._get_by_type(by)
-            element = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: self.driver.find_element(by_type, selector)
-            )
             return await self._element_to_model(element, selector, by)
         except Exception:
             return None
@@ -272,13 +287,14 @@ class MobileAutomation:
                 return MobileActionResult(success=True, action="click_coordinates")
             else:
                 # Click element
-                element = await self.find_element(selector, by)
-                if not element:
+                raw_element = await self._find_raw_element(selector, by)
+                if not raw_element:
                     return MobileActionResult(success=False, action="click", error="Element not found")
 
+                element = await self._element_to_model(raw_element, selector, by)
                 await asyncio.get_event_loop().run_in_executor(
                     None,
-                    lambda: element.click()
+                    lambda: raw_element.click()
                 )
                 return MobileActionResult(success=True, action="click", element=element)
         except Exception as e:
@@ -296,17 +312,18 @@ class MobileAutomation:
             return MobileActionResult(success=False, action="type", error="No driver")
 
         try:
-            element = await self.find_element(selector, by)
-            if not element:
+            raw_element = await self._find_raw_element(selector, by)
+            if not raw_element:
                 return MobileActionResult(success=False, action="type", error="Element not found")
 
+            element = await self._element_to_model(raw_element, selector, by)
             if clear_first:
                 await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: element.clear()
+                    None, lambda: raw_element.clear()
                 )
 
             await asyncio.get_event_loop().run_in_executor(
-                None, lambda: element.send_keys(text)
+                None, lambda: raw_element.send_keys(text)
             )
             return MobileActionResult(success=True, action="type", element=element)
         except Exception as e:
@@ -584,10 +601,10 @@ class MobileAutomation:
             return ""
 
         try:
-            full_cmd = f"adb -s {self.config.device_name} shell {command}"
+            full_cmd = ["adb", "-s", str(self.config.device_name), "shell", *shlex.split(command)]
             result = await asyncio.get_event_loop().run_in_executor(
                 None,
-                lambda: subprocess.run(full_cmd, shell=True, capture_output=True, text=True, timeout=30)
+                lambda: subprocess.run(full_cmd, shell=False, capture_output=True, text=True, timeout=30)
             )
             return result.stdout
         except Exception:
@@ -596,10 +613,10 @@ class MobileAutomation:
     async def adb_push(self, local_path: str, remote_path: str) -> bool:
         """Push file to device"""
         try:
-            full_cmd = f"adb -s {self.config.device_name} push {local_path} {remote_path}"
+            full_cmd = ["adb", "-s", str(self.config.device_name), "push", str(local_path), str(remote_path)]
             result = await asyncio.get_event_loop().run_in_executor(
                 None,
-                lambda: subprocess.run(full_cmd, shell=True, capture_output=True, timeout=60)
+                lambda: subprocess.run(full_cmd, shell=False, capture_output=True, timeout=60)
             )
             return result.returncode == 0
         except Exception:
@@ -608,10 +625,10 @@ class MobileAutomation:
     async def adb_pull(self, remote_path: str, local_path: str) -> bool:
         """Pull file from device"""
         try:
-            full_cmd = f"adb -s {self.config.device_name} pull {remote_path} {local_path}"
+            full_cmd = ["adb", "-s", str(self.config.device_name), "pull", str(remote_path), str(local_path)]
             result = await asyncio.get_event_loop().run_in_executor(
                 None,
-                lambda: subprocess.run(full_cmd, shell=True, capture_output=True, timeout=60)
+                lambda: subprocess.run(full_cmd, shell=False, capture_output=True, timeout=60)
             )
             return result.returncode == 0
         except Exception:
@@ -619,7 +636,7 @@ class MobileAutomation:
 
     async def start_screen_record(self, path: str = "/sdcard/recording.mp4") -> bool:
         """Start screen recording (Android)"""
-        return await self.adb_shell(f"screenrecord {path} &")
+        return bool(await self.adb_shell(f"screenrecord {shlex.quote(path)}"))
 
     async def stop_screen_record(self) -> str:
         """Stop screen recording and return path"""
@@ -636,48 +653,51 @@ class ADBAutomation:
 
     async def tap(self, x: int, y: int) -> bool:
         """Tap coordinates"""
-        cmd = f"adb -s {self.device_id} shell input tap {x} {y}"
+        cmd = ["adb", "-s", str(self.device_id), "shell", "input", "tap", str(int(x)), str(int(y))]
         result = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
         return result.returncode == 0
 
     async def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 500) -> bool:
         """Swipe"""
-        cmd = f"adb -s {self.device_id} shell input swipe {x1} {y1} {x2} {y2} {duration}"
+        cmd = [
+            "adb", "-s", str(self.device_id), "shell", "input", "swipe",
+            str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)), str(int(duration)),
+        ]
         result = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
         return result.returncode == 0
 
     async def type_text(self, text: str) -> bool:
         """Type text (escapes spaces)"""
-        escaped = text.replace(" ", "%s").replace("'", "\\'").replace('"', '\\"')
-        cmd = f"adb -s {self.device_id} shell input text '{escaped}'"
+        escaped = text.replace(" ", "%s")
+        cmd = ["adb", "-s", str(self.device_id), "shell", "input", "text", escaped]
         result = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
         return result.returncode == 0
 
     async def press_key(self, keycode: int) -> bool:
         """Press keycode"""
-        cmd = f"adb -s {self.device_id} shell input keyevent {keycode}"
+        cmd = ["adb", "-s", str(self.device_id), "shell", "input", "keyevent", str(int(keycode))]
         result = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
         return result.returncode == 0
 
     async def screenshot(self, path: str = "/sdcard/screenshot.png") -> bytes:
         """Take screenshot"""
-        cmd = f"adb -s {self.device_id} shell screencap -p {path}"
+        cmd = ["adb", "-s", str(self.device_id), "shell", "screencap", "-p", path]
         await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
         # Pull screenshot
         local_path = f"./screenshot_{int(time.time())}.png"
-        pull_cmd = f"adb -s {self.device_id} pull {path} {local_path}"
+        pull_cmd = ["adb", "-s", str(self.device_id), "pull", path, local_path]
         await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(pull_cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(pull_cmd, shell=False, capture_output=True)
         )
         if Path(local_path).exists():
             return Path(local_path).read_bytes()
@@ -685,17 +705,14 @@ class ADBAutomation:
 
     async def get_ui_hierarchy(self) -> str:
         """Get UI hierarchy dump"""
-        cmd = f"adb -s {self.device_id} shell uiautomator dump /sdcard/ui.xml"
+        cmd = ["adb", "-s", str(self.device_id), "shell", "uiautomator", "dump", "/sdcard/ui.xml"]
         await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(cmd, shell=False, capture_output=True)
         )
-        pull_cmd = f"adb -s {self.device_id} pull /sdcard/ui.xml ./ui.xml"
+        pull_cmd = ["adb", "-s", str(self.device_id), "pull", "/sdcard/ui.xml", "./ui.xml"]
         await asyncio.get_event_loop().run_in_executor(
-            None, lambda: subprocess.run(pull_cmd, shell=True, capture_output=True)
+            None, lambda: subprocess.run(pull_cmd, shell=False, capture_output=True)
         )
         if Path("./ui.xml").exists():
             return Path("./ui.xml").read_text()
         return ""
-
-
-import base64

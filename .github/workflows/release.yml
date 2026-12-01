@@ -86,7 +86,7 @@ jobs:
   build-all:
     name: Build All Platforms
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs-on }}
     strategy:
       matrix:
         platform: [windows, linux, macos, android, ios, docker]

@@ -231,15 +231,6 @@ async def get_profiles(language: str | None = Query(None, description="Filter by
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/profiles/{voice_id}", response_model=VoiceProfileResponse)
-async def get_profile(voice_id: str):
-    """Get a specific voice profile by ID."""
-    profile = get_voice_profile(voice_id)
-    if not profile:
-        raise HTTPException(status_code=404, detail=f"Voice profile not found: {voice_id}")
-    return profile_to_response(profile)
-
-
 @router.get("/profiles/search", response_model=list[VoiceProfileResponse])
 async def search_profiles(
     query: str = Query("", description="Search query"),
@@ -273,6 +264,15 @@ async def search_profiles(
     except Exception as e:
         logger.error(f"Failed to search profiles: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/profiles/{voice_id}", response_model=VoiceProfileResponse)
+async def get_profile(voice_id: str):
+    """Get a specific voice profile by ID."""
+    profile = get_voice_profile(voice_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"Voice profile not found: {voice_id}")
+    return profile_to_response(profile)
 
 
 # =============================================================================
@@ -398,7 +398,7 @@ async def synthesize_with_profile(
 # =============================================================================
 
 @router.get("/settings", response_model=VoiceSettingsResponse)
-async def get_settings():
+async def get_voice_settings():
     """Get current voice manager settings."""
     try:
         manager = await get_or_init_voice_manager()
@@ -617,12 +617,12 @@ async def voice_websocket(websocket: WebSocket):
 
                     elif msg_type == "start_listening":
                         is_listening = True
-                        await manager.start_listening()
+                        await manager.start()
                         await websocket.send_json({"type": "listening_started"})
 
                     elif msg_type == "stop_listening":
                         is_listening = False
-                        await manager.stop_listening()
+                        await manager.stop()
                         await websocket.send_json({"type": "listening_stopped"})
 
                     elif msg_type == "get_status":

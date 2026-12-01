@@ -137,10 +137,13 @@ jobs:
             }
           }
 
-          # Update or add
-          index['plugins'] = [p for p in index['plugins'] if p['name'] != manifest['name']]
+          if 'plugins' in index:
+            index['plugins'] = [p for p in index['plugins'] if p['name'] != manifest['name']]
+          else:
+            index['plugins'] = []
           index['plugins'].append(entry)
-          index['updated'] = '${{ github.event.head_commit.timestamp }}'
+          from datetime import datetime, timezone
+          index['updated'] = datetime.now(timezone.utc).isoformat()
 
           with open(index_path, 'w') as f:
             json.dump(index, f, indent=2)

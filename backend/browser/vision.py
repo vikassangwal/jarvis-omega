@@ -104,7 +104,10 @@ class VisualGrounding:
         data_url = f"data:image/{screenshot.format};base64,{image_data}"
 
         # Prepare messages for vision model
-        from backend.llm.base import Message, MessageRole
+        try:
+            from ..llm.base import Message, MessageRole
+        except ImportError:
+            from llm.base import Message, MessageRole
 
         messages = [
             Message.system(

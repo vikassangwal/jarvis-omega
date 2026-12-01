@@ -86,45 +86,7 @@ export function useThreeScene(): UseThreeSceneReturn {
 
     container.appendChild(renderer.domElement)
 
-    // Create post-processing
-    import('@react-three/postprocessing').then(({ EffectComposer, RenderPass, BloomEffect, ChromaticAberrationEffect, VignetteEffect, NoiseEffect }) => {
-      const composer = new EffectComposer(renderer)
-      composer.addPass(new RenderPass(scene, camera))
-
-      // Bloom
-      const bloomEffect = new BloomEffect({
-        intensity: 0.8,
-        mipmapBlur: true,
-        luminanceThreshold: 0.8,
-        luminanceSmoothing: 0.02,
-      })
-      composer.addPass(bloomEffect)
-
-      // Chromatic aberration
-      const chromaticEffect = new ChromaticAberrationEffect({ offset: new THREE.Vector2(0.001, 0.001) })
-      composer.addPass(chromaticEffect)
-
-      // Vignette
-      const vignetteEffect = new VignetteEffect({
-        eskil: 0.3,
-        darkness: 0.4,
-      })
-      composer.addPass(vignetteEffect)
-
-      // Noise
-      const noiseEffect = new NoiseEffect({
-        premultiply: true,
-        opacity: 0.02,
-      })
-      composer.addPass(noiseEffect)
-
-      composerRef.current = composer
-    }).catch(() => {
-      console.warn('[Three] Post-processing not available')
-    })
-
     setIsInitialized(true)
-    console.log('Three.js scene initialized')
   }, [])
 
   const resize = useCallback((width: number, height: number) => {
@@ -160,12 +122,13 @@ export function useThreeScene(): UseThreeSceneReturn {
 
     if (sceneRef.current) {
       sceneRef.current.traverse((object) => {
-        if (object.geometry) object.geometry.dispose()
-        if (object.material) {
-          if (Array.isArray(object.material)) {
-            object.material.forEach(m => m.dispose())
+        const mesh = object as THREE.Mesh
+        if (mesh.geometry) mesh.geometry.dispose()
+        if (mesh.material) {
+          if (Array.isArray(mesh.material)) {
+            mesh.material.forEach((m: THREE.Material) => m.dispose())
           } else {
-            object.material.dispose()
+            mesh.material.dispose()
           }
         }
       })

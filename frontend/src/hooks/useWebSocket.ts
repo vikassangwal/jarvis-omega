@@ -136,25 +136,33 @@ function connectSocket() {
       if (type === 'response' && (payload as any)?.agents) {
         const store = useVegaStore.getState()
         Object.entries((payload as any).agents).forEach(([name, info]: [string, any]) => {
-          store.updateAgentStatus(name, { status: info.status })
+          if (info && typeof info === 'object' && info.status) {
+            store.updateAgentStatus(name, { status: info.status })
+          }
         })
       }
 
       if (type === 'agent_status') {
         const store = useVegaStore.getState()
-        if ((payload as any)?.agent) {
+        if ((payload as any)?.agent && (payload as any)?.status) {
           store.updateAgentStatus((payload as any).agent, { status: (payload as any).status })
         }
       }
 
       if (type === 'system_metrics') {
-        const p: any = payload
+        const p: any = payload || {}
         useVegaStore.getState().updateSystemMetrics({
+          ...p,
           cpu: p.cpu_percent ?? p.cpu ?? 0,
           memory: p.memory_percent ?? p.memory ?? 0,
           disk: p.disk_percent ?? p.disk ?? 0,
-          network: p.network ?? { up: 0, down: 0 },
-          battery: p.battery_percent != null ? { level: p.battery_percent, charging: false } : undefined,
+          network: p.network ?? {
+            up: p.net_bytes_sent ?? 0,
+            down: p.net_bytes_recv ?? 0,
+          },
+          battery: p.battery_percent != null
+            ? { level: p.battery_percent, charging: Boolean(p.battery_plugged) }
+            : p.battery,
           timestamp: p.timestamp ?? Date.now(),
         })
       }
@@ -181,6 +189,13 @@ function connectSocket() {
         clearInterval(pingTimer)
         pingTimer = null
       }
+      // Reject all pending correlated requests immediately
+      pendingRequests.forEach((pending) => {
+        clearTimeout(pending.timeout)
+        pending.reject(new Error('WebSocket disconnected'))
+      })
+      pendingRequests.clear()
+
       notifyState(false, 'disconnected')
 
       if (reconnectAttempts < maxReconnectAttempts) {

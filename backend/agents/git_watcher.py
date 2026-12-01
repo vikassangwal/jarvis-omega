@@ -15,9 +15,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Callable, Awaitable
 
-from ..tools.github.client import GitHubAPIClient
-from ..tools.ast_analyzer import ASTAnalyzer, get_ast_analyzer
-from ..memory.code_memory import CodeMemory, get_code_memory
+try:
+    from ..tools.github.client import GitHubAPIClient
+    from ..tools.ast_analyzer import ASTAnalyzer, get_ast_analyzer
+    from ..memory.code_memory import CodeMemory, get_code_memory
+except ImportError:
+    from tools.github.client import GitHubAPIClient
+    from tools.ast_analyzer import ASTAnalyzer, get_ast_analyzer
+    from memory.code_memory import CodeMemory, get_code_memory
 
 
 @dataclass
@@ -274,7 +279,8 @@ class GitWatcher:
 
                     # Update code memory with new elements
                     if self.code_memory:
-                        for elem in analysis.elements:
+                        elements = analysis.elements if hasattr(analysis, "elements") else analysis
+                        for elem in elements:
                             await self.code_memory.add_code_element(
                                 file_path=file_path,
                                 content=elem.code,

@@ -132,6 +132,10 @@ class NetworkConfig:
             "http://127.0.0.1:3000",
             "http://127.0.0.1:5173",
             "http://127.0.0.1:8080",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://127.0.0.1:8080",
         ]
     )
     rate_limit: int = 100
@@ -469,7 +473,7 @@ class ConfigManager:
 
         cors_raw = os.getenv(
             "CORS_ORIGINS",
-            "http://localhost:3000,http://localhost:5173,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8080",
+            "http://localhost:3000,http://localhost:5173,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8080,http://tauri.localhost,https://tauri.localhost,tauri://localhost",
         )
         network_config = NetworkConfig(
             host=os.getenv("HOST", "0.0.0.0"),

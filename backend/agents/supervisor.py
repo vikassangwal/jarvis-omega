@@ -12,10 +12,16 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional, Callable, Awaitable, Union
 
-from ..core.graph_state import GraphState, get_state_store
-from ..core.human_in_loop import get_human_in_loop, InterruptType, InterruptStatus
-from ..llm import get_llm_client, LLMConfig, Message, MessageRole
-from ..tools import ToolRegistry
+try:
+    from ..core.graph_state import GraphState, get_state_store
+    from ..core.human_in_loop import get_human_in_loop, InterruptType, InterruptStatus
+    from ..llm import get_llm_client, LLMConfig, Message, MessageRole
+    from ..tools.tool_registry import ToolRegistry
+except ImportError:
+    from core.graph_state import GraphState, get_state_store
+    from core.human_in_loop import get_human_in_loop, InterruptType, InterruptStatus
+    from llm import get_llm_client, LLMConfig, Message, MessageRole
+    from tools.tool_registry import ToolRegistry
 
 
 class ProcessType(str, Enum):

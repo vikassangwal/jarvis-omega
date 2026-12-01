@@ -15,15 +15,14 @@ from contextlib import contextmanager
 from .manifest import PluginManifest, PluginPermission
 
 
-# Built-in modules that are always allowed
+# Built-in modules that are always allowed (keep privileged/network/os modules permission-gated)
 ALLOWED_BUILTINS = {
-    # Core
-    "builtins", "sys", "os", "os.path", "pathlib", "typing",
+    "os.path", "pathlib", "typing",
     "dataclasses", "enum", "collections", "itertools", "functools",
     "contextlib", "abc", "copy", "json", "re", "datetime", "time",
     "math", "random", "statistics", "hashlib", "uuid", "base64",
-    "urllib.parse", "urllib.request", "http", "email",
-    "asyncio", "concurrent.futures", "threading", "multiprocessing",
+    "urllib.parse", "email",
+    "asyncio",
     "inspect", "textwrap", "string", "numbers", "decimal", "fractions",
 }
 
@@ -129,27 +128,35 @@ class PluginSandbox:
 
     def create_restricted_globals(self) -> dict:
         """Create restricted globals dict for exec/eval"""
+        import builtins as py_builtins
+
         safe_builtins = {
             "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
-            "callable", "chr", "classmethod", "compile", "complex", "delattr",
+            "callable", "chr", "classmethod", "complex", "delattr",
             "dict", "dir", "divmod", "enumerate", "filter", "float", "format",
-            "frozenset", "getattr", "globals", "hasattr", "hash", "help", "hex",
-            "id", "input", "int", "isinstance", "issubclass", "iter", "len",
-            "list", "locals", "map", "max", "memoryview", "min", "next", "object",
-            "oct", "open", "ord", "pow", "print", "property", "range", "repr",
+            "frozenset", "getattr", "hasattr", "hash", "hex",
+            "id", "int", "isinstance", "issubclass", "iter", "len",
+            "list", "map", "max", "memoryview", "min", "next", "object",
+            "oct", "ord", "pow", "print", "property", "range", "repr",
             "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
-            "str", "sum", "super", "tuple", "type", "vars", "zip",
-            "__import__", "__build_class__", "__name__", "__doc__", "__package__",
+            "str", "sum", "super", "tuple", "type", "zip",
+            "__build_class__", "__name__", "__doc__", "__package__",
             "Exception", "BaseException", "TypeError", "ValueError", "AttributeError",
             "KeyError", "IndexError", "RuntimeError", "StopIteration",
         }
 
-        restricted_builtins = {name: getattr(__builtins__, name) for name in safe_builtins if hasattr(__builtins__, name)}
+        restricted_builtins = {
+            name: getattr(py_builtins, name)
+            for name in safe_builtins
+            if hasattr(py_builtins, name)
+        }
 
-        # Remove dangerous builtins
-        dangerous = {"eval", "exec", "compile", "open", "__import__"}
-        for d in dangerous:
-            restricted_builtins.pop(d, None)
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if not self.validate_import(name):
+                raise ImportError(f"Import blocked by sandbox: {name}")
+            return py_builtins.__import__(name, globals, locals, fromlist, level)
+
+        restricted_builtins["__import__"] = guarded_import
 
         return {
             "__builtins__": restricted_builtins,

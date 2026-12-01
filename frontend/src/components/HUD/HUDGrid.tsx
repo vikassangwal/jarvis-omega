@@ -10,11 +10,10 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function HUDGrid() {
-  const { scene } = useThree()
   const { hudMode, hudVisible } = useVegaStore()
-  const { settings } = useSettingsStore()
+  useSettingsStore()
 
-  const gridRef = useMemo(() => {
+  const gridGroup = useMemo(() => {
     // Main grid
     const gridSize = 50
     const divisions = 50
@@ -75,35 +74,36 @@ export function HUDGrid() {
   }, [])
 
   // Animation
-  useFrame((state, delta) => {
-    const grid = gridRef.current
+  useFrame((state) => {
+    const grid = gridGroup
     if (!grid || !hudVisible || hudMode !== 'full') return
 
     const time = state.clock.getElapsedTime()
 
     // Subtle grid pulse
-    const mainGrid = grid.children[0]
+    const mainGrid = grid.children[0] as THREE.GridHelper | undefined
     if (mainGrid && mainGrid.material) {
-      mainGrid.material.opacity = 0.1 + Math.sin(time * 2) * 0.05
+      ;(mainGrid.material as THREE.Material).opacity = 0.1 + Math.sin(time * 2) * 0.05
     }
 
-    const subGrid = grid.children[1]
+    const subGrid = grid.children[1] as THREE.GridHelper | undefined
     if (subGrid && subGrid.material) {
-      subGrid.material.opacity = 0.03 + Math.sin(time * 3) * 0.02
+      ;(subGrid.material as THREE.Material).opacity = 0.03 + Math.sin(time * 3) * 0.02
     }
 
     // Axis pulse
     const axisGroup = grid.children[2]
     if (axisGroup) {
       axisGroup.children.forEach((axis, i) => {
-        if (axis.material) {
-          axis.material.opacity = 0.3 + Math.sin(time * 4 + i) * 0.2
+        const line = axis as THREE.Line
+        if (line.material) {
+          ;(line.material as THREE.Material).opacity = 0.3 + Math.sin(time * 4 + i) * 0.2
         }
       })
     }
-  }, [])
+  })
 
   if (!hudVisible || hudMode !== 'full') return null
 
-  return <group ref={gridRef} />
+  return <primitive object={gridGroup} />
 }

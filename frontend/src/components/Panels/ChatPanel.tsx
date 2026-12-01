@@ -54,11 +54,16 @@ export function ChatPanel() {
         const res = await send('chat', { message: text, stream: false })
         replyText = res?.response ?? (typeof res === 'string' ? res : JSON.stringify(res, null, 2))
       } else {
-        const resp = await fetch('/api/v1/chat', {
+        const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
+        const chatUrl = isTauri ? 'http://127.0.0.1:8080/api/v1/chat' : '/api/v1/chat'
+        const resp = await fetch(chatUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: text, stream: false }),
         })
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`)
+        }
         const data = await resp.json()
         replyText = data?.response ?? data?.error ?? JSON.stringify(data, null, 2)
       }
@@ -89,17 +94,14 @@ export function ChatPanel() {
   }
 
   const handleCompositionStart = () => setIsComposing(true)
-  const handleCompositionEnd = (e: React.CompositionEvent) => {
+  const handleCompositionEnd = () => {
     setIsComposing(false)
-    if (e.data) {
-      setInput(e.data)
-      handleSubmit(e as unknown as React.FormEvent)
-    }
   }
 
   const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text)
-    // Could show toast notification
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).catch(() => {})
+    }
   }
 
   const clearChat = () => {
@@ -232,7 +234,7 @@ function MessageBubble({ message, onCopy }: MessageBubbleProps) {
       </div>
 
       {/* Message Bubble */}
-      <div className={`flex-1 max-w-[80%] ${isUser ? 'text-right' : 'text-left'}`}>
+      <div className={`group flex-1 max-w-[80%] ${isUser ? 'text-right' : 'text-left'}`}>
         <div
           className={`relative rounded-2xl px-4 py-3 ${
             isUser
@@ -255,14 +257,18 @@ function MessageBubble({ message, onCopy }: MessageBubbleProps) {
 
           {/* Actions */}
           <div className="flex items-center gap-2 mt-2 opacity-0 group-hover:opacity-100 transition-opacity">
-            <time className="text-xs text-vega-accent/40">{new Date(message.timestamp).toLocaleTimeString()}</time>
+            <time className="text-xs text-vega-accent/40">{formatTime(message.timestamp)}</time>
             <button
-              onClick={() => navigator.clipboard.writeText(message.content)}
+              onClick={() => {
+                onCopy(message.content)
+                setCopied(true)
+                setTimeout(() => setCopied(false), 1500)
+              }}
               className="p-1 rounded hover:bg-white/10 transition-colors text-vega-accent/50 hover:text-vega-accent"
               title="Copy"
               aria-label="Copy message"
             >
-              <Check className="w-4 h-4" />
+              <Check className={`w-4 h-4 ${copied ? 'text-vega-green' : ''}`} />
             </button>
           </div>
         </div>

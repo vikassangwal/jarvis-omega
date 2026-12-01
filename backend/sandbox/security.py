@@ -3,6 +3,7 @@ JARVIS OMEGA - Sandbox Security Policies
 Defines security policies for network, filesystem, and execution isolation
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 from enum import Enum
@@ -23,7 +24,7 @@ class NetworkPolicy:
     allowed_domains: list[str] = field(default_factory=list)  # Domain allowlist
     blocked_domains: list[str] = field(default_factory=list)  # Domain blocklist
     allowed_ports: list[int] = field(default_factory=list)    # Port allowlist
-    blocked_ports: list[int] = field(default_factory=[22, 23, 25, 53, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 6379, 8080, 9200, 27017])
+    blocked_ports: list[int] = field(default_factory=lambda: [22, 23, 25, 53, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 6379, 8080, 9200, 27017])
     allow_dns: bool = False
     allow_localhost: bool = False
     custom_network: Optional[str] = None
@@ -73,15 +74,15 @@ class FilesystemPolicy:
     """Filesystem access policy"""
     mode: FilesystemMode = FilesystemMode.READONLY
     allowed_read_paths: list[str] = field(default_factory=list)
-    blocked_read_paths: list[str] = field(default_factory=[
+    blocked_read_paths: list[str] = field(default_factory=lambda: [
         "/etc/passwd", "/etc/shadow", "/etc/sudoers",
         "/root", "/home", "/proc", "/sys", "/dev",
         "/var/run/docker.sock", "/var/lib/docker",
     ])
-    allowed_write_paths: list[str] = field(default_factory=["/tmp", "/workspace"])
-    blocked_write_paths: list[str] = field(default_factory=[
-        "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
-        "/boot", "/dev", "/proc", "/sys", "/run",
+    allowed_write_paths: list[str] = field(default_factory=lambda: ["/tmp", "/workspace"])
+    blocked_write_paths: list[str] = field(default_factory=lambda: [
+        "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+        "/boot", "/dev", "/proc", "/sys", "/run", "/root",
     ])
     max_file_size: str = "100m"  # Max file size
     max_total_size: str = "1g"   # Max total disk usage
@@ -122,14 +123,18 @@ class FilesystemPolicy:
 
     def validate_write(self, path: str) -> bool:
         """Validate if write access is allowed"""
-        # Check blocklist
+        norm = os.path.normpath(path).replace("\\", "/")
+        if norm == "/":
+            return False
+
+        # Check specific dangerous directories first
         for blocked in self.blocked_write_paths:
-            if path.startswith(blocked):
+            if norm == blocked or norm.startswith(blocked + "/"):
                 return False
 
         # Check allowlist
         for allowed in self.allowed_write_paths:
-            if path.startswith(allowed):
+            if norm == allowed or norm.startswith(allowed + "/"):
                 return True
 
         return False
@@ -218,7 +223,7 @@ class SecurityPolicy:
             filesystem=FilesystemPolicy(mode=FilesystemMode.READONLY),
             drop_capabilities=["ALL"],
             add_capabilities=[],
-            security_options=["no-new-privileges", "apparmor=docker-default", "seccomp=unconfined"],
+            security_options=["no-new-privileges", "apparmor=docker-default"],
             user="nobody",
         )
 

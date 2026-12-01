@@ -13,11 +13,22 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-import chromadb
-from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
+try:
+    import chromadb
+    from chromadb.config import Settings
+    HAS_CHROMADB = True
+except ImportError:
+    chromadb = Settings = None  # type: ignore[assignment]
+    HAS_CHROMADB = False
 
-from .memory_manager import MemoryTier, MemoryItem
+try:
+    from sentence_transformers import SentenceTransformer
+    HAS_SENTENCE_TRANSFORMERS = True
+except ImportError:
+    SentenceTransformer = None  # type: ignore[assignment]
+    HAS_SENTENCE_TRANSFORMERS = False
+
+from .memory_manager import MemoryTier, MemoryEntry as MemoryItem
 
 
 @dataclass

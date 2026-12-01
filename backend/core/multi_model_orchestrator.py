@@ -312,14 +312,14 @@ class OllamaModel:
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
         async with httpx.AsyncClient(timeout=300.0) as client:
             resp = await client.post(
-                "http://localhost:11434/api/chat",
+                f"{self.base_url}/api/chat",
                 json={"model": self.model_name, "messages": messages, "stream": False}
             )
             return resp.json()["message"]["content"]
 
     async def chat_stream(self, messages: List[Dict[str, str]]) -> AsyncGenerator[str, None]:
         async with httpx.AsyncClient(timeout=300.0) as client:
-            async with client.stream("POST", "http://localhost:11434/api/chat",
+            async with client.stream("POST", f"{self.base_url}/api/chat",
                                    json={"model": self.model_name, "messages": messages, "stream": True}) as resp:
                 async for line in resp.aiter_lines():
                     if line:

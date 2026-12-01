@@ -6,13 +6,19 @@ PyGithub wrapper with async support and tool integration
 import os
 import asyncio
 from typing import Optional, Any
-from github import Github, GithubIntegration, Auth
-from github.Repository import Repository
-from github.Issue import Issue
-from github.PullRequest import PullRequest
-from github.Commit import Commit
-from github.Branch import Branch
-from github.ContentFile import ContentFile
+try:
+    from github import Github, GithubIntegration, Auth
+    from github.Repository import Repository
+    from github.Issue import Issue
+    from github.PullRequest import PullRequest
+    from github.Commit import Commit
+    from github.Branch import Branch
+    from github.ContentFile import ContentFile
+    GITHUB_AVAILABLE = True
+except ImportError:
+    GITHUB_AVAILABLE = False
+    Github = GithubIntegration = Auth = Any  # type: ignore[assignment,misc]
+    Repository = Issue = PullRequest = Commit = Branch = ContentFile = Any  # type: ignore[assignment,misc]
 
 from .auth import GitHubAuth, AuthType, create_auth_from_env
 from .models import (

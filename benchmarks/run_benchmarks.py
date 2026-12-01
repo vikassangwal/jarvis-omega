@@ -6,6 +6,8 @@ Comprehensive benchmark suite for evaluating autonomous AI agent capabilities
 
 import asyncio
 import json
+import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -14,13 +16,17 @@ from pathlib import Path
 from typing import Any, Optional
 import argparse
 
-from ..llm import get_llm_client
-from ..sandbox import get_sandbox
-from ..tools.github import get_github_client
-from ..browser import initialize_browser
-from ..memory import search_code, index_repository
-from ..agents import self_correct, create_development_team
-from ..plugins import initialize_plugins
+_BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+from llm import get_llm_client
+from sandbox import get_sandbox
+from tools.github import get_github_client
+from browser import initialize_browser
+from memory import search_code, index_repository
+from agents import self_correct, create_development_team
+from plugins import initialize_plugins
 
 
 @dataclass
@@ -275,8 +281,8 @@ Use the development team.""",
         response = await client.complete(messages)
 
         # Create temporary project
-        project_dir = Path(f"/tmp/benchmark_{task.id}")
-        project_dir.mkdir(exist_ok=True)
+        project_dir = Path(tempfile.gettempdir()) / f"benchmark_{task.id}"
+        project_dir.mkdir(parents=True, exist_ok=True)
 
         # Save generated files (simplified - would parse response)
         # For now, evaluate based on response quality
@@ -481,7 +487,8 @@ async def main():
         runner.get_tasks = lambda: tasks
 
     if args.categories:
-        runner.get_tasks = lambda: [t for t in runner.get_tasks() if t.category in args.categories]
+        orig_get_tasks = runner.get_tasks
+        runner.get_tasks = lambda: [t for t in orig_get_tasks() if t.category in args.categories]
 
     await runner.run_all()
     runner.save_results()

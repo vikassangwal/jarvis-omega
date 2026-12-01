@@ -8,7 +8,12 @@ import base64
 import hmac
 import hashlib
 import time
-import jwt
+try:
+    import jwt
+    HAS_JWT = True
+except ImportError:
+    jwt = None  # type: ignore[assignment]
+    HAS_JWT = False
 from typing import Optional
 from dataclasses import dataclass
 from enum import Enum

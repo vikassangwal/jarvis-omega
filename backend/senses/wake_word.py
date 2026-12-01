@@ -246,6 +246,7 @@ class WakeWordEngine:
             return
 
         self._running = True
+        self._loop = asyncio.get_running_loop()
 
         # Start audio input stream
         await self._start_audio_stream()
@@ -300,10 +301,14 @@ class WakeWordEngine:
     def _audio_callback(self, in_data, frame_count, time_info, status):
         """PyAudio callback for audio input."""
         audio_data = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32767.0
-        try:
-            self._audio_queue.put_nowait(audio_data)
-        except asyncio.QueueFull:
-            pass  # Drop frame if queue full
+        loop = getattr(self, "_loop", None)
+        if loop and not loop.is_closed():
+            def _enqueue():
+                try:
+                    self._audio_queue.put_nowait(audio_data)
+                except asyncio.QueueFull:
+                    pass
+            loop.call_soon_threadsafe(_enqueue)
         return (None, pyaudio.paContinue)
 
     async def _process_loop(self) -> None:

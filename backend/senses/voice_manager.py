@@ -219,6 +219,7 @@ class VoiceManager:
             return
 
         self._running = True
+        self._loop = asyncio.get_running_loop()
 
         # Start wake word detection
         await self.wake_word.start()
@@ -299,10 +300,14 @@ class VoiceManager:
     def _input_callback(self, in_data, frame_count, time_info, status):
         """PyAudio input callback."""
         audio = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32767.0
-        try:
-            self._audio_queue.put_nowait(audio)
-        except asyncio.QueueFull:
-            pass
+        loop = getattr(self, "_loop", None)
+        if loop and not loop.is_closed():
+            def _enqueue():
+                try:
+                    self._audio_queue.put_nowait(audio)
+                except asyncio.QueueFull:
+                    pass
+            loop.call_soon_threadsafe(_enqueue)
         return (None, pyaudio.paContinue)
 
     # -------------------------------------------------------------------------

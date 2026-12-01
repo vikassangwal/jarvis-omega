@@ -59,6 +59,24 @@ VoiceQuality = VoiceQuality
 EnhancedVoiceProfile = EnhancedVoiceProfile
 
 
+def _normalize_engine_type(engine: "str | TTSEngineType") -> TTSEngineType:
+    """Normalize string aliases like 'edge' or 'coqui' to TTSEngineType."""
+    if isinstance(engine, TTSEngineType):
+        return engine
+    aliases = {
+        "edge": "edge_tts",
+        "edge_tts": "edge_tts",
+        "coqui": "coqui_tts",
+        "coqui_tts": "coqui_tts",
+        "elevenlabs": "elevenlabs",
+        "openai": "openai_tts",
+        "openai_tts": "openai_tts",
+        "pyttsx3": "pyttsx3",
+    }
+    key = str(engine).lower().strip()
+    return TTSEngineType(aliases.get(key, key))
+
+
 @dataclass
 class VoiceProfile:
     """Voice configuration profile (legacy compatibility)."""
@@ -85,7 +103,7 @@ class VoiceProfile:
             speed=enhanced.speed,
             pitch=enhanced.pitch,
             volume=enhanced.volume,
-            engine=TTSEngineType(enhanced.engine),
+            engine=_normalize_engine_type(enhanced.engine),
             sample_rate=enhanced.sample_rate,
         )
 
@@ -287,18 +305,14 @@ class EdgeTTSEngine:
         voice = voice or self.default_voice
         start = time.time()
 
-        # Build SSML for style control
-        ssml = f"""
-        <speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="{self.VOICES.get(voice, {}).get('lang', 'en')}">
-            <voice name="{voice}">
-                <prosody rate="{rate}" volume="{volume}" pitch="{pitch}">
-                    {text}
-                </prosody>
-            </voice>
-        </speak>
-        """
-
-        communicate = self._edge_tts.Communicate(ssml, voice)
+        # edge-tts accepts rate/volume/pitch directly without injecting raw SSML markup
+        communicate = self._edge_tts.Communicate(
+            text,
+            voice,
+            rate=rate,
+            volume=volume,
+            pitch=pitch,
+        )
 
         # Save to temp file
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
@@ -627,9 +641,9 @@ class TTSEngine:
     def __init__(self, config: dict | None = None):
         self.config = config or {}
         self.engines: dict[TTSEngineType, Any] = {}
-        self.primary_engine = TTSEngineType(self.config.get("primary_engine", "edge_tts"))
+        self.primary_engine = _normalize_engine_type(self.config.get("primary_engine", "edge_tts"))
         self.fallback_engines = [
-            TTSEngineType(e) for e in self.config.get("fallback_engines", ["coqui_tts", "openai_tts", "elevenlabs"])
+            _normalize_engine_type(e) for e in self.config.get("fallback_engines", ["coqui_tts", "openai_tts", "elevenlabs"])
         ]
 
         # Default voice profiles per language

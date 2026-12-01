@@ -6,6 +6,7 @@ Import, call, and inheritance graph analysis with impact analysis
 import asyncio
 import json
 import os
+import pickle
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -131,7 +132,7 @@ class DependencyGraph:
         for file_path, imports in imports_by_file.items():
             for imp in imports:
                 # Find which file provides this import
-                provider = self._find_import_provider(imp, files)
+                provider = self._find_import_provider(imp, self._files)
                 if provider and provider != file_path:
                     self.import_graph.add_edge(file_path, provider, type="imports")
 
@@ -152,14 +153,16 @@ class DependencyGraph:
 
     def _build_call_graph(self, elements: list[CodeElement]):
         """Build function call graph"""
-        func_map = {f"{e.file_path}:{e.name}": e for e in elements if e.type == "function"}
+        funcs_by_name: dict[str, list[str]] = defaultdict(list)
+        for e in elements:
+            if e.type == "function":
+                funcs_by_name[e.name].append(f"{e.file_path}:{e.name}")
 
         for elem in elements:
             if elem.type == "function" and elem.dependencies:
                 source_id = f"{elem.file_path}:{elem.name}"
                 for dep in elem.dependencies:
-                    if dep in func_map:
-                        target_id = f"{func_map[dep].file_path}:{dep}"
+                    for target_id in funcs_by_name.get(dep, []):
                         if source_id != target_id:
                             self.call_graph.add_edge(source_id, target_id, type="calls")
 
@@ -435,7 +438,8 @@ class DependencyGraph:
             ("files", self.file_graph),
         ]:
             nx.write_graphml(graph, f"{path}/{name}.graphml")
-            nx.write_gpickle(graph, f"{path}/{name}.gpickle")
+            with open(f"{path}/{name}.gpickle", "wb") as f:
+                pickle.dump(graph, f)
 
     def load_graphs(self, path: str):
         """Load graphs from disk"""

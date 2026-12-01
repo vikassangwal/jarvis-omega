@@ -4,21 +4,29 @@ High-level browser automation using Playwright
 """
 
 import asyncio
+from datetime import datetime
+from pathlib import Path
 import uuid
 import os
 from typing import Optional, Any
 from contextlib import asynccontextmanager
 
-from playwright.async_api import (
-    async_playwright,
-    Browser,
-    BrowserContext,
-    Page,
-    Playwright,
-    ElementHandle,
-    Locator,
-    Download,
-)
+try:
+    from playwright.async_api import (
+        async_playwright,
+        Browser,
+        BrowserContext,
+        Page,
+        Playwright,
+        ElementHandle,
+        Locator,
+        Download,
+    )
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    async_playwright = None  # type: ignore
+    Browser = BrowserContext = Page = Playwright = ElementHandle = Locator = Download = Any  # type: ignore
+    HAS_PLAYWRIGHT = False
 
 from .models import (
     BrowserConfig,
@@ -120,11 +128,13 @@ class PlaywrightBrowserClient:
         return self._session
 
     async def _handle_download(self, download: Download):
-        """Handle file downloads"""
+        """Handle file downloads safely within downloads_path"""
         if self.config.downloads_path:
-            os.makedirs(self.config.downloads_path, exist_ok=True)
-            path = os.path.join(self.config.downloads_path, download.suggested_filename)
-            await download.save_as(path)
+            base_dir = Path(self.config.downloads_path).resolve()
+            base_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(download.suggested_filename).name or f"download_{uuid.uuid4().hex[:8]}"
+            path = (base_dir / safe_name).resolve()
+            await download.save_as(str(path))
 
     @property
     def page(self) -> Page:
@@ -147,7 +157,8 @@ class PlaywrightBrowserClient:
         if not self._initialized:
             await self.initialize()
 
-        self._session.last_activity = asyncio.get_event_loop().time()
+        if self._session is not None:
+            self._session.last_activity = datetime.now()
 
         action_map = {
             BrowserActionType.GOTO: self._goto,

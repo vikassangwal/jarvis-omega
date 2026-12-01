@@ -295,7 +295,13 @@ class EventBus:
                 if filter_fn and not filter_fn(event):
                     return False
 
-                await handler(event)
+                import inspect
+                if inspect.iscoroutinefunction(handler):
+                    await handler(event)
+                else:
+                    res = handler(event)
+                    if inspect.isawaitable(res):
+                        await res
                 return True
 
             except Exception as e:
@@ -403,13 +409,18 @@ class EventBus:
             date_str = datetime.now().strftime("%Y%m%d")
             file_path = self.persistence_path / f"events_{date_str}.jsonl"
 
-            # Only persist new events since last persistence
-            # For simplicity, we'll persist the last 1000 events
-            events_to_persist = self._event_history[-1000:]
+            # Only persist events not yet persisted to avoid duplicating history every 30s
+            cursor = getattr(self, "_persisted_cursor", 0)
+            if cursor > len(self._event_history):
+                cursor = 0
+            events_to_persist = self._event_history[cursor:]
+            if not events_to_persist:
+                return
 
-            with open(file_path, "a") as f:
+            with open(file_path, "a", encoding="utf-8") as f:
                 for event in events_to_persist:
                     f.write(json.dumps(event.to_dict()) + "\n")
+            self._persisted_cursor = len(self._event_history)
 
         except Exception as e:
             logger.error(f"Failed to persist events: {e}")

@@ -277,7 +277,7 @@ class ReflectiveMemory:
         """Analyze patterns for self-improvement."""
         analysis = {
             "total_entries": len(self._store),
-            "pattern_distribution": self.get_patterns(),
+            "pattern_distribution": await self.get_patterns(),
             "common_triggers": {},
             "common_insights": {},
             "successful_actions": [],
@@ -343,7 +343,7 @@ class ReflectiveMemory:
     async def get_stats(self) -> dict:
         return {
             "total_entries": len(self._store),
-            "pattern_distribution": self.get_patterns(),
+            "pattern_distribution": await self.get_patterns(),
         }
 
     async def health_check(self) -> dict:

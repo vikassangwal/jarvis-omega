@@ -330,12 +330,13 @@ class UserPartition:
 
     def _get_file_path(self, relative_path: str) -> Path:
         """Get absolute path within partition."""
-        safe_path = Path(relative_path).resolve()
+        root = self.partition_path.resolve()
+        candidate = (root / relative_path).resolve()
         try:
-            safe_path.relative_to(self.partition_path)
+            candidate.relative_to(root)
         except ValueError:
             raise PermissionError("Path traversal attempt")
-        return safe_path
+        return candidate
 
     def encrypt_data(self, data: bytes) -> dict:
         """Encrypt data for storage."""
