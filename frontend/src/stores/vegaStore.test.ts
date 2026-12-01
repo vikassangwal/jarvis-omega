@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { useVegaStore } from './vegaStore'
+import { useSettingsStore } from './settingsStore'
 
 describe('useVegaStore', () => {
   beforeEach(() => {
@@ -58,5 +59,17 @@ describe('useVegaStore', () => {
 
     state.closeCommandPalette()
     expect(useVegaStore.getState().isCommandPaletteOpen).toBe(false)
+  })
+
+  it('exposes compatible flat settings and updateSettings on useSettingsStore', () => {
+    const store = useSettingsStore.getState()
+    expect(store.settings).toBeDefined()
+    expect(store.settings.language).toBe('en')
+    store.updateSettings({ language: 'hi', voiceSpeed: 1.25 })
+    const updated = useSettingsStore.getState()
+    expect(updated.settings.language).toBe('hi')
+    expect(updated.ui.language).toBe('hi')
+    expect(updated.settings.voiceSpeed).toBe(1.25)
+    expect(updated.voice.ttsSpeed).toBe(1.25)
   })
 })

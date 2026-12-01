@@ -5,7 +5,28 @@
  */
 
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
+
+const memoryStorage: StateStorage = {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: () => {},
+};
+
+const safeStorage = createJSONStorage(() => {
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      window.localStorage &&
+      typeof window.localStorage.setItem === 'function'
+    ) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore unavailable storage
+  }
+  return memoryStorage;
+});
 
 interface VoiceSettings {
   voicePreset: string;
@@ -63,14 +84,35 @@ interface PluginSettings {
   pluginConfigs: Record<string, any>;
 }
 
+export interface AppSettings {
+  language: string;
+  theme: 'dark' | 'light' | 'system';
+  proactiveSuggestions: boolean;
+  wakeWord: string;
+  voiceProvider: string;
+  voiceId: string;
+  voiceSpeed: number;
+  voicePitch: number;
+  voiceVolume: number;
+  clapDetection: boolean;
+  bargeInEnabled: boolean;
+  visionEnabled: boolean;
+  faceRecognitionEnabled: boolean;
+  objectDetectionEnabled: boolean;
+  autoStart: boolean;
+  startMinimized: boolean;
+}
+
 interface SettingsState {
   voice: VoiceSettings;
   ui: UISettings;
   system: SystemSettings;
   privacy: PrivacySettings;
   plugins: PluginSettings;
+  settings: AppSettings;
 
   // Actions
+  updateSettings: (partial: Partial<AppSettings>) => void;
   updateVoiceSettings: (settings: Partial<VoiceSettings>) => void;
   updateUISettings: (settings: Partial<UISettings>) => void;
   updateSystemSettings: (settings: Partial<SystemSettings>) => void;
@@ -143,6 +185,25 @@ const defaultPluginSettings: PluginSettings = {
   pluginConfigs: {},
 };
 
+const defaultAppSettings: AppSettings = {
+  language: defaultUISettings.language,
+  theme: defaultUISettings.theme,
+  proactiveSuggestions: true,
+  wakeWord: defaultVoiceSettings.wakeWord,
+  voiceProvider: defaultVoiceSettings.ttsEngine,
+  voiceId: 'en-US-AriaNeural',
+  voiceSpeed: defaultVoiceSettings.ttsSpeed,
+  voicePitch: defaultVoiceSettings.ttsPitch,
+  voiceVolume: defaultVoiceSettings.ttsVolume,
+  clapDetection: defaultVoiceSettings.clapDetection,
+  bargeInEnabled: true,
+  visionEnabled: true,
+  faceRecognitionEnabled: false,
+  objectDetectionEnabled: false,
+  autoStart: defaultSystemSettings.autoStart,
+  startMinimized: defaultSystemSettings.startMinimized,
+};
+
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
@@ -151,17 +212,63 @@ export const useSettingsStore = create<SettingsState>()(
       system: defaultSystemSettings,
       privacy: defaultPrivacySettings,
       plugins: defaultPluginSettings,
+      settings: defaultAppSettings,
+
+      updateSettings: (partial) => set(state => {
+        const nextSettings = { ...state.settings, ...partial };
+        return {
+          settings: nextSettings,
+          ui: {
+            ...state.ui,
+            ...(partial.language !== undefined ? { language: partial.language } : {}),
+            ...(partial.theme !== undefined ? { theme: partial.theme } : {}),
+          },
+          voice: {
+            ...state.voice,
+            ...(partial.wakeWord !== undefined ? { wakeWord: partial.wakeWord } : {}),
+            ...(partial.voiceProvider !== undefined ? { ttsEngine: partial.voiceProvider } : {}),
+            ...(partial.voiceSpeed !== undefined ? { ttsSpeed: partial.voiceSpeed } : {}),
+            ...(partial.voicePitch !== undefined ? { ttsPitch: partial.voicePitch } : {}),
+            ...(partial.voiceVolume !== undefined ? { ttsVolume: partial.voiceVolume } : {}),
+            ...(partial.clapDetection !== undefined ? { clapDetection: partial.clapDetection } : {}),
+          },
+          system: {
+            ...state.system,
+            ...(partial.autoStart !== undefined ? { autoStart: partial.autoStart } : {}),
+            ...(partial.startMinimized !== undefined ? { startMinimized: partial.startMinimized } : {}),
+          },
+        };
+      }),
 
       updateVoiceSettings: (settings) => set(state => ({
         voice: { ...state.voice, ...settings },
+        settings: {
+          ...state.settings,
+          ...(settings.wakeWord !== undefined ? { wakeWord: settings.wakeWord } : {}),
+          ...(settings.ttsEngine !== undefined ? { voiceProvider: settings.ttsEngine } : {}),
+          ...(settings.ttsSpeed !== undefined ? { voiceSpeed: settings.ttsSpeed } : {}),
+          ...(settings.ttsPitch !== undefined ? { voicePitch: settings.ttsPitch } : {}),
+          ...(settings.ttsVolume !== undefined ? { voiceVolume: settings.ttsVolume } : {}),
+          ...(settings.clapDetection !== undefined ? { clapDetection: settings.clapDetection } : {}),
+        },
       })),
 
       updateUISettings: (settings) => set(state => ({
         ui: { ...state.ui, ...settings },
+        settings: {
+          ...state.settings,
+          ...(settings.language !== undefined ? { language: settings.language } : {}),
+          ...(settings.theme !== undefined ? { theme: settings.theme } : {}),
+        },
       })),
 
       updateSystemSettings: (settings) => set(state => ({
         system: { ...state.system, ...settings },
+        settings: {
+          ...state.settings,
+          ...(settings.autoStart !== undefined ? { autoStart: settings.autoStart } : {}),
+          ...(settings.startMinimized !== undefined ? { startMinimized: settings.startMinimized } : {}),
+        },
       })),
 
       updatePrivacySettings: (settings) => set(state => ({
@@ -172,14 +279,33 @@ export const useSettingsStore = create<SettingsState>()(
         plugins: { ...state.plugins, ...settings },
       })),
 
-      resetVoiceSettings: () => set({ voice: defaultVoiceSettings }),
-      resetUISettings: () => set({ ui: defaultUISettings }),
+      resetVoiceSettings: () => set(state => ({
+        voice: defaultVoiceSettings,
+        settings: {
+          ...state.settings,
+          wakeWord: defaultVoiceSettings.wakeWord,
+          voiceProvider: defaultVoiceSettings.ttsEngine,
+          voiceSpeed: defaultVoiceSettings.ttsSpeed,
+          voicePitch: defaultVoiceSettings.ttsPitch,
+          voiceVolume: defaultVoiceSettings.ttsVolume,
+          clapDetection: defaultVoiceSettings.clapDetection,
+        },
+      })),
+      resetUISettings: () => set(state => ({
+        ui: defaultUISettings,
+        settings: {
+          ...state.settings,
+          language: defaultUISettings.language,
+          theme: defaultUISettings.theme,
+        },
+      })),
       resetAllSettings: () => set({
         voice: defaultVoiceSettings,
         ui: defaultUISettings,
         system: defaultSystemSettings,
         privacy: defaultPrivacySettings,
         plugins: defaultPluginSettings,
+        settings: defaultAppSettings,
       }),
 
       exportSettings: () => {
@@ -190,6 +316,7 @@ export const useSettingsStore = create<SettingsState>()(
           system: state.system,
           privacy: state.privacy,
           plugins: state.plugins,
+          settings: state.settings,
         }, null, 2);
       },
 
@@ -202,6 +329,7 @@ export const useSettingsStore = create<SettingsState>()(
             system: { ...state.system, ...data.system },
             privacy: { ...state.privacy, ...data.privacy },
             plugins: { ...state.plugins, ...data.plugins },
+            settings: { ...state.settings, ...data.settings },
           }));
           return true;
         } catch {
@@ -212,15 +340,17 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: 'jarvis-settings',
       version: 1,
-      migrate: (persistedState: any, version: number) => {
+      storage: safeStorage,
+      migrate: (persistedState: any, _version: number) => {
         // Handle migrations if needed
         return {
           ...persistedState,
-          voice: { ...defaultVoiceSettings, ...persistedState.voice },
-          ui: { ...defaultUISettings, ...persistedState.ui },
-          system: { ...defaultSystemSettings, ...persistedState.system },
-          privacy: { ...defaultPrivacySettings, ...persistedState.privacy },
-          plugins: { ...defaultPluginSettings, ...persistedState.plugins },
+          voice: { ...defaultVoiceSettings, ...persistedState?.voice },
+          ui: { ...defaultUISettings, ...persistedState?.ui },
+          system: { ...defaultSystemSettings, ...persistedState?.system },
+          privacy: { ...defaultPrivacySettings, ...persistedState?.privacy },
+          plugins: { ...defaultPluginSettings, ...persistedState?.plugins },
+          settings: { ...defaultAppSettings, ...persistedState?.settings },
         };
       },
     }
