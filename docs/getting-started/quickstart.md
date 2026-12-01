@@ -115,6 +115,6 @@ The supervisor will:
 
 ## Next Steps
 
-- [Configuration](configuration.md) — Customize for your workflow
-- [Core Concepts](../core-concepts/llm-abstraction.md) — Understand the architecture
-- [VS Code Extension](../vscode/installation.md) — Full IDE integration guide
+- [Installation Guide](installation.md) — Detailed installation and prerequisites
+- [API Reference](../API_REFERENCE.md) — Explore agents, tools, and configuration APIs
+- [Benchmarks](../BENCHMARK.md) — View evaluation tasks and benchmark metrics

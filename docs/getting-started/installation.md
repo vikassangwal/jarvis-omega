@@ -198,5 +198,5 @@ Change in `config.yaml` if needed.
 ## Next Steps
 
 - [Quick Start](quickstart.md) — Run your first agent task
-- [Configuration](configuration.md) — Detailed config reference
-- [Architecture](../getting-started/architecture.md) — System overview
+- [API Reference](../API_REFERENCE.md) — Detailed API and subsystem reference
+- [LLM Abstraction ADR](../ADR/001-llm-abstraction.md) — Architecture overview

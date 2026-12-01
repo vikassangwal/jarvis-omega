@@ -115,16 +115,13 @@ code --install-extension .
 
 | Section | Description |
 |---------|-------------|
-| [Getting Started](getting-started/installation.md) | Installation, quick start, configuration |
-| [Core Concepts](core-concepts/llm-abstraction.md) | LLM abstraction, sandbox, memory, tools |
-| [Agents](agents/overview.md) | Agent types, multi-agent teams, supervisor |
-| [Tools](tools/github.md) | GitHub, browser, code intelligence, AST |
-| [Plugins](plugins/overview.md) | Plugin system, creating plugins, marketplace |
-| [Vision & Mobile](vision/grounding.md) | Visual grounding, mobile, OCR, gestures |
-| [VS Code](vscode/installation.md) | Extension features, sidebar, checkpoints, voice |
-| [Advanced](advanced/git-watcher.md) | Git watcher, CI/CD, benchmarks, model routing |
-| [Reference](reference/api.md) | API reference, config, CLI, env vars |
-| [ADRs](adr/index.md) | Architecture decision records |
+| [Getting Started](getting-started/installation.md) | Installation and setup prerequisites |
+| [Quick Start](getting-started/quickstart.md) | Run your first agent, browser, and multi-agent tasks |
+| [API Reference](API_REFERENCE.md) | Core API, tools, and subsystem reference |
+| [Benchmarks](BENCHMARK.md) | Evaluation methodology and benchmark suite |
+| [Migration Guide](MIGRATION_GUIDE.md) | Upgrading and migrating workflows |
+| [Video Demos](VIDEO_DEMOS.md) | Recorded walkthroughs and demos |
+| [ADRs](ADR/001-llm-abstraction.md) | Architecture Decision Records (`ADR/001` – `ADR/005`) |
 
 ---
 
@@ -165,17 +162,17 @@ code --install-extension .
 
 ## 🤝 Contributing
 
-See [Contributing Guidelines](contributing/guidelines.md) for:
-- Development setup
+Contributions are welcome via pull requests on [GitHub](https://github.com/vikassangwal/jarvis-omega):
+- Development setup in [Installation](getting-started/installation.md)
 - Code style (Ruff + MyPy)
-- Testing requirements
+- Testing requirements (`unittest` / `vitest`)
 - PR process
 
 ---
 
 ## 📄 License
 
-MIT License — see [LICENSE](license.md) for details.
+MIT License — see [LICENSE](https://github.com/vikassangwal/jarvis-omega/blob/main/LICENSE) for details.
 
 ---
 

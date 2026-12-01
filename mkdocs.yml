@@ -71,70 +71,17 @@ nav:
   - Getting Started:
       - Installation: getting-started/installation.md
       - Quick Start: getting-started/quickstart.md
-      - Configuration: getting-started/configuration.md
-      - Architecture: getting-started/architecture.md
-  - Core Concepts:
-      - LLM Abstraction: core-concepts/llm-abstraction.md
-      - Sandbox Execution: core-concepts/sandbox.md
-      - Memory System: core-concepts/memory.md
-      - Tool System: core-concepts/tools.md
-  - Agents:
-      - Overview: agents/overview.md
-      - Base Agent: agents/base-agent.md
-      - Orchestrator: agents/orchestrator.md
-      - Executor: agents/executor.md
-      - Self-Correction: agents/self-correction.md
-      - Multi-Agent Teams: agents/multi-agent.md
-      - Supervisor: agents/supervisor.md
-  - Tools:
-      - GitHub Integration: tools/github.md
-      - Browser Automation: tools/browser.md
-      - Code Intelligence: tools/code-intelligence.md
-      - AST Analysis: tools/ast-analysis.md
-      - Dependency Graphs: tools/dependency-graphs.md
-      - Test Runner: tools/test-runner.md
-  - Plugins:
-      - Overview: plugins/overview.md
-      - Creating Plugins: plugins/creating.md
-      - Manifest: plugins/manifest.md
-      - Marketplace: plugins/marketplace.md
-      - Examples: plugins/examples.md
-  - Vision & Mobile:
-      - Visual Grounding: vision/grounding.md
-      - Mobile Automation: vision/mobile.md
-      - OCR: vision/ocr.md
-      - Gestures: vision/gestures.md
-  - VS Code Extension:
-      - Installation: vscode/installation.md
-      - Features: vscode/features.md
-      - Sidebar Views: vscode/sidebar.md
-      - Checkpoints: vscode/checkpoints.md
-      - Voice Control: vscode/voice.md
-  - Advanced:
-      - Git Watcher: advanced/git-watcher.md
-      - CI/CD Integration: advanced/ci-cd.md
-      - Benchmarks: advanced/benchmarks.md
-      - Model Routing: advanced/model-routing.md
-      - Human-in-the-Loop: advanced/human-in-loop.md
-  - Reference:
-      - API Reference: reference/api.md
-      - Configuration: reference/config.md
-      - CLI Commands: reference/cli.md
-      - Environment Variables: reference/env.md
+  - Documentation & Guides:
+      - API Reference: API_REFERENCE.md
+      - Benchmarks: BENCHMARK.md
+      - Migration Guide: MIGRATION_GUIDE.md
+      - Video Demos: VIDEO_DEMOS.md
   - Architecture Decisions:
-      - Overview: adr/index.md
-      - 001 LLM Abstraction: adr/001-llm-abstraction.md
-      - 002 Sandbox Isolation: adr/002-sandbox-isolation.md
-      - 003 Plugin Architecture: adr/003-plugin-architecture.md
-      - 004 Multi-Agent Supervision: adr/004-multi-agent-supervision.md
-      - 005 Visual Grounding: adr/005-visual-grounding.md
-  - Contributing:
-      - Guidelines: contributing/guidelines.md
-      - Development Setup: contributing/development.md
-      - Testing: contributing/testing.md
-      - Code Style: contributing/style.md
-  - Changelog: changelog.md
-  - License: license.md
+      - 001 LLM Abstraction: ADR/001-llm-abstraction.md
+      - 002 Sandbox Isolation: ADR/002-sandbox-isolation.md
+      - 003 Plugin Architecture: ADR/003-plugin-architecture.md
+      - 004 Multi-Agent Supervision: ADR/004-multi-agent-supervision.md
+      - 005 Visual Grounding: ADR/005-visual-grounding.md
 
 extra:
   social:
