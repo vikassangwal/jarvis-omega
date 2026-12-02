@@ -156,7 +156,12 @@ async def get_or_init_tts():
 
 def _ensure_wav_bytes(audio_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
     """Wrap raw PCM bytes in a RIFF/WAV header so browsers can decode/play reliably."""
-    if not audio_bytes or audio_bytes[:4] in (b"RIFF", b"ID3\x03", b"OggS") or audio_bytes[:2] == b"\xff\xfb":
+    if (
+        not audio_bytes
+        or audio_bytes[:4] in (b"RIFF", b"OggS")
+        or audio_bytes.startswith(b"ID3")
+        or audio_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+    ):
         return audio_bytes
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -342,12 +347,13 @@ async def synthesize(request: SynthesizeRequest):
             engine=request.engine,
         )
 
-        if len(result.audio) == 0:
+        raw = result.to_bytes()
+        if not raw:
             raise HTTPException(status_code=500, detail="No audio generated")
 
-        # Convert audio to browser-playable WAV bytes
+        # Convert audio to browser-playable WAV/MP3 bytes
         audio_bytes = _ensure_wav_bytes(
-            result.to_bytes(),
+            raw,
             sample_rate=getattr(result, "sample_rate", 24000) or 24000,
         )
         audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')

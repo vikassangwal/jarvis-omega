@@ -150,6 +150,7 @@ function connectSocket() {
     sharedSocket = ws
 
     ws.onopen = () => {
+      if (sharedSocket !== ws) return
       reconnectAttempts = 0
       reconnectDelay = 1000
       notifyState(true, 'excellent')
@@ -167,6 +168,7 @@ function connectSocket() {
     }
 
     ws.onmessage = (evt) => {
+      if (sharedSocket !== ws) return
       let message: WSMessage
       try {
         message = JSON.parse(evt.data)
@@ -367,10 +369,12 @@ function connectSocket() {
     }
 
     ws.onerror = () => {
+      if (sharedSocket !== ws) return
       notifyState(false, 'poor')
     }
 
     ws.onclose = () => {
+      if (sharedSocket !== ws) return
       sharedSocket = null
       if (pingTimer) {
         clearInterval(pingTimer)
@@ -411,8 +415,13 @@ function disconnectSocket() {
   }
   reconnectAttempts = maxReconnectAttempts
   if (sharedSocket) {
-    sharedSocket.close()
+    const prev = sharedSocket
     sharedSocket = null
+    prev.onopen = null
+    prev.onmessage = null
+    prev.onerror = null
+    prev.onclose = null
+    prev.close()
   }
   notifyState(false, 'disconnected')
 }

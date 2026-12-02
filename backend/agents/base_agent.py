@@ -820,8 +820,17 @@ class BaseAgent(ABC):
 
         # System prompt
         sys_prompt = system_prompt or self.config.system_prompt
+        lang = str(context.metadata.get("language") or "auto").strip()
+        lang_hint = (
+            "Reply naturally in the exact same language or script the user uses "
+            "(for example Hindi, Hinglish, or English). Keep responses concise and direct."
+            if lang.lower() in ("", "auto", "hinglish")
+            else f"Reply clearly and concisely in language '{lang}' unless the user explicitly asks for another language."
+        )
         if sys_prompt:
-            messages.append({"role": "system", "content": sys_prompt})
+            messages.append({"role": "system", "content": f"{sys_prompt}\n\n{lang_hint}"})
+        else:
+            messages.append({"role": "system", "content": lang_hint})
 
         # Short-term memory (recent conversation)
         for mem in context.short_term_memory[-10:]:

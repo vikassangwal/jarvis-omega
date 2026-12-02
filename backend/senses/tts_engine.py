@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import os
 import tempfile
@@ -118,9 +119,12 @@ class TTSResult:
     voice_id: str
     engine: TTSEngineType
     format: str = "wav"
+    raw_bytes: bytes | None = None
 
     def to_bytes(self) -> bytes:
         """Convert audio to bytes for transmission."""
+        if self.raw_bytes is not None:
+            return self.raw_bytes
         # Convert float32 [-1, 1] to int16
         audio_int16 = np.clip(self.audio * 32767, -32768, 32767).astype(np.int16)
         return audio_int16.tobytes()
@@ -298,12 +302,23 @@ class EdgeTTSEngine:
         text: str,
         voice: str | None = None,
         rate: str = "+0%",
-        volume: str = "+0%",
-        pitch: str = "+0Hz",
+        volume: str | float = "+0%",
+        pitch: str | float = "+0Hz",
+        speed: float | None = None,
+        **_kwargs,
     ) -> TTSResult:
         """Synthesize text to speech."""
         voice = voice or self.default_voice
         start = time.time()
+
+        if speed is not None and rate == "+0%":
+            pct = max(-50, min(100, round((float(speed) - 1.0) * 100)))
+            rate = f"{pct:+d}%"
+        if isinstance(pitch, (int, float)):
+            pitch = f"{round(float(pitch) * 2):+d}Hz"
+        if isinstance(volume, (int, float)):
+            vol_pct = max(-50, min(100, round((float(volume) - 1.0) * 50)))
+            volume = f"{vol_pct:+d}%"
 
         # edge-tts accepts rate/volume/pitch directly without injecting raw SSML markup
         communicate = self._edge_tts.Communicate(
@@ -321,30 +336,43 @@ class EdgeTTSEngine:
         try:
             await communicate.save(tmp_path)
 
-            # Load audio
-            import soundfile as sf
-            audio, sr = sf.read(tmp_path)
+            try:
+                import soundfile as sf
+                audio, sr = sf.read(tmp_path)
 
-            # Convert to mono if stereo
-            if len(audio.shape) > 1:
-                audio = audio[:, 0]
+                if len(audio.shape) > 1:
+                    audio = audio[:, 0]
 
-            # Resample to 24kHz if needed
-            if sr != 24000:
-                import librosa
-                audio = librosa.resample(audio, orig_sr=sr, target_sr=24000)
-                sr = 24000
+                if sr != 24000:
+                    import librosa
+                    audio = librosa.resample(audio, orig_sr=sr, target_sr=24000)
+                    sr = 24000
 
-            duration = time.time() - start
+                duration = time.time() - start
 
-            return TTSResult(
-                audio=audio.astype(np.float32),
-                sample_rate=sr,
-                duration=duration,
-                text=text,
-                voice_id=voice,
-                engine=TTSEngineType.EDGE_TTS,
-            )
+                return TTSResult(
+                    audio=audio.astype(np.float32),
+                    sample_rate=sr,
+                    duration=duration,
+                    text=text,
+                    voice_id=voice,
+                    engine=TTSEngineType.EDGE_TTS,
+                )
+            except Exception as decode_err:
+                mp3_bytes = Path(tmp_path).read_bytes()
+                if mp3_bytes:
+                    logger.debug(f"Returning raw Edge-TTS MP3 bytes ({decode_err})")
+                    return TTSResult(
+                        audio=np.array([0.0], dtype=np.float32),
+                        sample_rate=24000,
+                        duration=time.time() - start,
+                        text=text,
+                        voice_id=voice,
+                        engine=TTSEngineType.EDGE_TTS,
+                        format="mp3",
+                        raw_bytes=mp3_bytes,
+                    )
+                raise
 
         finally:
             try:
@@ -649,7 +677,17 @@ class TTSEngine:
         # Default voice profiles per language
         self.default_voices = self.config.get("default_voices", {
             "en": "en-US-AriaNeural",
+            "en-in": "en-IN-NeerjaNeural",
             "hi": "hi-IN-SwaraNeural",
+            "pa": "pa-IN-OjasNeural",
+            "bn": "bn-IN-TanishaaNeural",
+            "mr": "mr-IN-AarohiNeural",
+            "gu": "gu-IN-DhwaniNeural",
+            "ta": "ta-IN-PallaviNeural",
+            "te": "te-IN-ShrutiNeural",
+            "kn": "kn-IN-SapnaNeural",
+            "ml": "ml-IN-SobhanaNeural",
+            "ur": "ur-PK-UzmaNeural",
             "es": "es-ES-ElviraNeural",
             "fr": "fr-FR-DeniseNeural",
             "de": "de-DE-KatjaNeural",
@@ -795,9 +833,23 @@ class TTSEngine:
         # Try primary engine
         if engine in self.engines:
             try:
-                result = await self.engines[engine].synthesize(
-                    text, voice=voice, **engine_kwargs
+                engine_impl = self.engines[engine]
+                sig = inspect.signature(engine_impl.synthesize)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
                 )
+                filtered_kwargs = (
+                    engine_kwargs
+                    if accepts_var_kw
+                    else {k: v for k, v in engine_kwargs.items() if k in sig.parameters}
+                )
+                result = await engine_impl.synthesize(
+                    text, voice=voice, **filtered_kwargs
+                )
+                if result.raw_bytes:
+                    result.voice_id = voice
+                    return result
                 if len(result.audio) > 0:
                     # Post-process audio
                     if apply_effects:

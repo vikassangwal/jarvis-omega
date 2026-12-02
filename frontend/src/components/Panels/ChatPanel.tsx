@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useVegaStore, type ChatMessage } from '@stores/vegaStore'
+import { useSettingsStore } from '@stores/settingsStore'
 import { useWebSocket } from '@hooks/useWebSocket'
 import { useVoice } from '@hooks/useVoice'
 import { Send, X, Loader2, Bot, Check, Volume2, VolumeX, AlertTriangle, ShieldAlert } from 'lucide-react'
@@ -49,9 +50,9 @@ export function ChatPanel() {
   const [approvalBusy, setApprovalBusy] = useState(false)
   const [voiceReplyEnabled, setVoiceReplyEnabled] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('jarvis-voice-reply') === 'true'
+      return localStorage.getItem('jarvis-voice-reply') !== 'false'
     } catch {
-      return false
+      return true
     }
   })
   const voiceReplyRef = useRef(voiceReplyEnabled)
@@ -81,8 +82,14 @@ export function ChatPanel() {
 
     try {
       let replyText = ''
+      const language = useSettingsStore.getState().settings.language || 'auto'
       if (isConnected) {
-        const res = await send('chat', { message: text, message_id: assistantId, stream: true })
+        const res = await send('chat', {
+          message: text,
+          message_id: assistantId,
+          stream: true,
+          context: { language },
+        })
         const extracted = extractReplyText(res)
         const storeMsg = useVegaStore.getState().messages.find((m) => m.id === assistantId)
         replyText = extracted || storeMsg?.content || ''
@@ -103,7 +110,7 @@ export function ChatPanel() {
         const resp = await fetch(chatUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, stream: false }),
+          body: JSON.stringify({ message: text, stream: false, context: { language } }),
         })
         const data = await resp.json().catch(() => null)
         if (!resp.ok) {

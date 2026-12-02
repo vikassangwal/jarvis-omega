@@ -334,10 +334,12 @@ Always think step-by-step. Be concise but thorough in delegation."""
 
         agent_name = self.registry.find_agent_for_task(task)
 
-        # Route direct/simple tasks (and plain conversation) directly without forcing tool execution
-        if self._is_simple_task(task) or (
-            agent_name == "orchestrator" and len(task) < 400 and " and " not in task.lower()
-        ):
+        # Route directly unless user explicitly requests a long multi-step / multi-agent plan
+        is_multi_agent_request = (
+            bool(context.metadata.get("multi_step"))
+            or (len(task) > 500 and " and " in task.lower())
+        )
+        if not is_multi_agent_request or self._is_simple_task(task):
             plan = TaskPlan(
                 task_id=task_id,
                 original_task=task,
@@ -494,7 +496,7 @@ Respond with JSON:
 
         if agent_name == "orchestrator":
             messages = self._build_messages(task, context)
-            response = await self._call_llm(messages)
+            response = await self._call_llm(messages, max_tokens=min(self.config.max_tokens, 1024))
             return {"agent": "orchestrator", "response": response}
 
         agent = self.registry.get_agent(agent_name)
@@ -523,7 +525,7 @@ Respond with JSON:
 
         if agent_name == "orchestrator":
             messages = self._build_messages(task, context)
-            stream = await self._call_llm(messages, stream=True)
+            stream = await self._call_llm(messages, max_tokens=min(self.config.max_tokens, 1024), stream=True)
             async for chunk in stream:
                 yield chunk
             return

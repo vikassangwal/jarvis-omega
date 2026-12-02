@@ -479,12 +479,32 @@ export function SettingsModal({ initialTab = 'general' }: { initialTab?: Setting
           {/* Tab Content */}
           <div className="flex-1 p-6 overflow-y-auto space-y-6">
             {activeTab === 'general' && (
-              <Section title="General Preferences" description="Basic system and behavior preferences">
-                <SettingInput
-                  label="Language"
-                  value={settings.language || 'en'}
+              <Section title="General Preferences" description="Language, Hinglish auto-detection, and system behavior">
+                <SettingSelect
+                  label="AI & Voice Language"
+                  value={settings.language || 'auto'}
+                  options={[
+                    { value: 'auto', label: 'Auto / Hinglish (Match User Language)' },
+                    { value: 'hi', label: 'Hindi (हिन्दी)' },
+                    { value: 'en-IN', label: 'English (India / Hinglish)' },
+                    { value: 'en', label: 'English (US / Global)' },
+                    { value: 'pa', label: 'Punjabi (ਪੰਜਾਬੀ)' },
+                    { value: 'bn', label: 'Bengali (বাংলা)' },
+                    { value: 'mr', label: 'Marathi (मराठी)' },
+                    { value: 'gu', label: 'Gujarati (ગુજરાતી)' },
+                    { value: 'ta', label: 'Tamil (தமிழ்)' },
+                    { value: 'te', label: 'Telugu (తెలుగు)' },
+                    { value: 'kn', label: 'Kannada (ಕನ್ನಡ)' },
+                    { value: 'ml', label: 'Malayalam (മലയാളം)' },
+                    { value: 'ur', label: 'Urdu (اردو)' },
+                    { value: 'ar', label: 'Arabic (العربية)' },
+                    { value: 'es', label: 'Spanish (Español)' },
+                    { value: 'fr', label: 'French (Français)' },
+                    { value: 'de', label: 'German (Deutsch)' },
+                    { value: 'ja', label: 'Japanese (日本語)' },
+                    { value: 'zh', label: 'Chinese (中文)' },
+                  ]}
                   onChange={(val) => updateSettings({ language: val })}
-                  placeholder="en, hi, es..."
                 />
                 <SettingToggle
                   label="Proactive Suggestions"
@@ -1054,18 +1074,22 @@ function InferenceSettingsTab() {
           )}
           {testResult.models && testResult.models.length > 0 && (
             <div className="space-y-1">
-              <span className="text-[11px] text-vega-accent/70">Available models ({testResult.models.length}):</span>
+              <span className="text-[11px] text-vega-accent/70">
+                Available models ({testResult.models.length}) — click to select:
+              </span>
               <div className="flex flex-wrap gap-1">
-                {testResult.models.slice(0, 8).map((model) => (
-                  <span
+                {testResult.models.slice(0, 12).map((model) => (
+                  <button
                     key={model}
-                    className="px-1.5 py-0.5 rounded bg-vega-bg border border-vega-border font-mono text-[10px] text-vega-accent"
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, defaultModel: model }))}
+                    className="px-1.5 py-0.5 rounded bg-vega-bg border border-vega-border hover:border-vega-accent font-mono text-[10px] text-vega-accent transition-colors"
                   >
                     {model}
-                  </span>
+                  </button>
                 ))}
-                {testResult.models.length > 8 && (
-                  <span className="text-[10px] text-vega-accent/60">+{testResult.models.length - 8} more</span>
+                {testResult.models.length > 12 && (
+                  <span className="text-[10px] text-vega-accent/60">+{testResult.models.length - 12} more</span>
                 )}
               </div>
             </div>

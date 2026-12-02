@@ -55,12 +55,28 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return win.SpeechRecognition || win.webkitSpeechRecognition || null
 }
 
-function normalizeRecognitionLang(lang?: string): string {
-  if (!lang) return 'en-US'
+function normalizeRecognitionLang(lang?: string, sampleText?: string): string {
+  if (!lang || lang.toLowerCase() === 'auto' || lang.toLowerCase() === 'hinglish') {
+    if (sampleText && /[\u0900-\u097F]/.test(sampleText)) {
+      return 'hi-IN'
+    }
+    return 'en-IN'
+  }
   if (lang.includes('-')) return lang
   const map: Record<string, string> = {
     en: 'en-US',
+    'en-in': 'en-IN',
     hi: 'hi-IN',
+    pa: 'pa-IN',
+    bn: 'bn-IN',
+    mr: 'mr-IN',
+    gu: 'gu-IN',
+    ta: 'ta-IN',
+    te: 'te-IN',
+    kn: 'kn-IN',
+    ml: 'ml-IN',
+    ur: 'ur-PK',
+    ar: 'ar-SA',
     es: 'es-ES',
     fr: 'fr-FR',
     de: 'de-DE',
@@ -68,6 +84,41 @@ function normalizeRecognitionLang(lang?: string): string {
     zh: 'zh-CN',
   }
   return map[lang.toLowerCase()] || lang
+}
+
+function getEdgeVoiceForLang(langCode: string, fallbackVoice?: string): string {
+  const voiceMap: Record<string, string> = {
+    'hi-IN': 'hi-IN-SwaraNeural',
+    'en-IN': 'en-IN-NeerjaNeural',
+    'en-US': 'en-US-AriaNeural',
+    'pa-IN': 'pa-IN-OjasNeural',
+    'bn-IN': 'bn-IN-TanishaaNeural',
+    'mr-IN': 'mr-IN-AarohiNeural',
+    'gu-IN': 'gu-IN-DhwaniNeural',
+    'ta-IN': 'ta-IN-PallaviNeural',
+    'te-IN': 'te-IN-ShrutiNeural',
+    'kn-IN': 'kn-IN-SapnaNeural',
+    'ml-IN': 'ml-IN-SobhanaNeural',
+    'ur-PK': 'ur-PK-UzmaNeural',
+    'ar-SA': 'ar-SA-ZariyahNeural',
+    'es-ES': 'es-ES-ElviraNeural',
+    'fr-FR': 'fr-FR-DeniseNeural',
+    'de-DE': 'de-DE-KatjaNeural',
+    'ja-JP': 'ja-JP-NanamiNeural',
+    'zh-CN': 'zh-CN-XiaoxiaoNeural',
+  }
+  return voiceMap[langCode] || fallbackVoice || 'en-US-AriaNeural'
+}
+
+function cleanTextForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' code block ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[*_~>#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -415,10 +466,23 @@ export function useVoice(): UseVoiceReturn {
 
   const speakWithBrowserFallback = useCallback(
     (text: string) => {
+      const cleaned = cleanTextForSpeech(text)
+      if (!cleaned) {
+        setSpeaking(false)
+        return
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel()
-        const utterance = new SpeechSynthesisUtterance(text)
-        utterance.lang = normalizeRecognitionLang(settings.language)
+        const utterance = new SpeechSynthesisUtterance(cleaned)
+        const targetLang = normalizeRecognitionLang(settings.language, cleaned)
+        utterance.lang = targetLang
+        const voices = window.speechSynthesis.getVoices()
+        const matchedVoice =
+          voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith(targetLang.split('-')[0].toLowerCase()))
+        if (matchedVoice) {
+          utterance.voice = matchedVoice
+        }
         utterance.rate = settings.voiceSpeed || 1.0
         utterance.pitch = Math.max(0.5, Math.min(2, 1 + (settings.voicePitch || 0) / 10))
         utterance.volume = Math.max(0, Math.min(1, settings.voiceVolume ?? 1))
@@ -434,16 +498,21 @@ export function useVoice(): UseVoiceReturn {
 
   const speak = useCallback(
     async (text: string, _options?: { emotion?: string; priority?: number }) => {
-      if (!text.trim()) return
+      const cleaned = cleanTextForSpeech(text)
+      if (!cleaned) return
 
       cancelSpeech()
       setSpeaking(true)
 
+      const resolvedLocale = normalizeRecognitionLang(settings.language, cleaned)
+      const shortLang = resolvedLocale.split('-')[0] || 'en'
+      const edgeVoice = getEdgeVoiceForLang(resolvedLocale, settings.voiceId)
+
       try {
         const data = await getVoiceApi().synthesize({
-          text,
-          language: settings.language || 'en',
-          voice: settings.voiceId || 'en-US-AriaNeural',
+          text: cleaned,
+          language: shortLang,
+          voice: edgeVoice,
           speed: settings.voiceSpeed,
           pitch: settings.voicePitch,
           volume: settings.voiceVolume,
@@ -460,7 +529,13 @@ export function useVoice(): UseVoiceReturn {
           bytes[i] = binary.charCodeAt(i)
         }
 
-        const audioBlob = new Blob([bytes], { type: 'audio/wav' })
+        const isWav =
+          bytes.length >= 4 &&
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x46
+        const audioBlob = new Blob([bytes], { type: isWav ? 'audio/wav' : 'audio/mpeg' })
         const audioUrl = URL.createObjectURL(audioBlob)
         const audio = new Audio(audioUrl)
         currentAudioRef.current = audio
