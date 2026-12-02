@@ -120,6 +120,7 @@ class AppState:
         self.llm_client = None
         self.voice_engine = None
         self.vision_engine = None
+        self.scheduler = None
         self.circuit_breakers: dict[str, Any] = {}
         self.background_tasks: set[asyncio.Task] = set()
         self.shutdown_event = asyncio.Event()
@@ -421,7 +422,18 @@ class WebSocketManager:
         if not message_text:
             return {"error": "Message is required"}
 
+        started = time.perf_counter()
         try:
+            from core.skills_and_traces import get_efficiency_tracker, get_skill_registry
+            from core.inference_providers import get_inference_manager
+            mgr = get_inference_manager()
+            active_prov = mgr.get_active_provider()
+            prov_id = active_prov.id if active_prov else mgr.active_provider_id
+            model_id = active_prov.default_model if active_prov else "default"
+            matched_skill = get_skill_registry().match_skill(message_text)
+            if matched_skill and "skill_instructions" not in context:
+                context["skill_instructions"] = matched_skill["instructions"]
+
             if stream:
                 full_text = ""
                 async for chunk in app_state.orchestrator.chat_stream(message_text, context):
@@ -444,6 +456,16 @@ class WebSocketManager:
                         "done": True,
                     },
                 })
+                get_efficiency_tracker().record(
+                    kind="ws_chat_stream",
+                    prompt=message_text,
+                    response=full_text,
+                    provider=prov_id,
+                    model=model_id,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    success=True,
+                    skill_used=matched_skill["id"] if matched_skill else None,
+                )
                 return {"status": "streamed", "message_id": message_id, "response": full_text}
 
             result = await app_state.orchestrator.chat(message_text, context, stream=False)
@@ -451,6 +473,17 @@ class WebSocketManager:
             if not isinstance(content, str):
                 import json as _json
                 content = _json.dumps(content, default=str)
+
+            get_efficiency_tracker().record(
+                kind="ws_chat",
+                prompt=message_text,
+                response=content,
+                provider=prov_id,
+                model=model_id,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                success=True,
+                skill_used=matched_skill["id"] if matched_skill else None,
+            )
 
             await self.connection_manager.send_personal_message(client_id, {
                 "type": "chat_response",
@@ -462,6 +495,17 @@ class WebSocketManager:
             })
             return {"status": "ok", "message_id": message_id, "response": content, "raw": result}
         except Exception as exc:
+            try:
+                from core.skills_and_traces import get_efficiency_tracker
+                get_efficiency_tracker().record(
+                    kind="ws_chat",
+                    prompt=message_text,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    success=False,
+                    error=str(exc),
+                )
+            except Exception:
+                pass
             err_msg = f"Chat error: {exc}"
             logger.error(err_msg)
             return {"error": str(exc), "message_id": message_id}
@@ -684,6 +728,17 @@ async def startup() -> None:
         task.add_done_callback(app_state.background_tasks.discard)
         logger.info("✅ Proactive monitor started")
 
+        # Start scheduled routines engine
+        from core.scheduler import get_scheduler
+        app_state.scheduler = get_scheduler()
+        app_state.scheduler.attach(
+            orchestrator=app_state.orchestrator,
+            metrics_collector=lambda: _collect_system_metrics(0.1),
+            notifier=app_state.websocket_manager.broadcast_notification if app_state.websocket_manager else None,
+        )
+        await app_state.scheduler.start()
+        logger.info("✅ Agent scheduler started")
+
         logger.info("🎉 JARVIS OMEGA startup complete!")
 
     except Exception as e:
@@ -702,6 +757,10 @@ async def shutdown() -> None:
         await asyncio.gather(*app_state.background_tasks, return_exceptions=True)
 
     # Shutdown components in reverse order
+    if app_state.scheduler:
+        await app_state.scheduler.stop()
+        logger.info("✅ Agent scheduler stopped")
+
     if app_state.vision_engine:
         await app_state.vision_engine.stop()
         logger.info("✅ Vision engine stopped")
@@ -1268,21 +1327,175 @@ async def chat(request: Request) -> dict[str, Any]:
             content={"error": "Orchestrator not initialized"},
         )
 
+    started = time.perf_counter()
     try:
+        from core.skills_and_traces import get_efficiency_tracker, get_skill_registry
+        from core.inference_providers import get_inference_manager
+        mgr = get_inference_manager()
+        active_prov = mgr.get_active_provider()
+        prov_id = active_prov.id if active_prov else mgr.active_provider_id
+        model_id = active_prov.default_model if active_prov else "default"
+        matched_skill = get_skill_registry().match_skill(message)
+        if matched_skill and isinstance(context, dict) and "skill_instructions" not in context:
+            context["skill_instructions"] = matched_skill["instructions"]
+
         if stream:
             async def event_stream():
+                chunks: list[str] = []
                 async for chunk in app_state.orchestrator.chat_stream(message, context):
+                    chunks.append(chunk)
                     yield chunk
+                get_efficiency_tracker().record(
+                    kind="http_chat_stream",
+                    prompt=message,
+                    response="".join(chunks),
+                    provider=prov_id,
+                    model=model_id,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    success=True,
+                    skill_used=matched_skill["id"] if matched_skill else None,
+                )
             return StreamingResponse(event_stream(), media_type="text/plain")
 
         result = await app_state.orchestrator.chat(message, context, stream=False)
+        reply_text = result.get("response") if isinstance(result, dict) and "response" in result else str(result)
+        get_efficiency_tracker().record(
+            kind="http_chat",
+            prompt=message,
+            response=str(reply_text),
+            provider=prov_id,
+            model=model_id,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            success=True,
+            skill_used=matched_skill["id"] if matched_skill else None,
+        )
         return result
     except Exception as exc:
+        try:
+            from core.skills_and_traces import get_efficiency_tracker
+            get_efficiency_tracker().record(
+                kind="http_chat",
+                prompt=message,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                success=False,
+                error=str(exc),
+            )
+        except Exception:
+            pass
         logger.error(f"POST /api/v1/chat failed: {exc}")
         return JSONResponse(
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={"error": str(exc)},
         )
+
+
+@app.get("/api/v1/schedules/presets", tags=["Automation"])
+async def list_schedule_presets() -> dict[str, Any]:
+    from core.scheduler import get_scheduler
+    return {"presets": get_scheduler().list_presets()}
+
+
+@app.get("/api/v1/schedules", tags=["Automation"])
+async def list_schedules(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.scheduler import get_scheduler
+    return {"schedules": get_scheduler().list_schedules()}
+
+
+@app.post("/api/v1/schedules", tags=["Automation"])
+async def upsert_schedule_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.scheduler import get_scheduler
+    body = await request.json()
+    return {"schedule": get_scheduler().upsert_schedule(body)}
+
+
+@app.patch("/api/v1/schedules/{schedule_id}", tags=["Automation"])
+async def patch_schedule_api(schedule_id: str, request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.scheduler import get_scheduler
+    body = await request.json()
+    updated = get_scheduler().update_schedule(schedule_id, body)
+    if not updated:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": "Schedule not found"})
+    return {"schedule": updated}
+
+
+@app.post("/api/v1/schedules/{schedule_id}/run", tags=["Automation"])
+async def run_schedule_now_api(schedule_id: str, request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.scheduler import get_scheduler
+    sched = get_scheduler()
+    sched.attach(
+        orchestrator=app_state.orchestrator,
+        metrics_collector=lambda: _collect_system_metrics(0.1),
+        notifier=app_state.websocket_manager.broadcast_notification if app_state.websocket_manager else None,
+    )
+    try:
+        return {"schedule": await sched.run_now(schedule_id)}
+    except KeyError as exc:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": str(exc)})
+
+
+@app.delete("/api/v1/schedules/{schedule_id}", tags=["Automation"])
+async def delete_schedule_api(schedule_id: str, request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.scheduler import get_scheduler
+    if not get_scheduler().delete_schedule(schedule_id):
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": "Schedule not found"})
+    return {"status": "deleted", "id": schedule_id}
+
+
+@app.get("/api/v1/skills", tags=["Skills"])
+async def list_skills_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.skills_and_traces import get_skill_registry
+    return {"skills": get_skill_registry().list_skills()}
+
+
+@app.post("/api/v1/skills", tags=["Skills"])
+async def upsert_skill_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.skills_and_traces import get_skill_registry
+    body = await request.json()
+    try:
+        return {"skill": get_skill_registry().upsert_skill(body)}
+    except ValueError as exc:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(exc)})
+
+
+@app.post("/api/v1/skills/reload", tags=["Skills"])
+async def reload_skills_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.skills_and_traces import get_skill_registry
+    reg = get_skill_registry()
+    reg.reload()
+    return {"skills": reg.list_skills()}
+
+
+@app.get("/api/v1/traces", tags=["Efficiency"])
+async def list_traces_api(request: Request, limit: int = 30) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.skills_and_traces import get_efficiency_tracker
+    return {"traces": get_efficiency_tracker().list_traces(limit=limit)}
+
+
+@app.get("/api/v1/efficiency", tags=["Efficiency"])
+async def get_efficiency_summary_api(request: Request) -> dict[str, Any]:
+    if (auth_err := _require_http_auth(request)) is not None:
+        return auth_err
+    from core.skills_and_traces import get_efficiency_tracker
+    tracker = get_efficiency_tracker()
+    return {"summary": tracker.get_summary(), "recent": tracker.list_traces(limit=10)}
 
 
 @app.get("/api/v1/system", tags=["System"])

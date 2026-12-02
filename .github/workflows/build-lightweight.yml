@@ -1,5 +1,8 @@
 name: Lightweight Build - Minimal Storage, All Features
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main]

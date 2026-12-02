@@ -12,7 +12,7 @@ import { useSettingsStore } from './stores/settingsStore'
 import { SystemPanel, VisionPanel, ChatPanel, TaskPanel, NotificationPanel } from './components/Panels'
 import './styles/globals.css'
 
-type SettingsTab = 'general' | 'voice' | 'vision' | 'system' | 'inference' | 'about'
+type SettingsTab = 'general' | 'voice' | 'vision' | 'system' | 'inference' | 'automation' | 'about'
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode; fallback?: React.ReactNode },

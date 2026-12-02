@@ -832,6 +832,10 @@ class BaseAgent(ABC):
         else:
             messages.append({"role": "system", "content": lang_hint})
 
+        skill_inst = str(context.metadata.get("skill_instructions") or "").strip()
+        if skill_inst:
+            messages.append({"role": "system", "content": f"Active Skill Guidance:\n{skill_inst}"})
+
         # Short-term memory (recent conversation)
         for mem in context.short_term_memory[-10:]:
             if "role" in mem and "content" in mem:

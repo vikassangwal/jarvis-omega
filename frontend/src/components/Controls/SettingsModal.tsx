@@ -14,6 +14,10 @@ import {
   Key,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Zap,
+  Play,
+  Plus,
 } from 'lucide-react'
 import { useVegaStore } from '../../stores/vegaStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -24,7 +28,7 @@ const API_BASE =
     ? 'http://127.0.0.1:8080'
     : ''
 
-type SettingsTab = 'general' | 'voice' | 'vision' | 'system' | 'inference' | 'about'
+type SettingsTab = 'general' | 'voice' | 'vision' | 'system' | 'inference' | 'automation' | 'about'
 type InferenceProtocol = 'openai_compatible' | 'anthropic' | 'gemini' | 'ollama' | 'custom_http'
 
 interface InferenceProvider {
@@ -466,6 +470,15 @@ export function SettingsModal({ initialTab = 'general' }: { initialTab?: Setting
               Inference / APIs
             </button>
             <button
+              onClick={() => setActiveTab('automation')}
+              className={`shrink-0 sm:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                activeTab === 'automation' ? 'bg-vega-accent/20 text-vega-accent' : 'text-vega-accent/60 hover:text-white hover:bg-vega-border/30'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              Automation & Skills
+            </button>
+            <button
               onClick={() => setActiveTab('about')}
               className={`shrink-0 sm:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
                 activeTab === 'about' ? 'bg-vega-accent/20 text-vega-accent' : 'text-vega-accent/60 hover:text-white hover:bg-vega-border/30'
@@ -627,6 +640,8 @@ export function SettingsModal({ initialTab = 'general' }: { initialTab?: Setting
             )}
 
             {activeTab === 'inference' && <InferenceSettingsTab />}
+
+            {activeTab === 'automation' && <AutomationSkillsTab />}
 
             {activeTab === 'about' && (
               <Section title="About JARVIS OMEGA" description="System information and credits">
@@ -1303,6 +1318,299 @@ function SettingSlider({ label, value, onChange, min, max, step = 1 }: { label: 
         onChange={(e) => onChange(Number(e.target.value))}
         className="w-full h-1.5 bg-vega-border rounded-lg appearance-none accent-vega-accent cursor-pointer"
       />
+    </div>
+  )
+}
+
+interface ScheduledRoutineItem {
+  id: string
+  name: string
+  description?: string
+  preset_type?: string
+  interval_seconds: number
+  prompt?: string
+  enabled: boolean
+  last_status?: string
+  last_output?: string
+  run_count?: number
+}
+
+interface SkillItem {
+  id: string
+  name: string
+  description?: string
+  category?: string
+  triggers?: string[]
+  instructions?: string
+  source?: string
+}
+
+interface EfficiencySummary {
+  total_runs: number
+  success_count: number
+  success_rate_pct: number
+  avg_latency_ms: number
+  avg_tokens_per_sec: number
+  total_tokens_est: number
+}
+
+function AutomationSkillsTab() {
+  const [schedules, setSchedules] = useState<ScheduledRoutineItem[]>([])
+  const [skills, setSkills] = useState<SkillItem[]>([])
+  const [efficiency, setEfficiency] = useState<EfficiencySummary | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [newSkillName, setNewSkillName] = useState('')
+  const [newSkillTrigger, setNewSkillTrigger] = useState('')
+  const [newSkillInstructions, setNewSkillInstructions] = useState('')
+
+  const loadAll = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [schedData, skillData, effData] = await Promise.all([
+        apiRequest<{ schedules?: ScheduledRoutineItem[] }>('/api/v1/schedules'),
+        apiRequest<{ skills?: SkillItem[] }>('/api/v1/skills'),
+        apiRequest<{ summary?: EfficiencySummary }>('/api/v1/efficiency'),
+      ])
+      setSchedules(schedData.schedules ?? [])
+      setSkills(skillData.skills ?? [])
+      setEfficiency(effData.summary ?? null)
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed loading automation data' })
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadAll()
+  }, [loadAll])
+
+  const handleToggleSchedule = async (item: ScheduledRoutineItem) => {
+    setBusyId(item.id)
+    setBanner(null)
+    try {
+      const res = await apiRequest<{ schedule: ScheduledRoutineItem }>(`/api/v1/schedules/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: !item.enabled }),
+      })
+      setSchedules((prev) => prev.map((s) => (s.id === item.id ? res.schedule : s)))
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed updating schedule' })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleRunNow = async (item: ScheduledRoutineItem) => {
+    setBusyId(`run-${item.id}`)
+    setBanner(null)
+    try {
+      const res = await apiRequest<{ schedule: ScheduledRoutineItem }>(`/api/v1/schedules/${encodeURIComponent(item.id)}/run`, {
+        method: 'POST',
+      })
+      setSchedules((prev) => prev.map((s) => (s.id === item.id ? res.schedule : s)))
+      setBanner({ type: 'ok', text: `${item.name} completed: ${res.schedule.last_output || 'OK'}` })
+      void loadAll()
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Routine execution failed' })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleAddSkill = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!newSkillName.trim()) return
+    setBusyId('add-skill')
+    setBanner(null)
+    try {
+      const res = await apiRequest<{ skill: SkillItem }>('/api/v1/skills', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newSkillName.trim(),
+          triggers: newSkillTrigger
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean),
+          instructions: newSkillInstructions.trim(),
+          description: newSkillInstructions.trim().slice(0, 120) || 'Custom user skill',
+        }),
+      })
+      setSkills((prev) => [...prev.filter((s) => s.id !== res.skill.id), res.skill])
+      setNewSkillName('')
+      setNewSkillTrigger('')
+      setNewSkillInstructions('')
+      setBanner({ type: 'ok', text: `Skill "${res.skill.name}" saved.` })
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed saving skill' })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs text-vega-accent/80">
+          <Zap className="w-4 h-4 text-vega-accent" />
+          <span>Scheduled Agent Routines, Modular Skills &amp; Trace Efficiency</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadAll()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-vega-border text-xs text-vega-accent hover:border-vega-accent disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
+      </div>
+
+      {banner && (
+        <div
+          className={`px-3 py-2 rounded-lg border text-xs ${
+            banner.type === 'err'
+              ? 'bg-vega-red/10 border-vega-red/40 text-vega-red'
+              : 'bg-vega-green/10 border-vega-green/40 text-vega-green'
+          }`}
+        >
+          {banner.text}
+        </div>
+      )}
+
+      {efficiency && (
+        <Section title="Efficiency &amp; Trace Metrics" description="Real-time throughput and latency tracked across CLI, WebSocket, and HTTP runs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="p-3 rounded-lg bg-vega-bg border border-vega-border">
+              <div className="text-[11px] text-vega-accent/60">Total Traces</div>
+              <div className="text-lg font-mono font-semibold text-white">{efficiency.total_runs}</div>
+            </div>
+            <div className="p-3 rounded-lg bg-vega-bg border border-vega-border">
+              <div className="text-[11px] text-vega-accent/60">Success Rate</div>
+              <div className="text-lg font-mono font-semibold text-vega-green">{efficiency.success_rate_pct}%</div>
+            </div>
+            <div className="p-3 rounded-lg bg-vega-bg border border-vega-border">
+              <div className="text-[11px] text-vega-accent/60">Avg Latency</div>
+              <div className="text-lg font-mono font-semibold text-vega-accent">{Math.round(efficiency.avg_latency_ms)} ms</div>
+            </div>
+            <div className="p-3 rounded-lg bg-vega-bg border border-vega-border">
+              <div className="text-[11px] text-vega-accent/60">Throughput</div>
+              <div className="text-lg font-mono font-semibold text-white">{efficiency.avg_tokens_per_sec} tok/s</div>
+            </div>
+          </div>
+        </Section>
+      )}
+
+      <Section title="Scheduled Agents" description="Background routines like Morning Digest &amp; Monitor Operative">
+        <div className="space-y-2.5">
+          {schedules.map((item) => (
+            <div key={item.id} className="p-3 rounded-xl bg-vega-bg/70 border border-vega-border space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-white">{item.name}</span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-vega-panel border border-vega-border text-vega-accent/80">
+                      every {item.interval_seconds}s
+                    </span>
+                    {item.run_count ? (
+                      <span className="text-[10px] font-mono text-vega-accent/60">runs: {item.run_count}</span>
+                    ) : null}
+                  </div>
+                  {item.description && <p className="text-xs text-vega-accent/60 mt-0.5">{item.description}</p>}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunNow(item)}
+                    disabled={busyId !== null}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-vega-accent/15 border border-vega-accent/40 text-xs text-vega-accent hover:bg-vega-accent/25 disabled:opacity-50"
+                  >
+                    <Play className="w-3 h-3" />
+                    {busyId === `run-${item.id}` ? 'Running...' : 'Run Now'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleSchedule(item)}
+                    disabled={busyId !== null}
+                    className={`px-2.5 py-1 rounded-lg text-xs border transition-colors ${
+                      item.enabled
+                        ? 'bg-vega-green/15 border-vega-green/40 text-vega-green'
+                        : 'bg-vega-panel border-vega-border text-vega-accent/60'
+                    }`}
+                  >
+                    {item.enabled ? 'Enabled' : 'Paused'}
+                  </button>
+                </div>
+              </div>
+              {item.last_output && (
+                <p className="text-xs font-mono text-white/80 bg-vega-panel/70 p-2 rounded border border-vega-border/60 break-words">
+                  {item.last_output}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      </Section>
+
+      <Section title="Loaded Skills" description="Automatic prompt-triggered skills loaded from built-ins &amp; skills/*.md">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {skills.map((skill) => (
+            <div key={skill.id} className="p-3 rounded-lg bg-vega-bg border border-vega-border space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">{skill.name}</span>
+                <span className="text-[10px] font-mono text-vega-accent/70">{skill.category || 'skill'}</span>
+              </div>
+              {skill.description && <p className="text-[11px] text-vega-accent/60">{skill.description}</p>}
+              {skill.triggers && skill.triggers.length > 0 && (
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {skill.triggers.slice(0, 4).map((trig) => (
+                    <span key={trig} className="px-1.5 py-0.5 rounded bg-vega-panel border border-vega-border text-[10px] font-mono text-vega-accent/80">
+                      {trig}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <form onSubmit={(e) => void handleAddSkill(e)} className="pt-3 border-t border-vega-border/60 space-y-2.5">
+          <div className="text-xs font-medium text-white">Add Custom Skill</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <input
+              type="text"
+              value={newSkillName}
+              onChange={(e) => setNewSkillName(e.target.value)}
+              placeholder="Skill name (e.g. Deploy Reviewer)"
+              className="px-3 py-1.5 rounded-lg bg-vega-bg border border-vega-border text-white text-xs focus:outline-none focus:border-vega-accent"
+            />
+            <input
+              type="text"
+              value={newSkillTrigger}
+              onChange={(e) => setNewSkillTrigger(e.target.value)}
+              placeholder="Triggers (comma separated, e.g. deploy, release)"
+              className="px-3 py-1.5 rounded-lg bg-vega-bg border border-vega-border text-white text-xs focus:outline-none focus:border-vega-accent"
+            />
+          </div>
+          <textarea
+            rows={2}
+            value={newSkillInstructions}
+            onChange={(e) => setNewSkillInstructions(e.target.value)}
+            placeholder="Instructions for JARVIS when triggered..."
+            className="w-full px-3 py-1.5 rounded-lg bg-vega-bg border border-vega-border text-white text-xs focus:outline-none focus:border-vega-accent"
+          />
+          <button
+            type="submit"
+            disabled={busyId !== null || !newSkillName.trim()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-vega-accent text-black text-xs font-semibold hover:bg-vega-accent-bright disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Save Skill
+          </button>
+        </form>
+      </Section>
     </div>
   )
 }
