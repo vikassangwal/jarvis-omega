@@ -277,13 +277,18 @@ export function useVoice(): UseVoiceReturn {
     try {
       // 1. Set up microphone stream + AnalyserNode for RMS volume metering & fallback recording
       if (hasMediaCapture) {
+        const selectedDeviceId = useVegaStore.getState().selectedAudioInputId
+        const audioConstraints: MediaTrackConstraints = {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          ...(selectedDeviceId && selectedDeviceId !== 'default'
+            ? { deviceId: { ideal: selectedDeviceId } }
+            : {}),
+        }
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-          },
+          audio: audioConstraints,
         })
         mediaStreamRef.current = stream
 

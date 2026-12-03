@@ -16,22 +16,26 @@ Security Features:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
+import hmac
+import json
 import logging
+import math
 import os
 import signal
 import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import uvicorn
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 try:
@@ -62,8 +66,8 @@ except ImportError:
         return b"# prometheus_client not installed\n"
 
 from config import get_settings, settings
-from security.anonymizer import get_anonymizer
-from security.auth import get_auth_manager
+from security.anonymizer import EntityType, get_anonymizer
+from security.auth import AuthClaims, get_auth_manager
 from api.voice_routes import router as voice_router
 
 # Configure logging (ensure log directory exists first)
@@ -121,6 +125,7 @@ class AppState:
         self.voice_engine = None
         self.vision_engine = None
         self.scheduler = None
+        self.resource_scheduler = None
         self.circuit_breakers: dict[str, Any] = {}
         self.background_tasks: set[asyncio.Task] = set()
         self.shutdown_event = asyncio.Event()
@@ -133,8 +138,266 @@ class AppState:
 app_state = AppState()
 
 # =============================================================================
+# AUTHENTICATION, RBAC, RATE LIMITING & PII HELPERS
+# =============================================================================
+
+PUBLIC_HTTP_PATHS: frozenset[str] = frozenset({
+    "/health/live",
+    "/api/v1/auth/token",
+    "/api/v1/auth/login",
+})
+
+VALID_ROLES: frozenset[str] = frozenset({"viewer", "user", "operator", "admin", "voice"})
+ROLE_HIERARCHY: dict[str, int] = {
+    "viewer": 0,
+    "user": 1,
+    "voice": 1,
+    "operator": 2,
+    "admin": 3,
+}
+
+_READ_ROLES = ("viewer", "user", "operator", "admin")
+_USER_ROLES = ("user", "operator", "admin")
+_OPERATOR_ROLES = ("operator", "admin")
+_ADMIN_ROLES = ("admin",)
+
+_PII_ENTITY_TYPES: list[EntityType] = [
+    EntityType.EMAIL,
+    EntityType.PHONE,
+    EntityType.SSN,
+    EntityType.CREDIT_CARD,
+    EntityType.PASSPORT,
+    EntityType.API_KEY,
+    EntityType.JWT_TOKEN,
+    EntityType.PASSWORD,
+    EntityType.PRIVATE_KEY,
+    EntityType.ACCESS_TOKEN,
+    EntityType.BEARER_TOKEN,
+    EntityType.AWS_KEY,
+    EntityType.GITHUB_TOKEN,
+    EntityType.GITLAB_TOKEN,
+    EntityType.SLACK_TOKEN,
+    EntityType.DISCORD_TOKEN,
+    EntityType.DATABASE_URL,
+    EntityType.CONNECTION_STRING,
+]
+
+_SKIP_ANONYMIZE_PATHS: frozenset[str] = frozenset({
+    "/api/v1/auth/token",
+    "/api/v1/auth/login",
+    "/openapi.json",
+    "/docs",
+    "/redoc",
+    "/health/live",
+    "/metrics",
+})
+_SKIP_ANONYMIZE_KEYS: frozenset[str] = frozenset({
+    "audio_base64",
+    "image_base64",
+    "frame_data",
+    "access_token",
+})
+_MAX_ANONYMIZE_BODY_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+def _is_auth_required() -> bool:
+    """Return True when HTTP/WS authentication must be enforced (always in production)."""
+    cfg = get_settings()
+    return bool(cfg.require_auth or cfg.environment.strip().lower() == "production")
+
+
+def _authenticate_token(token: str) -> Optional[AuthClaims]:
+    """Verify a Bearer JWT or API key against current config and AuthManager."""
+    if not token:
+        return None
+    cfg = get_settings()
+    configured_api_key = cfg.api_key or os.getenv("JARVIS_API_KEY", "")
+    if cfg.environment.strip().lower() == "production" and not (
+        cfg.jwt_secret or configured_api_key or os.getenv("JWT_SECRET", "")
+    ):
+        return None
+    if configured_api_key and hmac.compare_digest(token, configured_api_key):
+        return AuthClaims(
+            subject="api_key_client",
+            role="admin",
+            issued_at=int(time.time()),
+            expires_at=0,
+        )
+    return get_auth_manager().verify_token(token)
+
+
+def _extract_http_token(request: Request) -> str:
+    """Extract Bearer JWT or X-API-Key token from HTTP request headers."""
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header.split(" ", 1)[1].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+async def verify_http_auth(request: Request) -> AuthClaims:
+    """Centralized FastAPI dependency verifying HTTP authentication."""
+    existing = getattr(request.state, "auth_claims", None)
+    if isinstance(existing, AuthClaims):
+        return existing
+
+    token = _extract_http_token(request)
+    claims = _authenticate_token(token)
+    if claims is None:
+        if _is_auth_required():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        claims = AuthClaims(subject="dev_local", role="operator")
+
+    request.state.auth_claims = claims
+    return claims
+
+
+def require_role(*allowed_roles: str):
+    """FastAPI dependency factory enforcing RBAC role authorization."""
+    allowed = set(allowed_roles)
+
+    async def _dependency(claims: AuthClaims = Depends(verify_http_auth)) -> AuthClaims:
+        if allowed and claims.role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role '{claims.role}' is not authorized for this resource",
+            )
+        return claims
+
+    return _dependency
+
+
+def _redact_json_value(value: Any, anonymizer: Any) -> Any:
+    """Recursively redact PII strings in JSON structures while skipping binary media keys."""
+    if isinstance(value, str):
+        redacted, _ = anonymizer.anonymize(value, entity_types=_PII_ENTITY_TYPES)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_json_value(item, anonymizer) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _SKIP_ANONYMIZE_KEYS:
+                out[k] = v
+            else:
+                out[k] = _redact_json_value(v, anonymizer)
+        return out
+    return value
+
+
+def _anonymize_for_cloud(text: str, active_provider: Any) -> tuple[str, bool]:
+    """Anonymize outbound chat prompt before sending to a non-local cloud provider."""
+    cfg = get_settings()
+    if not cfg.security.auto_anonymize or not text:
+        return text, False
+    protocol = getattr(getattr(active_provider, "protocol", None), "value", None)
+    if active_provider is None or protocol == "ollama":
+        return text, False
+    anonymized, meta = get_anonymizer().anonymize(text, entity_types=_PII_ENTITY_TYPES)
+    return anonymized, bool(meta.get("replacements_made", 0))
+
+
+class SlidingWindowRateLimiter:
+    """In-memory sliding window rate limiter keyed by (client_ip, path)."""
+
+    def __init__(self) -> None:
+        self._buckets: dict[tuple[str, str], collections.deque[float]] = collections.defaultdict(
+            collections.deque
+        )
+        self._lock = asyncio.Lock()
+
+    async def check(self, client_ip: str, path: str, limit: int, window_seconds: int) -> tuple[bool, int, int]:
+        """Record a request if under limit; return (allowed, remaining, retry_after_seconds)."""
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        key = (client_ip, path)
+
+        async with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+
+            if len(bucket) >= limit:
+                retry_after = max(1, int(math.ceil(bucket[0] + window_seconds - now)))
+                return False, 0, retry_after
+
+            bucket.append(now)
+            remaining = max(0, limit - len(bucket))
+
+            # Bound memory if many unique IP/path keys accumulate
+            if len(self._buckets) > 10000:
+                stale = [
+                    k for k, dq in self._buckets.items()
+                    if not dq or dq[-1] <= cutoff
+                ]
+                for k in stale:
+                    del self._buckets[k]
+
+            return True, remaining, 0
+
+
+_rate_limiter = SlidingWindowRateLimiter()
+
+
+# =============================================================================
 # MIDDLEWARE
 # =============================================================================
+
+async def auth_middleware(request: Request, call_next):
+    """Centralized default-deny HTTP authentication middleware."""
+    if request.method == "OPTIONS" or request.url.path in PUBLIC_HTTP_PATHS:
+        return await call_next(request)
+
+    token = _extract_http_token(request)
+    claims = _authenticate_token(token)
+    if claims is None:
+        if _is_auth_required():
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"error": "Authentication required"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        claims = AuthClaims(subject="dev_local", role="operator")
+
+    request.state.auth_claims = claims
+    return await call_next(request)
+
+
+async def rate_limit_middleware(request: Request, call_next):
+    """Sliding-window HTTP rate limiting middleware."""
+    if request.method == "OPTIONS" or request.url.path == "/health/live":
+        return await call_next(request)
+
+    cfg = get_settings()
+    limit = max(1, int(cfg.network.rate_limit))
+    window = max(1, int(cfg.network.rate_limit_window))
+    client_ip = request.client.host if request.client else "unknown"
+
+    allowed, remaining, retry_after = await _rate_limiter.check(
+        client_ip=client_ip,
+        path=request.url.path,
+        limit=limit,
+        window_seconds=window,
+    )
+    if not allowed:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"error": "Rate limit exceeded", "retry_after": retry_after},
+            headers={
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(limit),
+                "X-RateLimit-Remaining": "0",
+            },
+        )
+
+    response = await call_next(request)
+    response.headers["X-RateLimit-Limit"] = str(limit)
+    response.headers["X-RateLimit-Remaining"] = str(remaining)
+    return response
+
 
 async def metrics_middleware(request: Request, call_next):
     """Prometheus metrics middleware."""
@@ -156,16 +419,78 @@ async def metrics_middleware(request: Request, call_next):
 
 
 async def anonymization_middleware(request: Request, call_next):
-    """Zero-knowledge data anonymization middleware for outgoing responses."""
+    """Zero-knowledge data anonymization middleware for outgoing JSON responses."""
     response = await call_next(request)
+    cfg = get_settings()
 
-    # Only anonymize JSON responses
-    if response.media_type == "application/json":
-        # Note: In production, you'd intercept response body here
-        # For now, we log that anonymization would occur
-        pass
+    if not cfg.security.auto_anonymize:
+        return response
+    if request.url.path in _SKIP_ANONYMIZE_PATHS:
+        return response
 
-    return response
+    content_type = (response.headers.get("content-type") or response.media_type or "").lower()
+    if "application/json" not in content_type or "content-encoding" in response.headers:
+        return response
+    if not hasattr(response, "body_iterator"):
+        return response
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    exceeded = False
+    async for chunk in response.body_iterator:
+        chunk_bytes = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+        chunks.append(chunk_bytes)
+        total_bytes += len(chunk_bytes)
+        if total_bytes > _MAX_ANONYMIZE_BODY_BYTES:
+            exceeded = True
+            break
+
+    headers = {
+        k: v for k, v in response.headers.items()
+        if k.lower() != "content-length"
+    }
+
+    if exceeded:
+        async def _passthrough_stream():
+            for buffered in chunks:
+                yield buffered
+            async for rest in response.body_iterator:
+                yield rest
+
+        return StreamingResponse(
+            _passthrough_stream(),
+            status_code=response.status_code,
+            headers=headers,
+            media_type=response.media_type,
+        )
+
+    raw_body = b"".join(chunks)
+    if not raw_body:
+        return Response(
+            content=raw_body,
+            status_code=response.status_code,
+            headers=headers,
+            media_type=response.media_type,
+        )
+
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+        anonymizer = get_anonymizer()
+        redacted = _redact_json_value(parsed, anonymizer)
+        encoded = json.dumps(redacted, ensure_ascii=False).encode("utf-8")
+        return Response(
+            content=encoded,
+            status_code=response.status_code,
+            headers=headers,
+            media_type="application/json",
+        )
+    except Exception:
+        return Response(
+            content=raw_body,
+            status_code=response.status_code,
+            headers=headers,
+            media_type=response.media_type,
+        )
 
 
 async def security_headers_middleware(request: Request, call_next):
@@ -177,14 +502,14 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=()"
     response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
 
     # CSP for production
-    if not settings.debug:
+    if not get_settings().debug:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self' data:; "
@@ -238,8 +563,16 @@ class ConnectionManager:
         self.rooms: dict[str, set[str]] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, websocket: WebSocket, client_id: str, metadata: dict | None = None) -> None:
-        await websocket.accept()
+    async def connect(
+        self,
+        websocket: WebSocket,
+        client_id: str,
+        metadata: dict | None = None,
+        already_accepted: bool = False,
+        subprotocol: str | None = None,
+    ) -> None:
+        if not already_accepted:
+            await websocket.accept(subprotocol=subprotocol)
         async with self._lock:
             self.active_connections[client_id] = websocket
             self.connection_metadata[client_id] = metadata or {}
@@ -314,6 +647,19 @@ class ConnectionManager:
         return list(self.rooms.get(room, set()))
 
 
+_WS_ROLE_REQUIREMENTS: dict[str, set[str]] = {
+    "ping": {"viewer", "user", "operator", "admin"},
+    "get_state": {"viewer", "user", "operator", "admin"},
+    "subscribe": {"viewer", "user", "operator", "admin"},
+    "unsubscribe": {"viewer", "user", "operator", "admin"},
+    "chat": {"user", "operator", "admin"},
+    "voice_input": {"user", "operator", "admin"},
+    "vision_frame": {"user", "operator", "admin"},
+    "agent_command": {"operator", "admin"},
+    "approval_response": {"operator", "admin"},
+}
+
+
 class WebSocketManager:
     def __init__(self):
         self.connection_manager = ConnectionManager()
@@ -336,8 +682,31 @@ class WebSocketManager:
     def register_handler(self, message_type: str, handler: callable) -> None:
         self.message_handlers[message_type] = handler
 
-    async def handle_connection(self, websocket: WebSocket, client_id: str, metadata: dict | None = None) -> None:
-        await self.connection_manager.connect(websocket, client_id, metadata=metadata)
+    def _check_ws_permission(self, client_id: str, allowed_roles: set[str]) -> Optional[str]:
+        """Return an error reason if client is unauthenticated or lacks an allowed role."""
+        meta = self.connection_manager.connection_metadata.get(client_id, {})
+        if not meta.get("authenticated"):
+            return "Authentication required"
+        role = str(meta.get("role") or "")
+        if role not in allowed_roles:
+            return f"Role '{role}' is not authorized for this operation"
+        return None
+
+    async def handle_connection(
+        self,
+        websocket: WebSocket,
+        client_id: str,
+        metadata: dict | None = None,
+        already_accepted: bool = False,
+        subprotocol: str | None = None,
+    ) -> None:
+        await self.connection_manager.connect(
+            websocket,
+            client_id,
+            metadata=metadata,
+            already_accepted=already_accepted,
+            subprotocol=subprotocol,
+        )
         await self.connection_manager.join_room(client_id, "hud")
 
         try:
@@ -356,6 +725,17 @@ class WebSocketManager:
         request_id = message.get("request_id") or message.get("requestId")
 
         WS_MESSAGES.labels(direction="inbound", type=str(message_type)).inc()
+
+        allowed_roles = _WS_ROLE_REQUIREMENTS.get(str(message_type), {"user", "operator", "admin"})
+        if (perm_err := self._check_ws_permission(client_id, allowed_roles)) is not None:
+            code = "AUTH_REQUIRED" if perm_err == "Authentication required" else "FORBIDDEN"
+            await self.connection_manager.send_personal_message(client_id, {
+                "type": "error",
+                "request_id": request_id,
+                "requestId": request_id,
+                "payload": {"message": perm_err, "code": code},
+            })
+            return
 
         handler = self.message_handlers.get(message_type)
         if handler:
@@ -430,13 +810,16 @@ class WebSocketManager:
             active_prov = mgr.get_active_provider()
             prov_id = active_prov.id if active_prov else mgr.active_provider_id
             model_id = active_prov.default_model if active_prov else "default"
-            matched_skill = get_skill_registry().match_skill(message_text)
+            outbound_text, pii_anonymized = _anonymize_for_cloud(message_text, active_prov)
+            if pii_anonymized:
+                context["pii_anonymized"] = True
+            matched_skill = get_skill_registry().match_skill(outbound_text)
             if matched_skill and "skill_instructions" not in context:
                 context["skill_instructions"] = matched_skill["instructions"]
 
             if stream:
                 full_text = ""
-                async for chunk in app_state.orchestrator.chat_stream(message_text, context):
+                async for chunk in app_state.orchestrator.chat_stream(outbound_text, context):
                     full_text += chunk
                     await self.connection_manager.send_personal_message(client_id, {
                         "type": "chat_chunk",
@@ -468,7 +851,7 @@ class WebSocketManager:
                 )
                 return {"status": "streamed", "message_id": message_id, "response": full_text}
 
-            result = await app_state.orchestrator.chat(message_text, context, stream=False)
+            result = await app_state.orchestrator.chat(outbound_text, context, stream=False)
             content = result.get("response") if isinstance(result, dict) and "response" in result else result
             if not isinstance(content, str):
                 import json as _json
@@ -511,6 +894,8 @@ class WebSocketManager:
             return {"error": str(exc), "message_id": message_id}
 
     async def _handle_approval_response(self, client_id: str, payload: dict) -> dict:
+        if (perm_err := self._check_ws_permission(client_id, {"operator", "admin"})) is not None:
+            return {"error": perm_err, "code": "FORBIDDEN"}
         if not app_state.orchestrator:
             return {"error": "Orchestrator not initialized"}
         approval_id = payload.get("approval_id", "")
@@ -533,6 +918,8 @@ class WebSocketManager:
         return {"error": "No room specified"}
 
     async def _handle_agent_command(self, client_id: str, payload: dict) -> dict:
+        if (perm_err := self._check_ws_permission(client_id, {"operator", "admin"})) is not None:
+            return {"error": perm_err, "code": "FORBIDDEN"}
         if app_state.orchestrator:
             if "command" in payload:
                 return await app_state.orchestrator.handle_command(client_id, payload)
@@ -661,6 +1048,7 @@ async def startup() -> None:
             GuardianAgent,
             PlannerAgent,
             ToolsmithAgent,
+            build_specialist_roster,
         )
 
         app_state.orchestrator = Orchestrator(
@@ -673,7 +1061,7 @@ async def startup() -> None:
         app_state.orchestrator.tool_registry = app_state.tool_registry
         await app_state.orchestrator.initialize()
 
-        # Instantiate and register all specialist agents
+        # Instantiate and register all legacy full agents
         specialist_classes = [
             ExecutorAgent,
             ResearcherAgent,
@@ -691,6 +1079,21 @@ async def startup() -> None:
             )
             await agent.initialize()
             app_state.orchestrator.register_agent(agent)
+
+        # Instantiate and register all additional canonical specialist roles
+        specialist_roster = build_specialist_roster(
+            event_bus=app_state.event_bus,
+            memory_manager=app_state.memory_manager,
+            tool_registry=app_state.tool_registry,
+            llm_client=app_state.llm_client,
+        )
+        for role, specialist in specialist_roster.items():
+            if role == "orchestrator":
+                continue
+            if app_state.orchestrator.registry.get_agent(role) is None:
+                specialist.config.name = role
+                await specialist.initialize()
+                app_state.orchestrator.register_agent(specialist)
 
         logger.info(
             f"✅ Orchestrator initialized with {len(app_state.orchestrator.registry.agents)} specialist agents"
@@ -739,6 +1142,12 @@ async def startup() -> None:
         await app_state.scheduler.start()
         logger.info("✅ Agent scheduler started")
 
+        # Start adaptive RAM/CPU/GPU resource scheduler
+        from core.resource_scheduler import get_resource_scheduler
+        app_state.resource_scheduler = get_resource_scheduler()
+        await app_state.resource_scheduler.start()
+        logger.info("✅ Adaptive resource scheduler started")
+
         logger.info("🎉 JARVIS OMEGA startup complete!")
 
     except Exception as e:
@@ -757,6 +1166,10 @@ async def shutdown() -> None:
         await asyncio.gather(*app_state.background_tasks, return_exceptions=True)
 
     # Shutdown components in reverse order
+    if app_state.resource_scheduler:
+        await app_state.resource_scheduler.stop()
+        logger.info("✅ Adaptive resource scheduler stopped")
+
     if app_state.scheduler:
         await app_state.scheduler.stop()
         logger.info("✅ Agent scheduler stopped")
@@ -1031,16 +1444,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Middleware stack (order matters - outer to inner)
+# Middleware stack (order matters - first registered is innermost, last is outermost)
+app.middleware("http")(anonymization_middleware)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=get_settings().cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
-)
+app.middleware("http")(auth_middleware)
+app.middleware("http")(rate_limit_middleware)
+app.middleware("http")(metrics_middleware)
+app.middleware("http")(security_headers_middleware)
+app.middleware("http")(audit_log_middleware)
 if not get_settings().debug:
     allowed_hosts = ["jarvis.local", "localhost", "127.0.0.1"]
     if get_settings().environment != "production":
@@ -1049,18 +1460,30 @@ if not get_settings().debug:
         TrustedHostMiddleware,
         allowed_hosts=allowed_hosts,
     )
-app.middleware("http")(audit_log_middleware)
-app.middleware("http")(security_headers_middleware)
-app.middleware("http")(anonymization_middleware)
-app.middleware("http")(metrics_middleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_settings().cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID", "Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining"],
+)
 
 # =============================================================================
 # HEALTH & METRICS ENDPOINTS
 # =============================================================================
 
+def _format_component_error(exc: Exception, is_admin: bool) -> str:
+    """Sanitize component health failure details to prevent secret leakage."""
+    if is_admin:
+        return f"unhealthy ({type(exc).__name__})"
+    return "unhealthy"
+
+
 @app.get("/health", tags=["Health"])
-async def health_check() -> dict[str, Any]:
-    """Comprehensive health check."""
+async def health_check(claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
+    """Comprehensive health check (authenticated)."""
+    is_admin = claims.role == "admin"
     checks = {
         "status": "healthy",
         "version": "1.0.0",
@@ -1079,7 +1502,7 @@ async def health_check() -> dict[str, Any]:
             await conn.execute(text("SELECT 1"))
         checks["components"]["database"] = "healthy"
     except Exception as e:
-        checks["components"]["database"] = f"unhealthy: {e}"
+        checks["components"]["database"] = _format_component_error(e, is_admin)
         checks["status"] = "degraded"
     finally:
         if engine is not None:
@@ -1093,7 +1516,7 @@ async def health_check() -> dict[str, Any]:
         await r.close()
         checks["components"]["redis"] = "healthy"
     except Exception as e:
-        checks["components"]["redis"] = f"unhealthy: {e}"
+        checks["components"]["redis"] = _format_component_error(e, is_admin)
         checks["status"] = "degraded"
 
     # Check Neo4j
@@ -1105,7 +1528,7 @@ async def health_check() -> dict[str, Any]:
         await driver.close()
         checks["components"]["neo4j"] = "healthy"
     except Exception as e:
-        checks["components"]["neo4j"] = f"unhealthy: {e}"
+        checks["components"]["neo4j"] = _format_component_error(e, is_admin)
         checks["status"] = "degraded"
 
     # Check ChromaDB
@@ -1115,7 +1538,7 @@ async def health_check() -> dict[str, Any]:
         client.heartbeat()
         checks["components"]["chromadb"] = "healthy"
     except Exception as e:
-        checks["components"]["chromadb"] = f"unhealthy: {e}"
+        checks["components"]["chromadb"] = _format_component_error(e, is_admin)
         checks["status"] = "degraded"
 
     # Check Ollama
@@ -1126,7 +1549,8 @@ async def health_check() -> dict[str, Any]:
             resp.raise_for_status()
         checks["components"]["ollama"] = "healthy"
     except Exception as e:
-        checks["components"]["ollama"] = f"unhealthy: {e}"
+        checks["components"]["ollama"] = _format_component_error(e, is_admin)
+        checks["status"] = "degraded"
 
     # WebSocket connections
     if app_state.websocket_manager:
@@ -1142,7 +1566,7 @@ async def liveness_check() -> PlainTextResponse:
 
 
 @app.get("/health/ready", tags=["Health"])
-async def readiness_check() -> dict[str, Any]:
+async def readiness_check(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """Kubernetes readiness probe."""
     ready = (
         app_state.orchestrator is not None and
@@ -1153,8 +1577,8 @@ async def readiness_check() -> dict[str, Any]:
 
 
 @app.get("/metrics", tags=["Monitoring"])
-async def metrics() -> PlainTextResponse:
-    """Prometheus metrics endpoint."""
+async def metrics(_claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES))) -> PlainTextResponse:
+    """Prometheus metrics endpoint (operator/admin only)."""
     return PlainTextResponse(generate_latest(REGISTRY), media_type="text/plain")
 
 
@@ -1162,28 +1586,105 @@ async def metrics() -> PlainTextResponse:
 # WEBSOCKET ENDPOINT
 # =============================================================================
 
+def _extract_ws_token_and_subprotocol(websocket: WebSocket) -> tuple[str, str | None, bool]:
+    """Extract WebSocket auth token from Authorization, X-API-Key, Sec-WebSocket-Protocol, or ?token."""
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header.split(" ", 1)[1].strip(), None, False
+
+    api_key_header = websocket.headers.get("x-api-key", "").strip()
+    if api_key_header:
+        return api_key_header, None, False
+
+    proto_header = websocket.headers.get("sec-websocket-protocol", "")
+    if proto_header:
+        parts = [p.strip() for p in proto_header.split(",") if p.strip()]
+        for idx, part in enumerate(parts):
+            lower = part.lower()
+            if lower.startswith("bearer."):
+                return part.split(".", 1)[1].strip(), part, False
+            if lower.startswith("token."):
+                return part.split(".", 1)[1].strip(), part, False
+            if lower == "bearer" and idx + 1 < len(parts):
+                return parts[idx + 1], part, False
+
+    query_token = websocket.query_params.get("token", "").strip()
+    if query_token:
+        return query_token, None, True
+
+    return "", None, False
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
-    """Main WebSocket endpoint for real-time communication."""
-    cfg = get_settings()
-    token = websocket.query_params.get("token")
-    if not token:
-        auth_header = websocket.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            token = auth_header.split(" ", 1)[1].strip()
+    """Main WebSocket endpoint for real-time communication with strict authentication."""
+    if app_state.websocket_manager is None:
+        WS_CONNECTIONS.labels(status="rejected").inc()
+        await websocket.close(code=1013, reason="WebSocket manager not initialized")
+        return
 
-    claims = None
-    if cfg.require_auth:
-        claims = get_auth_manager().verify_token(token or "")
+    cfg = get_settings()
+    auth_required = _is_auth_required()
+    token, subprotocol, from_query = _extract_ws_token_and_subprotocol(websocket)
+
+    if from_query:
+        if cfg.environment.strip().lower() == "production":
+            logger.warning("Rejected /ws connection using query-parameter token in production")
+            WS_CONNECTIONS.labels(status="rejected").inc()
+            await websocket.close(code=1008, reason="Query token authentication is disabled in production")
+            return
+        logger.warning("Deprecated ?token= query parameter used on /ws; use Authorization header, Sec-WebSocket-Protocol, or auth frame")
+
+    claims: Optional[AuthClaims] = None
+    already_accepted = False
+
+    if token:
+        claims = _authenticate_token(token)
         if not claims:
             WS_CONNECTIONS.labels(status="rejected").inc()
             await websocket.close(code=1008, reason="Authentication required")
             return
+    elif auth_required:
+        await websocket.accept(subprotocol=subprotocol)
+        already_accepted = True
+        try:
+            raw_frame = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+            frame = json.loads(raw_frame)
+        except Exception:
+            WS_CONNECTIONS.labels(status="rejected").inc()
+            await websocket.send_json({"type": "error", "payload": {"code": "AUTH_REQUIRED", "message": "Authentication frame required"}})
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+
+        if not isinstance(frame, dict) or frame.get("type") != "auth":
+            WS_CONNECTIONS.labels(status="rejected").inc()
+            await websocket.send_json({"type": "error", "payload": {"code": "AUTH_REQUIRED", "message": "First frame must have type 'auth'"}})
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+
+        frame_payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
+        frame_token = str(frame.get("token") or frame.get("api_key") or frame_payload.get("token") or "").strip()
+        claims = _authenticate_token(frame_token)
+        if not claims:
+            WS_CONNECTIONS.labels(status="rejected").inc()
+            await websocket.send_json({"type": "error", "payload": {"code": "AUTH_INVALID", "message": "Invalid credentials"}})
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+
+        await websocket.send_json({"type": "auth_ok", "payload": {"subject": claims.subject, "role": claims.role}})
+    else:
+        claims = AuthClaims(subject="dev_local", role="operator")
 
     WS_CONNECTIONS.labels(status="accepted").inc()
     client_id = websocket.query_params.get("client_id", f"client_{id(websocket)}")
-    metadata = {"user": claims.subject, "role": claims.role} if claims else {}
-    await app_state.websocket_manager.handle_connection(websocket, client_id, metadata=metadata)
+    metadata = {"user": claims.subject, "role": claims.role, "authenticated": True}
+    await app_state.websocket_manager.handle_connection(
+        websocket,
+        client_id,
+        metadata=metadata,
+        already_accepted=already_accepted,
+        subprotocol=subprotocol,
+    )
 
 
 # =============================================================================
@@ -1191,7 +1692,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 # =============================================================================
 
 @app.get("/api/v1/status", tags=["Status"])
-async def get_status() -> dict[str, Any]:
+async def get_status(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """Get system status."""
     registered_agents = (
         ["orchestrator", *list(app_state.orchestrator.registry.agents.keys())]
@@ -1216,51 +1717,96 @@ async def get_status() -> dict[str, Any]:
     }
 
 
-def _require_http_auth(request: Request) -> Optional[JSONResponse]:
-    """Enforce Bearer JWT or API key when require_auth is enabled."""
+@app.post("/api/v1/auth/login", tags=["Auth"])
+@app.post("/api/v1/auth/token", tags=["Auth"])
+async def issue_auth_token(request: Request) -> Any:
+    """Issue a JWT token after verifying configured API key or valid admin credential."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": "Invalid JSON body"},
+        )
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": "JSON object payload required"},
+        )
+
     cfg = get_settings()
-    if not cfg.require_auth:
-        return None
-    auth_header = request.headers.get("authorization", "")
-    token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
-    api_key = request.headers.get("x-api-key", "")
-    if cfg.api_key and api_key == cfg.api_key:
-        return None
-    claims = get_auth_manager().verify_token(token) if token else None
-    if not claims:
+    configured_api_key = cfg.api_key or os.getenv("JARVIS_API_KEY", "")
+    provided_api_key = str(body.get("api_key") or request.headers.get("x-api-key") or "").strip()
+
+    issuer_claims: Optional[AuthClaims] = None
+    if configured_api_key and provided_api_key and hmac.compare_digest(provided_api_key, configured_api_key):
+        issuer_claims = AuthClaims(subject="api_key_issuer", role="admin")
+    else:
+        bearer_token = _extract_http_token(request)
+        candidate = _authenticate_token(bearer_token) if bearer_token else None
+        if candidate and candidate.role == "admin":
+            issuer_claims = candidate
+
+    if issuer_claims is None:
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"error": "Authentication required"},
+            content={"error": "Valid API key or admin credential required"},
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    return None
 
+    requested_role = str(body.get("role", "user")).strip().lower()
+    if requested_role not in VALID_ROLES:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": f"Invalid role '{requested_role}'"},
+        )
+    if ROLE_HIERARCHY[requested_role] > ROLE_HIERARCHY.get(issuer_claims.role, 0):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": f"Cannot issue role '{requested_role}' exceeding issuer privilege"},
+        )
 
-@app.post("/api/v1/auth/token", tags=["Auth"])
-async def issue_auth_token(request: Request) -> dict[str, Any]:
-    """Issue a JWT token for HTTP and WebSocket authentication."""
-    body = await request.json()
-    subject = str(body.get("user_id") or body.get("username") or "jarvis_user")
-    role = str(body.get("role", "user"))
-    cfg = get_settings()
-    if cfg.require_auth:
-        if not cfg.api_key or body.get("api_key") != cfg.api_key:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"error": "Invalid API key"},
-            )
-    token = get_auth_manager().issue_token(subject=subject, role=role)
-    return {"access_token": token, "token_type": "bearer", "subject": subject, "role": role}
+    subject = str(body.get("user_id") or body.get("username") or "jarvis_user").strip()[:128]
+    if not subject:
+        subject = "jarvis_user"
+
+    try:
+        ttl_raw = int(body.get("ttl_seconds", 86400))
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": "ttl_seconds must be an integer"},
+        )
+    ttl_seconds = max(60, min(ttl_raw, 86400))
+
+    token = get_auth_manager().issue_token(subject=subject, role=requested_role, ttl_seconds=ttl_seconds)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "subject": subject,
+        "role": requested_role,
+        "expires_in": ttl_seconds,
+    }
 
 
 @app.get("/api/v1/agents", tags=["Agents"])
-async def list_agents() -> dict[str, Any]:
-    """List all available agents and their live status."""
-    agents_info = {}
+async def list_agents(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
+    """List all configured and canonical 16 specialist agents with their live status."""
+    from agents import SPECIALIST_ROSTER_SPECS
+
+    agents_info: dict[str, Any] = {}
     registered = app_state.orchestrator.registry.agents if app_state.orchestrator else {}
-    for name, config in get_settings().agents.items():
+    cfg_agents = get_settings().agents
+
+    for name, config in cfg_agents.items():
         live = registered.get(name)
+        spec = SPECIALIST_ROSTER_SPECS.get(name)
         agents_info[name] = {
             "name": name,
+            "agent_id": spec.agent_id if spec else name,
+            "role": spec.role if spec else name,
+            "display_name": spec.display_name if spec else name,
+            "description": spec.description if spec else None,
             "model": config.get("model"),
             "temperature": config.get("temperature"),
             "enabled": True,
@@ -1271,15 +1817,68 @@ async def list_agents() -> dict[str, Any]:
                 else (live.state.value if live else "offline")
             ),
         }
+
+    for role, spec in SPECIALIST_ROSTER_SPECS.items():
+        if role in agents_info:
+            continue
+        live = registered.get(role)
+        role_cfg = cfg_agents.get(role, {})
+        agents_info[role] = {
+            "name": role,
+            "agent_id": spec.agent_id,
+            "role": spec.role,
+            "display_name": spec.display_name,
+            "description": spec.description,
+            "model": role_cfg.get("model", "default"),
+            "temperature": role_cfg.get("temperature", 0.3),
+            "enabled": True,
+            "registered": live is not None or role == "orchestrator",
+            "status": (
+                app_state.orchestrator.state.value
+                if role == "orchestrator" and app_state.orchestrator
+                else (live.state.value if live else "offline")
+            ),
+        }
+
     return {"agents": agents_info}
 
 
+@app.get("/api/v1/agents/audit", tags=["Agents"])
+async def list_agent_audit(
+    limit: int = 50,
+    agent_id: str | None = None,
+    user_id: str | None = None,
+    action: str | None = None,
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """Return specialist agent execution audit log entries."""
+    from agents import get_audit_log
+
+    clamped_limit = max(1, min(limit, 500))
+    entries = get_audit_log(
+        agent_id=agent_id,
+        user_id=user_id,
+        action=action,
+        limit=clamped_limit,
+    )
+    return {"entries": [entry.model_dump(mode="json") for entry in entries]}
+
+
 @app.post("/api/v1/agents/{agent_name}/execute", tags=["Agents"])
-async def execute_agent(agent_name: str, request: Request) -> dict[str, Any]:
+async def execute_agent(
+    agent_name: str,
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     """Execute a task on a specific agent."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
-    if agent_name not in get_settings().agents:
+    from agents import SPECIALIST_ROSTER_SPECS
+
+    registered = app_state.orchestrator.registry.agents if app_state.orchestrator else {}
+    if (
+        agent_name not in get_settings().agents
+        and agent_name not in SPECIALIST_ROSTER_SPECS
+        and agent_name not in registered
+    ):
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content={"error": f"Agent '{agent_name}' not found"},
@@ -1306,10 +1905,11 @@ async def execute_agent(agent_name: str, request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/chat", tags=["Chat"])
-async def chat(request: Request) -> dict[str, Any]:
+async def chat(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
     """Main chat endpoint - routes to orchestrator."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     body = await request.json()
     message = body.get("message")
     context = body.get("context", {})
@@ -1335,19 +1935,22 @@ async def chat(request: Request) -> dict[str, Any]:
         active_prov = mgr.get_active_provider()
         prov_id = active_prov.id if active_prov else mgr.active_provider_id
         model_id = active_prov.default_model if active_prov else "default"
-        matched_skill = get_skill_registry().match_skill(message)
+        outbound_message, pii_anonymized = _anonymize_for_cloud(message, active_prov)
+        if pii_anonymized and isinstance(context, dict):
+            context["pii_anonymized"] = True
+        matched_skill = get_skill_registry().match_skill(outbound_message)
         if matched_skill and isinstance(context, dict) and "skill_instructions" not in context:
             context["skill_instructions"] = matched_skill["instructions"]
 
         if stream:
             async def event_stream():
                 chunks: list[str] = []
-                async for chunk in app_state.orchestrator.chat_stream(message, context):
+                async for chunk in app_state.orchestrator.chat_stream(outbound_message, context):
                     chunks.append(chunk)
                     yield chunk
                 get_efficiency_tracker().record(
                     kind="http_chat_stream",
-                    prompt=message,
+                    prompt=outbound_message,
                     response="".join(chunks),
                     provider=prov_id,
                     model=model_id,
@@ -1357,11 +1960,11 @@ async def chat(request: Request) -> dict[str, Any]:
                 )
             return StreamingResponse(event_stream(), media_type="text/plain")
 
-        result = await app_state.orchestrator.chat(message, context, stream=False)
+        result = await app_state.orchestrator.chat(outbound_message, context, stream=False)
         reply_text = result.get("response") if isinstance(result, dict) and "response" in result else str(result)
         get_efficiency_tracker().record(
             kind="http_chat",
-            prompt=message,
+            prompt=outbound_message,
             response=str(reply_text),
             provider=prov_id,
             model=model_id,
@@ -1390,32 +1993,33 @@ async def chat(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/schedules/presets", tags=["Automation"])
-async def list_schedule_presets() -> dict[str, Any]:
+async def list_schedule_presets(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     from core.scheduler import get_scheduler
     return {"presets": get_scheduler().list_presets()}
 
 
 @app.get("/api/v1/schedules", tags=["Automation"])
-async def list_schedules(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def list_schedules(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     from core.scheduler import get_scheduler
     return {"schedules": get_scheduler().list_schedules()}
 
 
 @app.post("/api/v1/schedules", tags=["Automation"])
-async def upsert_schedule_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def upsert_schedule_api(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> dict[str, Any]:
     from core.scheduler import get_scheduler
     body = await request.json()
     return {"schedule": get_scheduler().upsert_schedule(body)}
 
 
 @app.patch("/api/v1/schedules/{schedule_id}", tags=["Automation"])
-async def patch_schedule_api(schedule_id: str, request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def patch_schedule_api(
+    schedule_id: str,
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     from core.scheduler import get_scheduler
     body = await request.json()
     updated = get_scheduler().update_schedule(schedule_id, body)
@@ -1425,9 +2029,10 @@ async def patch_schedule_api(schedule_id: str, request: Request) -> dict[str, An
 
 
 @app.post("/api/v1/schedules/{schedule_id}/run", tags=["Automation"])
-async def run_schedule_now_api(schedule_id: str, request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def run_schedule_now_api(
+    schedule_id: str,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     from core.scheduler import get_scheduler
     sched = get_scheduler()
     sched.attach(
@@ -1442,9 +2047,10 @@ async def run_schedule_now_api(schedule_id: str, request: Request) -> dict[str, 
 
 
 @app.delete("/api/v1/schedules/{schedule_id}", tags=["Automation"])
-async def delete_schedule_api(schedule_id: str, request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def delete_schedule_api(
+    schedule_id: str,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> Any:
     from core.scheduler import get_scheduler
     if not get_scheduler().delete_schedule(schedule_id):
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": "Schedule not found"})
@@ -1452,17 +2058,16 @@ async def delete_schedule_api(schedule_id: str, request: Request) -> dict[str, A
 
 
 @app.get("/api/v1/skills", tags=["Skills"])
-async def list_skills_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def list_skills_api(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     from core.skills_and_traces import get_skill_registry
     return {"skills": get_skill_registry().list_skills()}
 
 
 @app.post("/api/v1/skills", tags=["Skills"])
-async def upsert_skill_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def upsert_skill_api(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     from core.skills_and_traces import get_skill_registry
     body = await request.json()
     try:
@@ -1472,9 +2077,7 @@ async def upsert_skill_api(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/skills/reload", tags=["Skills"])
-async def reload_skills_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def reload_skills_api(_claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES))) -> dict[str, Any]:
     from core.skills_and_traces import get_skill_registry
     reg = get_skill_registry()
     reg.reload()
@@ -1482,35 +2085,33 @@ async def reload_skills_api(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/traces", tags=["Efficiency"])
-async def list_traces_api(request: Request, limit: int = 30) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def list_traces_api(
+    limit: int = 30,
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
     from core.skills_and_traces import get_efficiency_tracker
     return {"traces": get_efficiency_tracker().list_traces(limit=limit)}
 
 
 @app.get("/api/v1/efficiency", tags=["Efficiency"])
-async def get_efficiency_summary_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def get_efficiency_summary_api(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     from core.skills_and_traces import get_efficiency_tracker
     tracker = get_efficiency_tracker()
     return {"summary": tracker.get_summary(), "recent": tracker.list_traces(limit=10)}
 
 
 @app.get("/api/v1/system", tags=["System"])
-async def get_system_metrics_snapshot(request: Request) -> dict[str, Any]:
+async def get_system_metrics_snapshot(_claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES))) -> dict[str, Any]:
     """Return an immediate snapshot of full OS telemetry."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     return await asyncio.to_thread(_collect_system_metrics, 0.1)
 
 
 @app.post("/api/v1/vision/analyze", tags=["Vision"])
-async def analyze_vision_frame(request: Request) -> dict[str, Any]:
+async def analyze_vision_frame(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> dict[str, Any]:
     """Analyze a camera/screen frame sent from VisionPanel."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     body = await request.json()
     result = await _analyze_vision_payload(body)
     if app_state.websocket_manager:
@@ -1522,18 +2123,17 @@ async def analyze_vision_frame(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/tasks", tags=["Tasks"])
-async def list_tasks(request: Request) -> dict[str, Any]:
+async def list_tasks(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """List persisted user/agent tasks."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     return {"tasks": _load_json_list("tasks.json")}
 
 
 @app.post("/api/v1/tasks", tags=["Tasks"])
-async def create_task(request: Request) -> dict[str, Any]:
+async def create_task(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
     """Create and persist a task."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     import uuid as _uuid
     body = await request.json()
     title = (body.get("title") or "").strip()
@@ -1560,10 +2160,12 @@ async def create_task(request: Request) -> dict[str, Any]:
 
 
 @app.patch("/api/v1/tasks/{task_id}", tags=["Tasks"])
-async def update_task_item(task_id: str, request: Request) -> dict[str, Any]:
+async def update_task_item(
+    task_id: str,
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
     """Update a persisted task."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     body = await request.json()
     tasks = _load_json_list("tasks.json")
     for idx, t in enumerate(tasks):
@@ -1576,10 +2178,11 @@ async def update_task_item(task_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.delete("/api/v1/tasks/{task_id}", tags=["Tasks"])
-async def delete_task_item(task_id: str, request: Request) -> dict[str, Any]:
+async def delete_task_item(
+    task_id: str,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
     """Delete a persisted task."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     tasks = _load_json_list("tasks.json")
     filtered = [t for t in tasks if t.get("id") != task_id]
     if len(filtered) == len(tasks):
@@ -1589,10 +2192,11 @@ async def delete_task_item(task_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/tasks/{task_id}/run", tags=["Tasks"])
-async def run_task_with_agent(task_id: str, request: Request) -> dict[str, Any]:
+async def run_task_with_agent(
+    task_id: str,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     """Execute a saved task using the JARVIS Orchestrator."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     tasks = _load_json_list("tasks.json")
     target = next((t for t in tasks if t.get("id") == task_id), None)
     if not target:
@@ -1602,7 +2206,14 @@ async def run_task_with_agent(task_id: str, request: Request) -> dict[str, Any]:
 
     prompt = f"{target.get('title', '')}\n{target.get('description', '')}".strip()
     try:
-        res = await app_state.orchestrator.chat(prompt, {"task_id": task_id}, stream=False)
+        from core.inference_providers import get_inference_manager
+        active_prov = get_inference_manager().get_active_provider()
+        outbound_prompt, _ = _anonymize_for_cloud(prompt, active_prov)
+    except Exception:
+        outbound_prompt = prompt
+
+    try:
+        res = await app_state.orchestrator.chat(outbound_prompt, {"task_id": task_id}, stream=False)
         text = res.get("response") if isinstance(res, dict) and "response" in res else str(res)
         target["status"] = "completed"
         target["agentResult"] = text
@@ -1618,17 +2229,16 @@ async def run_task_with_agent(task_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/notifications", tags=["Notifications"])
-async def list_notifications(request: Request) -> dict[str, Any]:
+async def list_notifications(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """List persisted notifications."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     return {"notifications": _load_json_list("notifications.json")}
 
 
 @app.patch("/api/v1/notifications/{notification_id}/read", tags=["Notifications"])
-async def mark_notification_read_api(notification_id: str, request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def mark_notification_read_api(
+    notification_id: str,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
     items = _load_json_list("notifications.json")
     for n in items:
         if n.get("id") == notification_id:
@@ -1639,9 +2249,7 @@ async def mark_notification_read_api(notification_id: str, request: Request) -> 
 
 
 @app.post("/api/v1/notifications/read-all", tags=["Notifications"])
-async def mark_all_notifications_read_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def mark_all_notifications_read_api(_claims: AuthClaims = Depends(require_role(*_USER_ROLES))) -> dict[str, Any]:
     items = _load_json_list("notifications.json")
     for n in items:
         n["read"] = True
@@ -1650,42 +2258,178 @@ async def mark_all_notifications_read_api(request: Request) -> dict[str, Any]:
 
 
 @app.delete("/api/v1/notifications", tags=["Notifications"])
-async def clear_notifications_api(request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def clear_notifications_api(_claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES))) -> dict[str, Any]:
     _save_json_list("notifications.json", [])
     return {"status": "cleared"}
 
 
 @app.delete("/api/v1/notifications/{notification_id}", tags=["Notifications"])
-async def delete_notification_api(notification_id: str, request: Request) -> dict[str, Any]:
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def delete_notification_api(
+    notification_id: str,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> dict[str, Any]:
     items = _load_json_list("notifications.json")
     _save_json_list("notifications.json", [n for n in items if n.get("id") != notification_id])
     return {"status": "deleted", "id": notification_id}
 
 
+def _build_resources_payload(scheduler: Any) -> dict[str, Any]:
+    """Build unified adaptive resource budget, loaded models, and offline queue payload."""
+    status_data = scheduler.get_status()
+    deferred = [task.to_dict() for task in scheduler.get_deferred_tasks()]
+    return {
+        **status_data,
+        "profile": status_data["budget"]["profile"],
+        "offline_queue": {
+            "size": status_data["deferred_queue_size"],
+            "tasks": deferred,
+        },
+    }
+
+
+@app.get("/api/v1/resources", tags=["System"])
+async def get_resources_status(
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """Return live RAM/CPU/GPU budget, active profile, loaded models, and offline queue."""
+    from core.resource_scheduler import get_resource_scheduler
+
+    scheduler = app_state.resource_scheduler or get_resource_scheduler()
+    return _build_resources_payload(scheduler)
+
+
+@app.post("/api/v1/resources/evict", tags=["System"])
+async def evict_resources_models(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> dict[str, Any]:
+    """Evict idle models or a specific model from the adaptive resource scheduler."""
+    from core.resource_scheduler import get_resource_scheduler
+
+    scheduler = app_state.resource_scheduler or get_resource_scheduler()
+    body: dict[str, Any] = {}
+    try:
+        raw_body = await request.body()
+        if raw_body:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict):
+                body = parsed
+    except Exception:
+        body = {}
+
+    model_name = body.get("model_name")
+    if isinstance(model_name, str) and model_name.strip():
+        target = model_name.strip()
+        unloaded = await scheduler.unload_model(target)
+        evicted = [target] if unloaded else []
+    else:
+        raw_timeout = 0.0 if body.get("force") else body.get("idle_timeout_seconds")
+        timeout = float(raw_timeout) if raw_timeout is not None else None
+        evicted = await scheduler.evict_idle_models(idle_timeout_seconds=timeout)
+
+    return {
+        "evicted": evicted,
+        "count": len(evicted),
+        **_build_resources_payload(scheduler),
+    }
+
+
+@app.get("/api/v1/devices", tags=["Devices"])
+async def list_devices(
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """Return real local host/platform status and honest smart-home bridge state."""
+    import platform as _platform
+    import socket as _socket
+    from datetime import datetime, timezone
+
+    hostname = _socket.gethostname()
+    sys_name = _platform.system()
+    release = _platform.release()
+    machine = _platform.machine()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    platform_label = f"{sys_name} {release} ({machine})".strip()
+
+    local_host = {
+        "id": f"host-{hostname}",
+        "name": hostname,
+        "kind": "host",
+        "online": True,
+        "status": "online",
+        "platform": platform_label,
+        "os": sys_name,
+        "architecture": machine,
+        "last_seen": now_iso,
+    }
+    return {
+        "host": {
+            "hostname": hostname,
+            "platform": sys_name,
+            "release": release,
+            "architecture": machine,
+            "python_version": _platform.python_version(),
+            "uptime_seconds": round(app_state.uptime, 2),
+        },
+        "devices": [local_host],
+        "bridge_configured": False,
+        "smart_home_bridge": {
+            "configured": False,
+            "status": "unconfigured",
+            "devices": [],
+        },
+    }
+
+
+def _resolve_scope_user_id(claims: AuthClaims, requested_user_id: str | None) -> str:
+    """Resolve user_id scope, blocking non-admin cross-user access with HTTP 403."""
+    cleaned = requested_user_id.strip() if isinstance(requested_user_id, str) else ""
+    if not cleaned or cleaned == claims.subject:
+        return claims.subject
+    if claims.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot access memories for another user without admin privileges",
+        )
+    return cleaned
+
+
 @app.get("/api/v1/memory/search", tags=["Memory"])
-async def search_memory(request: Request, q: str, limit: int = 10, tier: str | None = None) -> dict[str, Any]:
-    """Search memory across tiers."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def search_memory(
+    q: str,
+    limit: int = 10,
+    tier: str | None = None,
+    user_id: str | None = None,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Search memory across tiers strictly within resolved user scope."""
     if not app_state.memory_manager:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"error": "Memory manager not initialized"},
         )
 
-    results = await app_state.memory_manager.search(q, limit=limit, tier=tier)
-    return {"results": results, "query": q, "limit": limit}
+    scope_user_id = _resolve_scope_user_id(_claims, user_id)
+    search_res = await app_state.memory_manager.search(
+        q,
+        limit=limit,
+        tier=tier,
+        user_id=scope_user_id,
+    )
+    return {
+        "results": search_res.get("results", []),
+        "count": search_res.get("count", 0),
+        "user_id": search_res.get("user_id", scope_user_id),
+        "query": q,
+        "limit": limit,
+    }
 
 
 @app.post("/api/v1/memory/ingest", tags=["Memory"])
-async def ingest_memory(request: Request) -> dict[str, Any]:
-    """Ingest content into memory."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
+async def ingest_memory(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Ingest content into memory strictly within resolved user scope."""
     if not app_state.memory_manager:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1703,12 +2447,114 @@ async def ingest_memory(request: Request) -> dict[str, Any]:
             content={"error": "Content is required"},
         )
 
-    result = await app_state.memory_manager.ingest(content, metadata, tier)
+    requested_user_id = body.get("user_id")
+    if not requested_user_id and isinstance(metadata, dict):
+        requested_user_id = metadata.get("user_id")
+    scope_user_id = _resolve_scope_user_id(_claims, requested_user_id)
+
+    try:
+        importance = float(body.get("importance", 0.5))
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": "importance must be a number"},
+        )
+
+    tags = body.get("tags")
+    source = str(body.get("source") or "user")
+    result = await app_state.memory_manager.ingest(
+        content=content,
+        metadata=metadata if isinstance(metadata, dict) else {},
+        tier=tier,
+        importance=importance,
+        tags=tags if isinstance(tags, list) else [],
+        source=source,
+        user_id=scope_user_id,
+    )
     return result
 
 
+@app.get("/api/v1/memory/export", tags=["Memory"])
+async def export_memory(
+    format: str = "json",
+    user_id: str | None = None,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Export all non-expired memories for the resolved user in JSON or Markdown."""
+    if not app_state.memory_manager:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": "Memory manager not initialized"},
+        )
+
+    scope_user_id = _resolve_scope_user_id(_claims, user_id)
+    fmt = format.strip().lower()
+    try:
+        exported = await app_state.memory_manager.export_memories(
+            user_id=scope_user_id,
+            format=fmt,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": str(exc)},
+        )
+
+    if fmt in ("markdown", "md"):
+        return PlainTextResponse(content=exported, media_type="text/markdown")
+    return Response(content=exported, media_type="application/json")
+
+
+@app.delete("/api/v1/memory/user", tags=["Memory"])
+async def wipe_user_memories(
+    user_id: str | None = None,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Wipe all memories scoped to the resolved user across all tiers."""
+    if not app_state.memory_manager:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": "Memory manager not initialized"},
+        )
+
+    scope_user_id = _resolve_scope_user_id(_claims, user_id)
+    result = await app_state.memory_manager.delete_user_memories(user_id=scope_user_id)
+    return {"status": "deleted", **result}
+
+
+@app.delete("/api/v1/memory/{entry_id}", tags=["Memory"])
+async def delete_memory_entry(
+    entry_id: str,
+    tier: str | None = None,
+    user_id: str | None = None,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Delete a single memory entry owned by the resolved user."""
+    if not app_state.memory_manager:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": "Memory manager not initialized"},
+        )
+
+    from memory.memory_manager import parse_memory_tier
+
+    scope_user_id = _resolve_scope_user_id(_claims, user_id)
+    resolved_tier = parse_memory_tier(tier) if tier is not None else None
+    deleted = await app_state.memory_manager.delete(
+        entry_id,
+        tier=resolved_tier,
+        user_id=scope_user_id,
+    )
+    if not deleted:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": f"Memory entry '{entry_id}' not found"},
+        )
+    return {"status": "deleted", "entry_id": entry_id, "user_id": scope_user_id}
+
+
 @app.get("/api/v1/tools", tags=["Tools"])
-async def list_tools() -> dict[str, Any]:
+async def list_tools(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """List all available tools."""
     from tools.tool_registry import get_tool_registry
     registry = app_state.tool_registry or get_tool_registry()
@@ -1717,10 +2563,11 @@ async def list_tools() -> dict[str, Any]:
 
 
 @app.post("/api/v1/tools/execute", tags=["Tools"])
-async def execute_tool(request: Request) -> dict[str, Any]:
+async def execute_tool(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
     """Execute a tool by name."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from tools.tool_registry import get_tool_registry
     registry = app_state.tool_registry or get_tool_registry()
 
@@ -1750,7 +2597,7 @@ async def execute_tool(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/circuit-breakers", tags=["Status"])
-async def get_circuit_breakers_status() -> dict[str, Any]:
+async def get_circuit_breakers_status(_claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES))) -> dict[str, Any]:
     """Inspect health/state of all external dependency circuit breakers."""
     from core.circuit_breaker import get_circuit_breaker_registry
     return {"circuit_breakers": get_circuit_breaker_registry().get_all_status()}
@@ -1761,7 +2608,7 @@ async def get_circuit_breakers_status() -> dict[str, Any]:
 # =============================================================================
 
 @app.get("/api/v1/inference/presets", tags=["Inference"])
-async def list_inference_presets() -> dict[str, Any]:
+async def list_inference_presets(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """List built-in provider presets (OpenAI, Anthropic, Gemini, OpenRouter, Groq, Custom URL, etc.)."""
     from core.inference_providers import get_inference_manager
     mgr = get_inference_manager()
@@ -1769,10 +2616,8 @@ async def list_inference_presets() -> dict[str, Any]:
 
 
 @app.get("/api/v1/inference/providers", tags=["Inference"])
-async def list_inference_providers(request: Request) -> dict[str, Any]:
+async def list_inference_providers(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
     """List all configured inference providers (with masked API keys) and active selection."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     mgr = get_inference_manager()
     return {
@@ -1782,10 +2627,11 @@ async def list_inference_providers(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/inference/providers", tags=["Inference"])
-async def upsert_inference_provider(request: Request) -> dict[str, Any]:
+async def upsert_inference_provider(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> Any:
     """Add or update any third-party inference or custom HTTP API configuration."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     body = await request.json()
     activate = bool(body.pop("activate", True))
@@ -1804,10 +2650,11 @@ async def upsert_inference_provider(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/inference/providers/test", tags=["Inference"])
-async def test_unsaved_inference_provider(request: Request) -> dict[str, Any]:
+async def test_unsaved_inference_provider(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> dict[str, Any]:
     """Test any inference configuration payload live before or after saving."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     body = await request.json()
     mgr = get_inference_manager()
@@ -1815,10 +2662,11 @@ async def test_unsaved_inference_provider(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/v1/inference/providers/{provider_id}/test", tags=["Inference"])
-async def test_saved_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+async def test_saved_inference_provider(
+    provider_id: str,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> Any:
     """Test a saved inference provider connection and detect available models."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     mgr = get_inference_manager()
     if not mgr.get_provider(provider_id):
@@ -1827,10 +2675,11 @@ async def test_saved_inference_provider(provider_id: str, request: Request) -> d
 
 
 @app.post("/api/v1/inference/providers/{provider_id}/activate", tags=["Inference"])
-async def activate_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+async def activate_inference_provider(
+    provider_id: str,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> Any:
     """Switch active runtime inference provider without restart."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     mgr = get_inference_manager()
     try:
@@ -1841,10 +2690,11 @@ async def activate_inference_provider(provider_id: str, request: Request) -> dic
 
 
 @app.delete("/api/v1/inference/providers/{provider_id}", tags=["Inference"])
-async def delete_inference_provider(provider_id: str, request: Request) -> dict[str, Any]:
+async def delete_inference_provider(
+    provider_id: str,
+    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+) -> Any:
     """Remove a configured third-party inference provider."""
-    if (auth_err := _require_http_auth(request)) is not None:
-        return auth_err
     from core.inference_providers import get_inference_manager
     mgr = get_inference_manager()
     if not mgr.remove_provider(provider_id):
@@ -1912,4 +2762,6 @@ __all__ = [
     "ConnectionManager",
     "get_settings",
     "settings",
+    "verify_http_auth",
+    "require_role",
 ]

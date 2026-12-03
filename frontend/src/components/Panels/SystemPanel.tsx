@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { useVegaStore, type SystemMetrics } from '@stores/vegaStore'
+import { getRamPressureInfo } from '@utils/api'
 import { Cpu, HardDrive, MemoryStick, Wifi, Battery, Zap, TrendingUp, TrendingDown, Minimize, Maximize } from 'lucide-react'
 
 function MetricCard({
@@ -127,11 +128,12 @@ export function SystemPanel() {
 
   const getTrend = (metric: 'cpu' | 'memory' | 'disk' | 'gpu'): 'up' | 'down' | 'stable' => trends[metric]
   const freqParts = formatFreq(systemMetrics.cpu_freq_mhz || 0).split(' ')
+  const ramPressure = getRamPressureInfo(systemMetrics.memory_percent)
 
   return (
     <div className="flex flex-col h-full glass-panel overflow-hidden">
       {/* Header */}
-      <div className="panel-header">
+      <div className="panel-header flex-wrap gap-2">
         <div className="flex items-center gap-3">
           <div className="p-2 rounded-lg bg-vega-accent/20">
             <Cpu className="w-5 h-5 text-vega-accent" />
@@ -141,7 +143,13 @@ export function SystemPanel() {
             <p className="text-xs text-vega-accent/60">Real-time monitoring</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`px-2 py-0.5 text-[10px] font-mono rounded border ${ramPressure.badgeClass}`}
+            title={ramPressure.summary}
+          >
+            {ramPressure.statusLabel}
+          </span>
           <span className="px-2 py-1 text-xs font-mono bg-vega-bg/50 text-vega-accent/60 rounded">
             {storeMetrics ? 'LIVE' : 'STANDBY'}
           </span>
@@ -240,7 +248,15 @@ export function SystemPanel() {
 
             {expandedSections.memory && (
               <div className="space-y-3 animate-slide-up">
-                <div className="grid grid-cols-4 gap-4">
+                <div className={`p-2.5 rounded-lg border text-xs ${ramPressure.badgeClass}`}>
+                  <div className="flex items-center justify-between gap-2 font-mono font-semibold">
+                    <span>RAM PRESSURE: {ramPressure.statusLabel}</span>
+                    <span>{ramPressure.percent.toFixed(1)}%</span>
+                  </div>
+                  <p className="mt-1 text-[11px] opacity-90">{ramPressure.summary}</p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
                   <MetricCard
                     label="Total"
                     value={formatBytes(systemMetrics?.memory_total || 0)}
@@ -305,7 +321,7 @@ export function SystemPanel() {
 
             {expandedSections.disk && (
               <div className="space-y-3 animate-slide-up">
-                <div className="grid grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 gap-3">
                   <MetricCard
                     label="Total"
                     value={formatBytes(systemMetrics?.disk_total || 0)}
@@ -364,7 +380,7 @@ export function SystemPanel() {
 
               {expandedSections.network && (
                 <div className="space-y-3 animate-slide-up">
-                  <div className="grid grid-cols-4 gap-4">
+                  <div className="grid grid-cols-2 gap-3">
                     <MetricCard
                       label="Download"
                       value={`${formatBytes(netRates.down)}/s`}

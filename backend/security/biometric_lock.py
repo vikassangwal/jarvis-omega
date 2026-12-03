@@ -14,10 +14,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
+import math
 import os
 import platform
+import re
 import secrets
 import subprocess
 import time
@@ -25,9 +28,12 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 logger = logging.getLogger("jarvis.security.biometric_lock")
 
@@ -57,6 +63,31 @@ class VerificationResult(Enum):
     DEVICE_MISMATCH = "device_mismatch"
     RATE_LIMITED = "rate_limited"
     NOT_ENROLLED = "not_enrolled"
+    HARDWARE_UNAVAILABLE = "hardware_unavailable"
+    MISSING_FACTOR = "missing_factor"
+
+
+def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> float:
+    """Compute cosine similarity with zero-norm protection and optional numpy acceleration."""
+    if np is not None:
+        a = np.asarray(vec1, dtype=float)
+        b = np.asarray(vec2, dtype=float)
+        if a.shape != b.shape or a.size == 0:
+            return 0.0
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        if denom == 0.0:
+            return 0.0
+        return float(np.dot(a, b) / denom)
+
+    if len(vec1) != len(vec2) or not vec1:
+        return 0.0
+    dot = sum(float(x) * float(y) for x, y in zip(vec1, vec2))
+    norm_a = math.sqrt(sum(float(x) * float(x) for x in vec1))
+    norm_b = math.sqrt(sum(float(y) * float(y) for y in vec2))
+    denom = norm_a * norm_b
+    if denom == 0.0:
+        return 0.0
+    return dot / denom
 
 
 @dataclass
@@ -66,6 +97,7 @@ class FaceEmbedding:
     model: str = "Facenet512"
     quality_score: float = 0.0
     liveness_score: float = 0.0
+    liveness_verified: bool = False
     timestamp: float = field(default_factory=time.time)
     bounding_box: tuple[int, int, int, int] = (0, 0, 0, 0)  # x, y, w, h
 
@@ -104,6 +136,7 @@ class BiometricTemplate:
     face_embeddings: list[FaceEmbedding] = field(default_factory=list)
     voiceprints: list[Voiceprint] = field(default_factory=list)
     device_fingerprints: list[DeviceFingerprint] = field(default_factory=list)
+    fingerprint_templates: list[str] = field(default_factory=list)
     pin_hash: str = ""
     pin_salt: str = ""
     created_at: float = field(default_factory=time.time)
@@ -131,18 +164,31 @@ class VerificationAttempt:
 class FaceRecognizer:
     """Face recognition using DeepFace/Facenet."""
 
-    def __init__(self, model_name: str = "Facenet512", threshold: float = 0.6):
+    def __init__(
+        self,
+        model_name: str = "Facenet512",
+        threshold: float = 0.6,
+        liveness_backend: Any = None,
+    ):
         self.model_name = model_name
         self.threshold = threshold
+        self.liveness_backend = liveness_backend
+        self.last_liveness_verified: bool = False
         self._model = None
         self._detector = None
+
+    @property
+    def liveness_available(self) -> bool:
+        """Whether a real liveness backend or sensor is configured."""
+        return self.liveness_backend is not None
 
     async def initialize(self) -> bool:
         """Initialize face recognition models."""
         try:
             from deepface import DeepFace
-            # Warm up model
-            import numpy as np
+            if np is None:
+                logger.warning("numpy not available, cannot initialize DeepFace")
+                return False
             dummy = np.zeros((224, 224, 3), dtype=np.uint8)
             DeepFace.represent(dummy, model_name=self.model_name, enforce_detection=False)
             self._model = DeepFace
@@ -155,14 +201,14 @@ class FaceRecognizer:
             logger.error(f"Face recognizer init failed: {e}")
             return False
 
-    async def extract_embedding(self, image: np.ndarray) -> FaceEmbedding | None:
+    async def extract_embedding(self, image: Any) -> FaceEmbedding | None:
         """Extract face embedding from image."""
         if self._model is None:
             await self.initialize()
+        if self._model is None:
+            return None
 
         try:
-            from deepface import DeepFace
-
             # Detect and extract face
             faces = self._model.extract_faces(
                 image,
@@ -193,7 +239,8 @@ class FaceRecognizer:
                 embedding=embedding,
                 model=self.model_name,
                 quality_score=quality,
-                liveness_score=0.5,  # Placeholder - would use liveness model
+                liveness_score=0.0,
+                liveness_verified=False,
                 bounding_box=(x, y, w, h),
             )
 
@@ -208,25 +255,78 @@ class FaceRecognizer:
         threshold: float | None = None,
     ) -> tuple[bool, float]:
         """Verify two face embeddings match."""
-        threshold = threshold or self.threshold
+        threshold = threshold if threshold is not None else self.threshold
 
         try:
-            # Cosine similarity
-            a = np.array(embedding1)
-            b = np.array(embedding2)
-
-            similarity = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+            similarity = _cosine_similarity(embedding1, embedding2)
             return similarity >= threshold, similarity
-
         except Exception as e:
             logger.error(f"Face verification failed: {e}")
             return False, 0.0
 
-    async def detect_liveness(self, image: np.ndarray) -> float:
-        """Detect if face is live (not photo/video)."""
-        # Placeholder - would use specialized liveness model
-        # For now, return moderate score
-        return 0.7
+    async def check_liveness(
+        self,
+        image: Any,
+        frames: list[Any] | None = None,
+        hardware_liveness_ok: bool | None = None,
+    ) -> tuple[float, bool]:
+        """
+        Verify liveness using a configured anti-spoofing backend, hardware sensor,
+        or multi-frame temporal variance. Fails closed when no real liveness signal exists.
+        """
+        if self.liveness_backend is not None:
+            try:
+                res = self.liveness_backend(image)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, tuple):
+                    score, verified = float(res[0]), bool(res[1])
+                else:
+                    score = float(res)
+                    verified = score >= 0.7
+                self.last_liveness_verified = verified
+                return score, verified
+            except Exception as e:
+                logger.error(f"Liveness backend failed: {e}")
+                self.last_liveness_verified = False
+                return 0.0, False
+
+        if hardware_liveness_ok is True:
+            self.last_liveness_verified = True
+            return 1.0, True
+
+        if frames and len(frames) >= 2 and np is not None:
+            try:
+                arr0 = np.asarray(frames[0], dtype=float)
+                arr1 = np.asarray(frames[-1], dtype=float)
+                if arr0.shape == arr1.shape and arr0.size > 0:
+                    mean_diff = float(np.mean(np.abs(arr1 - arr0)))
+                    norm_diff = mean_diff / 255.0 if float(np.max(arr0)) > 1.0 else mean_diff
+                    if 0.01 <= norm_diff <= 0.5:
+                        score = min(1.0, 0.6 + norm_diff)
+                        verified = score >= 0.7
+                        self.last_liveness_verified = verified
+                        return score, verified
+            except Exception as e:
+                logger.error(f"Frame variance liveness check failed: {e}")
+
+        # No real liveness model, hardware sensor, or multi-frame motion signal available.
+        self.last_liveness_verified = False
+        return 0.0, False
+
+    async def detect_liveness(
+        self,
+        image: Any,
+        frames: list[Any] | None = None,
+        hardware_liveness_ok: bool | None = None,
+    ) -> float:
+        """Detect if face is live (returns 0.0 when no real liveness signal is available)."""
+        score, _ = await self.check_liveness(
+            image,
+            frames=frames,
+            hardware_liveness_ok=hardware_liveness_ok,
+        )
+        return score
 
 
 # =============================================================================
@@ -286,16 +386,11 @@ class VoiceprintVerifier:
         threshold: float | None = None,
     ) -> tuple[bool, float]:
         """Verify two voiceprints match."""
-        threshold = threshold or self.threshold
+        threshold = threshold if threshold is not None else self.threshold
 
         try:
-            a = np.array(voiceprint1)
-            b = np.array(voiceprint2)
-
-            # Cosine similarity
-            similarity = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+            similarity = _cosine_similarity(voiceprint1, voiceprint2)
             return similarity >= threshold, similarity
-
         except Exception as e:
             logger.error(f"Voiceprint verification failed: {e}")
             return False, 0.0
@@ -408,19 +503,21 @@ class DeviceFingerprinter:
 
     async def _get_mac_addresses(self) -> list[str]:
         try:
-            import uuid
             mac = uuid.getnode()
-            primary = ':'.join(['{:02x}'.format((mac >> elements) & 0xff)
-                                for elements in range(0, 2*6, 2)][::-1])
+            primary = ":".join(f"{b:02x}" for b in mac.to_bytes(6, "big"))
 
-            # Get all interfaces
+            macs: set[str] = {primary.lower()}
             import psutil
-            macs = [primary]
-            for interface, addrs in psutil.net_if_addrs().items():
+
+            af_link = getattr(psutil, "AF_LINK", None)
+            link_families = {fam for fam in (af_link, -1, 17, 18) if fam is not None}
+            for _interface, addrs in psutil.net_if_addrs().items():
                 for addr in addrs:
-                    if addr.family == 17:  # AF_LINK
-                        macs.append(addr.address)
-            return list(set(macs))
+                    if addr.family in link_families and addr.address:
+                        normalized = addr.address.strip().replace("-", ":").lower()
+                        if normalized and normalized != "00:00:00:00:00:00":
+                            macs.add(normalized)
+            return sorted(macs)
         except Exception:
             return ["00:00:00:00:00:00"]
 
@@ -455,7 +552,7 @@ class DeviceFingerprinter:
 # =============================================================================
 
 class PinManager:
-    """Secure PIN management with Argon2 hashing."""
+    """Secure PIN management with Argon2id (or PBKDF2-HMAC-SHA256 fallback)."""
 
     def __init__(self):
         self._hash_algorithm = "argon2id"
@@ -464,42 +561,71 @@ class PinManager:
         self._parallelism = 4
         self._hash_length = 32
         self._salt_length = 16
+        self._pbkdf2_iterations = 310_000
 
     def hash_pin(self, pin: str) -> tuple[str, str]:
-        """Hash PIN with Argon2."""
-        import argon2
+        """Hash PIN with Argon2id, falling back to PBKDF2-HMAC-SHA256 when unavailable."""
+        try:
+            import argon2
 
-        ph = argon2.PasswordHasher(
-            time_cost=self._time_cost,
-            memory_cost=self._memory_cost,
-            parallelism=self._parallelism,
-            hash_len=self._hash_length,
-            salt_len=self._salt_length,
-        )
-
-        hash_str = ph.hash(pin)
-        # Extract salt from hash
-        parts = hash_str.split('$')
-        salt = parts[4] if len(parts) > 4 else ""
-        return hash_str, salt
+            ph = argon2.PasswordHasher(
+                time_cost=self._time_cost,
+                memory_cost=self._memory_cost,
+                parallelism=self._parallelism,
+                hash_len=self._hash_length,
+                salt_len=self._salt_length,
+            )
+            hash_str = ph.hash(pin)
+            parts = hash_str.split("$")
+            salt = parts[4] if len(parts) > 4 else ""
+            return hash_str, salt
+        except ImportError:
+            salt_bytes = secrets.token_bytes(self._salt_length)
+            digest = hashlib.pbkdf2_hmac(
+                "sha256",
+                pin.encode("utf-8"),
+                salt_bytes,
+                self._pbkdf2_iterations,
+                dklen=self._hash_length,
+            )
+            salt_b64 = base64.b64encode(salt_bytes).decode("ascii")
+            digest_b64 = base64.b64encode(digest).decode("ascii")
+            hash_str = f"$pbkdf2-sha256${self._pbkdf2_iterations}${salt_b64}${digest_b64}"
+            return hash_str, salt_b64
 
     def verify_pin(self, pin: str, hash_str: str) -> bool:
-        """Verify PIN against hash."""
-        import argon2
+        """Verify PIN against Argon2 or PBKDF2-HMAC-SHA256 hash."""
+        if not hash_str:
+            return False
 
-        ph = argon2.PasswordHasher(
-            time_cost=self._time_cost,
-            memory_cost=self._memory_cost,
-            parallelism=self._parallelism,
-            hash_len=self._hash_length,
-            salt_len=self._salt_length,
-        )
+        if hash_str.startswith("$pbkdf2-sha256$"):
+            try:
+                _, _alg, iter_str, salt_b64, digest_b64 = hash_str.split("$", 4)
+                salt_bytes = base64.b64decode(salt_b64.encode("ascii"))
+                expected = base64.b64decode(digest_b64.encode("ascii"))
+                actual = hashlib.pbkdf2_hmac(
+                    "sha256",
+                    pin.encode("utf-8"),
+                    salt_bytes,
+                    int(iter_str),
+                    dklen=len(expected),
+                )
+                return hmac.compare_digest(actual, expected)
+            except Exception:
+                return False
 
         try:
+            import argon2
+
+            ph = argon2.PasswordHasher(
+                time_cost=self._time_cost,
+                memory_cost=self._memory_cost,
+                parallelism=self._parallelism,
+                hash_len=self._hash_length,
+                salt_len=self._salt_length,
+            )
             ph.verify(hash_str, pin)
             return True
-        except argon2.exceptions.VerifyMismatchError:
-            return False
         except Exception:
             return False
 
@@ -511,8 +637,10 @@ class PinManager:
 class BiometricLock:
     """
     Multi-factor biometric authentication system.
-    Combines face, voice, device fingerprint, and PIN.
+    Combines face, voice, fingerprint, device fingerprint, and PIN.
     """
+
+    _USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
 
     def __init__(self, config: dict | None = None):
         self.config = config or {}
@@ -527,40 +655,121 @@ class BiometricLock:
         self.face_recognizer = FaceRecognizer(
             model_name=self.config.get("face_model", "Facenet512"),
             threshold=self.face_threshold,
+            liveness_backend=self.config.get("liveness_backend"),
         )
         self.voice_verifier = VoiceprintVerifier(threshold=self.voice_threshold)
         self.device_fingerprinter = DeviceFingerprinter()
         self.pin_manager = PinManager()
+        self.fingerprint_backend = self.config.get("fingerprint_backend")
 
-        # Storage
+        # Storage & optional encryption/HMAC protection
         self._templates: dict[str, BiometricTemplate] = {}
-        self._template_dir = Path.home() / ".jarvis-omega" / "biometrics"
+        template_dir = self.config.get("template_dir")
+        self._template_dir = Path(template_dir) if template_dir else (Path.home() / ".jarvis-omega" / "biometrics")
         self._template_dir.mkdir(parents=True, exist_ok=True)
+        self._fernet = self._init_fernet(
+            self.config.get("encryption_key") or os.environ.get("JARVIS_BIOMETRIC_KEY")
+        )
+        raw_hmac = self.config.get("hmac_key") or os.environ.get("JARVIS_BIOMETRIC_HMAC_KEY")
+        self._hmac_key: bytes | None = (
+            raw_hmac.encode("utf-8") if isinstance(raw_hmac, str) else raw_hmac
+        )
 
         # Rate limiting
         self._attempts: dict[str, list[float]] = {}
-        self._max_attempts = 5
-        self._lockout_duration = 300  # 5 minutes
+        self._max_attempts = int(self.config.get("max_attempts", 5))
+        self._lockout_duration = int(self.config.get("lockout_duration", 300))
 
         # Load templates
         self._load_templates()
 
+    @staticmethod
+    def _init_fernet(encryption_key: bytes | str | None):
+        """Initialize Fernet cipher for encrypted template storage."""
+        if not encryption_key:
+            return None
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError as exc:
+            raise RuntimeError("cryptography package is required for encrypted biometric templates") from exc
+        key_bytes = encryption_key.encode("utf-8") if isinstance(encryption_key, str) else encryption_key
+        try:
+            return Fernet(key_bytes)
+        except Exception:
+            derived = base64.urlsafe_b64encode(hashlib.sha256(key_bytes).digest())
+            return Fernet(derived)
+
+    def _validate_user_id(self, user_id: str) -> str:
+        """Validate user_id against path traversal and unsafe characters."""
+        if (
+            not isinstance(user_id, str)
+            or not user_id
+            or ".." in user_id
+            or "/" in user_id
+            or "\\" in user_id
+            or "\x00" in user_id
+            or not self._USER_ID_RE.match(user_id)
+        ):
+            raise ValueError(f"Invalid user_id: {user_id!r}")
+        return user_id
+
+    def _get_template_path(self, user_id: str) -> Path:
+        """Resolve template file path safely inside template_dir."""
+        safe_id = self._validate_user_id(user_id)
+        base_dir = self._template_dir.resolve()
+        candidate = (base_dir / f"{safe_id}.json").resolve()
+        if candidate.parent != base_dir:
+            raise ValueError(f"Template path escapes storage directory: {user_id!r}")
+        return candidate
+
     def _load_templates(self) -> None:
-        """Load biometric templates from disk."""
+        """Load biometric templates from disk (supports encrypted, HMAC-signed, and legacy JSON)."""
         for template_file in self._template_dir.glob("*.json"):
             try:
-                with open(template_file) as f:
-                    data = json.load(f)
+                with open(template_file, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+
+                if isinstance(raw, dict) and raw.get("encrypted"):
+                    if not self._fernet:
+                        logger.error(f"Encrypted template {template_file} cannot be loaded without encryption_key")
+                        continue
+                    decrypted = self._fernet.decrypt(raw["ciphertext"].encode("utf-8"))
+                    data = json.loads(decrypted.decode("utf-8"))
+                elif isinstance(raw, dict) and raw.get("signed"):
+                    payload_json = raw["payload"]
+                    if self._hmac_key:
+                        expected = hmac.new(self._hmac_key, payload_json.encode("utf-8"), hashlib.sha256).hexdigest()
+                        if not hmac.compare_digest(expected, raw.get("hmac", "")):
+                            logger.error(f"HMAC verification failed for template {template_file}")
+                            continue
+                    data = json.loads(payload_json)
+                else:
+                    data = raw
+
+                self._validate_user_id(data["user_id"])
                 template = self._deserialize_template(data)
                 self._templates[template.user_id] = template
             except Exception as e:
                 logger.error(f"Failed to load template {template_file}: {e}")
 
     def _save_template(self, template: BiometricTemplate) -> None:
-        """Save template to disk."""
-        template_file = self._template_dir / f"{template.user_id}.json"
-        with open(template_file, "w") as f:
-            json.dump(self._serialize_template(template), f, indent=2)
+        """Save template to disk, encrypting or HMAC-signing when configured."""
+        template_file = self._get_template_path(template.user_id)
+        serialized = self._serialize_template(template)
+
+        if self._fernet is not None:
+            plaintext = json.dumps(serialized).encode("utf-8")
+            ciphertext = self._fernet.encrypt(plaintext).decode("utf-8")
+            envelope: Any = {"encrypted": True, "version": 1, "ciphertext": ciphertext}
+        elif self._hmac_key is not None:
+            payload_json = json.dumps(serialized, sort_keys=True)
+            tag = hmac.new(self._hmac_key, payload_json.encode("utf-8"), hashlib.sha256).hexdigest()
+            envelope = {"signed": True, "version": 1, "hmac": tag, "payload": payload_json}
+        else:
+            envelope = serialized
+
+        with open(template_file, "w", encoding="utf-8") as f:
+            json.dump(envelope, f, indent=2)
 
     def _serialize_template(self, template: BiometricTemplate) -> dict:
         return {
@@ -571,6 +780,7 @@ class BiometricLock:
                     "model": fe.model,
                     "quality_score": fe.quality_score,
                     "liveness_score": fe.liveness_score,
+                    "liveness_verified": fe.liveness_verified,
                     "timestamp": fe.timestamp,
                     "bounding_box": fe.bounding_box,
                 }
@@ -598,6 +808,7 @@ class BiometricLock:
                 }
                 for df in template.device_fingerprints
             ],
+            "fingerprint_templates": template.fingerprint_templates,
             "pin_hash": template.pin_hash,
             "pin_salt": template.pin_salt,
             "created_at": template.created_at,
@@ -614,7 +825,8 @@ class BiometricLock:
                     embedding=fe["embedding"],
                     model=fe["model"],
                     quality_score=fe["quality_score"],
-                    liveness_score=fe["liveness_score"],
+                    liveness_score=fe.get("liveness_score", 0.0),
+                    liveness_verified=fe.get("liveness_verified", False),
                     timestamp=fe["timestamp"],
                     bounding_box=tuple(fe["bounding_box"]),
                 )
@@ -636,12 +848,13 @@ class BiometricLock:
                     motherboard_serial=df["motherboard_serial"],
                     disk_serial=df["disk_serial"],
                     mac_addresses=df["mac_addresses"],
-                    gpu_id=df["gpu_id"],
-                    tpm_id=df["tpm_id"],
-                    combined_hash=df["combined_hash"],
+                    gpu_id=df.get("gpu_id", ""),
+                    tpm_id=df.get("tpm_id", ""),
+                    combined_hash=df.get("combined_hash", ""),
                 )
                 for df in data.get("device_fingerprints", [])
             ],
+            fingerprint_templates=list(data.get("fingerprint_templates", [])),
             pin_hash=data.get("pin_hash", ""),
             pin_salt=data.get("pin_salt", ""),
             created_at=data["created_at"],
@@ -657,12 +870,14 @@ class BiometricLock:
     async def enroll_user(
         self,
         user_id: str,
-        face_images: list[np.ndarray] | None = None,
-        voice_samples: list[tuple[np.ndarray, int]] | None = None,
+        face_images: list[Any] | None = None,
+        voice_samples: list[tuple[Any, int]] | None = None,
         pin: str | None = None,
+        fingerprint_templates: list[str] | None = None,
     ) -> BiometricTemplate:
         """Enroll a new user with biometrics."""
-        template = BiometricTemplate(user_id=user_id)
+        safe_user_id = self._validate_user_id(user_id)
+        template = BiometricTemplate(user_id=safe_user_id)
 
         # Enroll face
         if face_images:
@@ -678,6 +893,10 @@ class BiometricLock:
                 if voiceprint and voiceprint.snr > 10:
                     template.voiceprints.append(voiceprint)
 
+        # Enroll fingerprint templates if provided
+        if fingerprint_templates:
+            template.fingerprint_templates.extend(fingerprint_templates)
+
         # Enroll device
         device_fp = await self.device_fingerprinter.get_fingerprint()
         template.device_fingerprints.append(device_fp)
@@ -689,21 +908,22 @@ class BiometricLock:
             template.pin_salt = pin_salt
 
         # Save
-        self._templates[user_id] = template
+        self._templates[safe_user_id] = template
         self._save_template(template)
 
-        logger.info(f"Enrolled user: {user_id} (face: {len(template.face_embeddings)}, voice: {len(template.voiceprints)})")
+        logger.info(f"Enrolled user: {safe_user_id} (face: {len(template.face_embeddings)}, voice: {len(template.voiceprints)})")
         return template
 
     async def update_enrollment(
         self,
         user_id: str,
-        face_images: list[np.ndarray] | None = None,
-        voice_samples: list[tuple[np.ndarray, int]] | None = None,
+        face_images: list[Any] | None = None,
+        voice_samples: list[tuple[Any, int]] | None = None,
         pin: str | None = None,
     ) -> BiometricTemplate | None:
         """Update existing enrollment."""
-        template = self._templates.get(user_id)
+        safe_user_id = self._validate_user_id(user_id)
+        template = self._templates.get(safe_user_id)
         if not template:
             return None
 
@@ -723,7 +943,6 @@ class BiometricLock:
 
         # Update device fingerprint
         device_fp = await self.device_fingerprinter.get_fingerprint()
-        # Check if new device
         if not any(df.combined_hash == device_fp.combined_hash for df in template.device_fingerprints):
             template.device_fingerprints.append(device_fp)
 
@@ -744,81 +963,119 @@ class BiometricLock:
     async def verify(
         self,
         user_id: str,
-        face_image: np.ndarray | None = None,
-        voice_audio: tuple[np.ndarray, int] | None = None,
+        face_image: Any | None = None,
+        voice_audio: tuple[Any, int] | None = None,
         pin: str | None = None,
         require_liveness: bool = True,
         required_factors: list[BiometricFactor] | None = None,
+        fingerprint_sample: Any | None = None,
+        waived_factors: list[BiometricFactor] | set[BiometricFactor] | None = None,
     ) -> tuple[VerificationResult, dict]:
         """
-        Verify user identity using multiple factors.
+        Verify user identity strictly enforcing all required factors unless
+        explicitly waived by policy. DEVICE alone is never permitted.
 
         Returns:
             (result, details_dict)
         """
-        template = self._templates.get(user_id)
+        try:
+            safe_user_id = self._validate_user_id(user_id)
+        except ValueError as exc:
+            return VerificationResult.FAILED, {"error": str(exc)}
+
+        template = self._templates.get(safe_user_id)
         if not template:
             return VerificationResult.NOT_ENROLLED, {"error": "User not enrolled"}
 
         # Check rate limiting
-        if not self._check_rate_limit(user_id):
+        if not self._check_rate_limit(safe_user_id):
             return VerificationResult.RATE_LIMITED, {"error": "Too many attempts"}
 
-        required_factors = required_factors or [
-            BiometricFactor.FACE,
-            BiometricFactor.VOICE,
-            BiometricFactor.DEVICE,
-        ]
+        factors_list = (
+            list(dict.fromkeys(required_factors))
+            if required_factors is not None
+            else [BiometricFactor.FACE, BiometricFactor.VOICE, BiometricFactor.DEVICE]
+        )
+        waived_set = set(waived_factors or ())
+        active_factors = [f for f in factors_list if f not in waived_set]
 
-        results = {}
+        if not active_factors:
+            return VerificationResult.FAILED, {"error": "At least one non-waived authentication factor is required"}
+
+        if set(active_factors) == {BiometricFactor.DEVICE}:
+            return VerificationResult.FAILED, {
+                "error": "DEVICE factor alone is insufficient for authentication",
+                "factors": {"device": {"result": VerificationResult.FAILED.value, "confidence": 0.0}},
+            }
+
+        results: dict[str, Any] = {}
+        for waived in waived_set:
+            if waived in factors_list:
+                results[waived.value] = {"result": "waived", "confidence": 0.0}
+
         passed_factors = 0
         total_confidence = 0.0
+        failure_results: list[VerificationResult] = []
+        liveness_verified = False
 
-        # Verify face
-        if BiometricFactor.FACE in required_factors and face_image is not None:
-            result, confidence = await self._verify_face(template, face_image, require_liveness)
-            results["face"] = {"result": result.value, "confidence": confidence}
-            if result == VerificationResult.SUCCESS:
+        for factor in active_factors:
+            if factor == BiometricFactor.FACE:
+                if face_image is None:
+                    res, conf = VerificationResult.MISSING_FACTOR, 0.0
+                else:
+                    res, conf = await self._verify_face(template, face_image, require_liveness)
+                    liveness_verified = self.face_recognizer.last_liveness_verified
+                results["face"] = {
+                    "result": res.value,
+                    "confidence": conf,
+                    "liveness_verified": liveness_verified if face_image is not None else False,
+                }
+            elif factor == BiometricFactor.VOICE:
+                if voice_audio is None:
+                    res, conf = VerificationResult.MISSING_FACTOR, 0.0
+                else:
+                    audio, sr = voice_audio
+                    res, conf = await self._verify_voice(template, audio, sr)
+                results["voice"] = {"result": res.value, "confidence": conf}
+            elif factor == BiometricFactor.DEVICE:
+                res, conf = await self._verify_device(template)
+                results["device"] = {"result": res.value, "confidence": conf}
+            elif factor == BiometricFactor.PIN:
+                if pin is None:
+                    res = VerificationResult.MISSING_FACTOR
+                    conf = 0.0
+                else:
+                    res = await self._verify_pin(template, pin)
+                    conf = 1.0 if res == VerificationResult.SUCCESS else 0.0
+                results["pin"] = {"result": res.value, "confidence": conf}
+            elif factor == BiometricFactor.FINGERPRINT:
+                res, conf = await self._verify_fingerprint(template, fingerprint_sample)
+                results["fingerprint"] = {"result": res.value, "confidence": conf}
+            else:
+                res, conf = VerificationResult.FAILED, 0.0
+                results[factor.value] = {"result": res.value, "confidence": conf}
+
+            if res == VerificationResult.SUCCESS:
                 passed_factors += 1
-                total_confidence += confidence
+                total_confidence += conf
+            else:
+                failure_results.append(res)
 
-        # Verify voice
-        if BiometricFactor.VOICE in required_factors and voice_audio is not None:
-            audio, sr = voice_audio
-            result, confidence = await self._verify_voice(template, audio, sr)
-            results["voice"] = {"result": result.value, "confidence": confidence}
-            if result == VerificationResult.SUCCESS:
-                passed_factors += 1
-                total_confidence += confidence
-
-        # Verify device
-        if BiometricFactor.DEVICE in required_factors:
-            result, confidence = await self._verify_device(template)
-            results["device"] = {"result": result.value, "confidence": confidence}
-            if result == VerificationResult.SUCCESS:
-                passed_factors += 1
-                total_confidence += confidence
-
-        # Verify PIN
-        if BiometricFactor.PIN in required_factors and pin is not None:
-            result = await self._verify_pin(template, pin)
-            results["pin"] = {"result": result.value, "confidence": 1.0 if result == VerificationResult.SUCCESS else 0.0}
-            if result == VerificationResult.SUCCESS:
-                passed_factors += 1
-                total_confidence += 1.0
-
-        # Determine overall result
         avg_confidence = total_confidence / max(1, passed_factors)
 
-        # Require at least 2 factors when multiple factors are requested (prevent single-factor PIN/device bypass)
-        min_required = min(2, len(required_factors)) if len(required_factors) > 1 else 1
-        if passed_factors >= min_required and passed_factors > 0:
+        if not failure_results and passed_factors == len(active_factors):
             overall_result = VerificationResult.SUCCESS
+        elif len(failure_results) == 1 and failure_results[0] in {
+            VerificationResult.LIVENESS_FAILED,
+            VerificationResult.HARDWARE_UNAVAILABLE,
+            VerificationResult.DEVICE_MISMATCH,
+        }:
+            overall_result = failure_results[0]
         else:
             overall_result = VerificationResult.FAILED
 
-        # Record attempt
-        self._record_attempt(user_id, overall_result)
+        # Record attempt (only failed attempts accumulate toward lockout; success clears failures)
+        self._record_attempt(safe_user_id, overall_result)
 
         # Update template on success
         if overall_result == VerificationResult.SUCCESS:
@@ -829,8 +1086,9 @@ class BiometricLock:
         details = {
             "factors": results,
             "passed_factors": passed_factors,
-            "required_factors": len(required_factors),
+            "required_factors": len(active_factors),
             "avg_confidence": avg_confidence,
+            "liveness_verified": liveness_verified,
         }
 
         return overall_result, details
@@ -838,23 +1096,30 @@ class BiometricLock:
     async def _verify_face(
         self,
         template: BiometricTemplate,
-        face_image: np.ndarray,
+        face_image: Any,
         require_liveness: bool,
     ) -> tuple[VerificationResult, float]:
         if not template.face_embeddings:
             return VerificationResult.FAILED, 0.0
+
+        # Check liveness before trusting face match
+        liveness_score = 0.0
+        liveness_ok = False
+        if require_liveness:
+            liveness_score, liveness_ok = await self.face_recognizer.check_liveness(face_image)
+            if not liveness_ok or liveness_score < self.liveness_threshold:
+                return VerificationResult.LIVENESS_FAILED, liveness_score
+        else:
+            self.face_recognizer.last_liveness_verified = False
 
         # Extract embedding from provided image
         embedding = await self.face_recognizer.extract_embedding(face_image)
         if not embedding:
             return VerificationResult.FAILED, 0.0
 
-        # Check liveness
         if require_liveness:
-            liveness = await self.face_recognizer.detect_liveness(face_image)
-            if liveness < self.liveness_threshold:
-                return VerificationResult.LIVENESS_FAILED, liveness
-            embedding.liveness_score = liveness
+            embedding.liveness_score = liveness_score
+            embedding.liveness_verified = liveness_ok
 
         # Compare against enrolled embeddings
         best_score = 0.0
@@ -874,7 +1139,7 @@ class BiometricLock:
     async def _verify_voice(
         self,
         template: BiometricTemplate,
-        audio: np.ndarray,
+        audio: Any,
         sample_rate: int,
     ) -> tuple[VerificationResult, float]:
         if not template.voiceprints:
@@ -899,6 +1164,31 @@ class BiometricLock:
             return VerificationResult.SUCCESS, best_score
         return VerificationResult.FAILED, best_score
 
+    async def _verify_fingerprint(
+        self,
+        template: BiometricTemplate,
+        fingerprint_sample: Any | None,
+    ) -> tuple[VerificationResult, float]:
+        """Verify fingerprint via configured hardware/OS sensor; fail with HARDWARE_UNAVAILABLE if absent."""
+        if self.fingerprint_backend is None:
+            return VerificationResult.HARDWARE_UNAVAILABLE, 0.0
+
+        if fingerprint_sample is None:
+            return VerificationResult.MISSING_FACTOR, 0.0
+
+        try:
+            res = self.fingerprint_backend(template, fingerprint_sample)
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, tuple):
+                ok, conf = bool(res[0]), float(res[1])
+            else:
+                ok, conf = bool(res), (1.0 if res else 0.0)
+            return (VerificationResult.SUCCESS if ok else VerificationResult.FAILED), conf
+        except Exception as e:
+            logger.error(f"Fingerprint verification failed: {e}")
+            return VerificationResult.FAILED, 0.0
+
     async def _verify_device(
         self,
         template: BiometricTemplate,
@@ -907,29 +1197,31 @@ class BiometricLock:
             return VerificationResult.FAILED, 0.0
 
         current_fp = await self.device_fingerprinter.get_fingerprint()
+        current_macs = {m.lower() for m in current_fp.mac_addresses}
 
-        # Check against enrolled fingerprints
+        best_confidence = 0.0
         for enrolled_fp in template.device_fingerprints:
             if enrolled_fp.combined_hash == current_fp.combined_hash:
                 return VerificationResult.SUCCESS, 1.0
 
-        # Partial match - check individual components
-        matches = 0
-        for enrolled_fp in template.device_fingerprints:
+            # Compute component similarity per enrolled device separately
+            matches = 0
             if enrolled_fp.cpu_id == current_fp.cpu_id:
                 matches += 1
             if enrolled_fp.motherboard_serial == current_fp.motherboard_serial:
                 matches += 1
             if enrolled_fp.disk_serial == current_fp.disk_serial:
                 matches += 1
-            if set(enrolled_fp.mac_addresses) & set(current_fp.mac_addresses):
+            enrolled_macs = {m.lower() for m in enrolled_fp.mac_addresses}
+            if enrolled_macs & current_macs:
                 matches += 1
 
-        confidence = matches / 4.0  # 4 components
-        if confidence >= self.device_threshold:
-            return VerificationResult.SUCCESS, confidence
+            best_confidence = max(best_confidence, matches / 4.0)
 
-        return VerificationResult.DEVICE_MISMATCH, confidence
+        if best_confidence >= self.device_threshold:
+            return VerificationResult.SUCCESS, best_confidence
+
+        return VerificationResult.DEVICE_MISMATCH, best_confidence
 
     async def _verify_pin(
         self,
@@ -951,18 +1243,22 @@ class BiometricLock:
         now = time.time()
         attempts = self._attempts.get(user_id, [])
 
-        # Remove old attempts
+        # Prune expired failure timestamps
         attempts = [t for t in attempts if now - t < self._lockout_duration]
-        self._attempts[user_id] = attempts
+        if attempts:
+            self._attempts[user_id] = attempts
+        else:
+            self._attempts.pop(user_id, None)
 
-        if len(attempts) >= self._max_attempts:
-            return False
-        return True
+        return len(attempts) < self._max_attempts
 
     def _record_attempt(self, user_id: str, result: VerificationResult) -> None:
-        if user_id not in self._attempts:
-            self._attempts[user_id] = []
-        self._attempts[user_id].append(time.time())
+        if result == VerificationResult.SUCCESS:
+            self._attempts.pop(user_id, None)
+            return
+        if result in (VerificationResult.RATE_LIMITED, VerificationResult.NOT_ENROLLED):
+            return
+        self._attempts.setdefault(user_id, []).append(time.time())
 
     # -------------------------------------------------------------------------
     # MANAGEMENT
@@ -975,9 +1271,9 @@ class BiometricLock:
         return list(self._templates.keys())
 
     def delete_user(self, user_id: str) -> bool:
+        template_file = self._get_template_path(user_id)
         if user_id in self._templates:
             del self._templates[user_id]
-            template_file = self._template_dir / f"{user_id}.json"
             if template_file.exists():
                 template_file.unlink()
             return True
@@ -991,6 +1287,7 @@ class BiometricLock:
             "voice_threshold": self.voice_threshold,
             "device_threshold": self.device_threshold,
             "liveness_threshold": self.liveness_threshold,
+            "liveness_available": self.face_recognizer.liveness_available,
         }
 
 

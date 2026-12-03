@@ -1,263 +1,422 @@
 """
 JARVIS OMEGA - Plugin Sandbox
-Secure plugin execution with restricted imports and resource limits
+Secure fail-closed plugin execution with restricted imports, isolated globals,
+and timeout/memory limits.
 """
 
-import sys
-import os
-import importlib.util
+from __future__ import annotations
+
+import builtins as py_builtins
+import concurrent.futures
 import importlib.machinery
-from types import ModuleType
-from typing import Any, Optional, Set
-from pathlib import Path
+import importlib.util
+import sys
+import threading
+import tracemalloc
 from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, Optional, Set
 
 from .manifest import PluginManifest, PluginPermission
 
 
-# Built-in modules that are always allowed (keep privileged/network/os modules permission-gated)
-ALLOWED_BUILTINS = {
-    "os.path", "pathlib", "typing",
-    "dataclasses", "enum", "collections", "itertools", "functools",
-    "contextlib", "abc", "copy", "json", "re", "datetime", "time",
-    "math", "random", "statistics", "hashlib", "uuid", "base64",
-    "urllib.parse", "email",
-    "asyncio",
-    "inspect", "textwrap", "string", "numbers", "decimal", "fractions",
+# Built-in modules that are always allowed (strictly pure/safe stdlib; NO os, os.path, asyncio, sys, subprocess)
+ALLOWED_BUILTINS: Set[str] = {
+    "typing",
+    "dataclasses",
+    "enum",
+    "collections",
+    "itertools",
+    "functools",
+    "contextlib",
+    "abc",
+    "copy",
+    "json",
+    "re",
+    "datetime",
+    "time",
+    "math",
+    "random",
+    "statistics",
+    "hashlib",
+    "uuid",
+    "base64",
+    "urllib.parse",
+    "inspect",
+    "textwrap",
+    "string",
+    "numbers",
+    "decimal",
+    "fractions",
 }
 
-# Allowed third-party packages (common safe packages)
-ALLOWED_PACKAGES = {
-    "pydantic", "pydantic_core", "typing_extensions", "annotated_types",
-    "httpx", "aiohttp", "requests", "websockets",
-    "PyYAML", "yaml", "toml", "tomli", "configparser",
-    "rich", "click", "typer", "prompt_toolkit",
-    "loguru", "structlog", "python-json-logger",
-    "tenacity", "retry", "backoff",
-    "python-dotenv", "dotenv", "environs",
-    "croniter", "apscheduler", "schedule",
-    "watchdog", "pyinotify",
-    "psutil", "platformdirs", "appdirs",
-    "packaging", "semver", "version_parser",
+# Allowed third-party packages (pure data/formatting/validation only; network clients require NETWORK_ACCESS)
+ALLOWED_PACKAGES: Set[str] = {
+    "pydantic",
+    "pydantic_core",
+    "typing_extensions",
+    "annotated_types",
+    "PyYAML",
+    "yaml",
+    "toml",
+    "tomli",
+    "rich",
+    "tenacity",
+    "packaging",
+    "semver",
 }
 
-# Dangerous modules that should be blocked
-BLOCKED_MODULES = {
-    "subprocess", "multiprocessing", "threading", "_thread",
-    "ctypes", "cffi", "ffi", "dl", "dlopen",
-    "importlib.util", "importlib.machinery", "importlib._bootstrap",
-    "sys", "os", "builtins", "__builtin__",
-    "eval", "exec", "compile", "execfile",
-    "open", "file", "input", "raw_input",
-    "pickle", "marshal", "shelve", "dbm",
-    "socket", "ssl", "urllib", "urllib2", "http.client",
+# Network packages strictly gated behind PluginPermission.NETWORK_ACCESS
+NETWORK_MODULES: Set[str] = {
+    "socket",
+    "ssl",
+    "urllib",
+    "http",
+    "httpx",
+    "aiohttp",
+    "requests",
+    "websockets",
+}
+
+# Dangerous modules that are blocked unless explicitly granted by permission
+BLOCKED_MODULES: Set[str] = {
+    "subprocess", "multiprocessing", "threading", "_thread", "concurrent",
+    "asyncio", "ctypes", "cffi", "ffi", "dl", "dlopen",
+    "importlib", "pkgutil", "runpy", "code", "codeop", "pdb", "pty", "tty",
+    "sys", "os", "builtins", "__builtin__", "gc", "weakref",
+    "pickle", "marshal", "shelve", "dbm", "sqlite3",
+    "socket", "ssl", "urllib", "urllib2", "http", "httpx", "aiohttp", "requests", "websockets",
     "ftplib", "telnetlib", "smtplib", "poplib", "imaplib",
     "xmlrpc", "xmlrpclib", "jsonrpclib",
-    "tempfile", "shutil", "glob", "fnmatch",
-    "pwd", "grp", "crypt", "spwd", "termios", "tty",
-    "resource", "signal", "fcntl", "select", "asyncore", "asynchat",
+    "pathlib", "tempfile", "shutil", "glob", "fnmatch", "io",
+    "pwd", "grp", "crypt", "spwd", "termios",
+    "resource", "signal", "fcntl", "select", "selectors", "asyncore", "asynchat",
 }
 
 
 class PluginSandbox:
     """
-    Sandbox for plugin execution.
-    Restricts imports, file access, and system calls based on permissions.
+    Fail-closed sandbox for plugin execution.
+    Restricts imports, builtins, globals, and execution resources based on manifest permissions.
     """
 
-    def __init__(self, manifest: PluginManifest, plugin_path: Path):
+    def __init__(self, manifest: PluginManifest | str, plugin_path: Optional[Path] = None):
+        if isinstance(manifest, str):
+            manifest = PluginManifest(
+                name=manifest,
+                version="0.0.0",
+                description="Inline sandboxed plugin",
+                author="sandbox",
+                permissions=[],
+            )
         self.manifest = manifest
-        self.plugin_path = plugin_path
-        self._original_modules = {}
-        self._restricted_builtins = {}
+        self.plugin_path = Path(plugin_path) if plugin_path is not None else Path(".")
         self._allowed_imports: Set[str] = set()
         self._blocked_imports: Set[str] = set()
         self._setup_permissions()
 
-    def _setup_permissions(self):
-        """Setup import restrictions based on permissions"""
-        # Base allowed imports
-        self._allowed_imports.update(ALLOWED_BUILTINS)
-        self._allowed_imports.update(ALLOWED_PACKAGES)
+    def _setup_permissions(self) -> None:
+        """Setup fail-closed import allowlist based on manifest permissions."""
+        self._allowed_imports = set(ALLOWED_BUILTINS) | set(ALLOWED_PACKAGES)
+        self._blocked_imports = set(BLOCKED_MODULES)
 
-        # Add permissions-based imports
-        if PluginPermission.FILE_READ in self.manifest.permissions:
-            self._allowed_imports.update({"pathlib", "os.path", "builtins.open"})
-        if PluginPermission.FILE_WRITE in self.manifest.permissions:
-            self._allowed_imports.update({"pathlib", "os", "builtins.open", "shutil"})
-        if PluginPermission.PROCESS_EXECUTE in self.manifest.permissions:
+        perms = set(self.manifest.permissions)
+
+        if PluginPermission.FILE_READ in perms:
+            self._allowed_imports.update({"pathlib", "os.path"})
+        if PluginPermission.FILE_WRITE in perms:
+            self._allowed_imports.update({"pathlib", "os", "os.path", "shutil"})
+        if PluginPermission.PROCESS_EXECUTE in perms:
             self._allowed_imports.add("subprocess")
-        if PluginPermission.NETWORK_ACCESS in self.manifest.permissions:
-            self._allowed_imports.update({"socket", "ssl", "urllib", "http", "httpx", "aiohttp", "requests"})
-        if PluginPermission.GITHUB_ACCESS in self.manifest.permissions:
+        if PluginPermission.NETWORK_ACCESS in perms:
+            self._allowed_imports.update(NETWORK_MODULES)
+        if PluginPermission.GITHUB_ACCESS in perms:
             self._allowed_imports.add("github")
-        if PluginPermission.BROWSER_ACCESS in self.manifest.permissions:
+        if PluginPermission.BROWSER_ACCESS in perms:
             self._allowed_imports.add("playwright")
-        if PluginPermission.SANDBOX_ACCESS in self.manifest.permissions:
+        if PluginPermission.SANDBOX_ACCESS in perms:
             self._allowed_imports.add("docker")
-        if PluginPermission.LLM_ACCESS in self.manifest.permissions:
+        if PluginPermission.LLM_ACCESS in perms:
             self._allowed_imports.update({"openai", "anthropic", "ollama"})
-        if PluginPermission.PLUGIN_MANAGE in self.manifest.permissions:
+        if PluginPermission.PLUGIN_MANAGE in perms:
             self._allowed_imports.update({"importlib", "pkgutil"})
 
-        # Block dangerous modules unless explicitly allowed
-        self._blocked_imports.update(BLOCKED_MODULES)
+        # Only unblock modules that were explicitly granted
         self._blocked_imports -= self._allowed_imports
 
     @contextmanager
     def sandboxed_import(self):
-        """Context manager for sandboxed imports"""
-        # Save original meta path
-        original_meta_path = sys.meta_path[:]
-        original_modules = sys.modules.copy()
+        """Context manager for thread-scoped sandboxed imports using sys.meta_path hook."""
+        original_modules = set(sys.modules.keys())
+        hook = SandboxImportHook(self, owner_tid=threading.get_ident())
 
         try:
-            # Install import hook
-            hook = SandboxImportHook(self)
             sys.meta_path.insert(0, hook)
-
             yield
-
         finally:
-            # Restore
-            sys.meta_path[:] = original_meta_path
-            # Restore modules (but keep plugin modules)
+            try:
+                sys.meta_path.remove(hook)
+            except ValueError:
+                pass
+            plugin_prefix = f"{self.manifest.name}."
             for mod_name in list(sys.modules.keys()):
-                if mod_name not in original_modules and not mod_name.startswith(self.manifest.name):
+                if (
+                    mod_name not in original_modules
+                    and (mod_name == self.manifest.name or mod_name.startswith(plugin_prefix))
+                ):
                     del sys.modules[mod_name]
 
-    def create_restricted_globals(self) -> dict:
-        """Create restricted globals dict for exec/eval"""
-        import builtins as py_builtins
+    def create_restricted_globals(
+        self,
+        module_name: Optional[str] = None,
+        package_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create an isolated restricted globals dict for a single module/execution."""
+        target_name = module_name or self.manifest.name
+        target_package = package_name or self.manifest.name
 
-        safe_builtins = {
+        safe_builtin_names = {
             "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
             "callable", "chr", "classmethod", "complex", "delattr",
             "dict", "dir", "divmod", "enumerate", "filter", "float", "format",
             "frozenset", "getattr", "hasattr", "hash", "hex",
             "id", "int", "isinstance", "issubclass", "iter", "len",
-            "list", "map", "max", "memoryview", "min", "next", "object",
+            "list", "map", "max", "min", "next", "object",
             "oct", "ord", "pow", "print", "property", "range", "repr",
             "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
             "str", "sum", "super", "tuple", "type", "zip",
             "__build_class__", "__name__", "__doc__", "__package__",
-            "Exception", "BaseException", "TypeError", "ValueError", "AttributeError",
-            "KeyError", "IndexError", "RuntimeError", "StopIteration",
+            "Exception", "TypeError", "ValueError", "AttributeError",
+            "KeyError", "IndexError", "RuntimeError", "ImportError",
+            "TimeoutError", "MemoryError", "StopIteration",
         }
 
-        restricted_builtins = {
+        restricted_builtins: dict[str, Any] = {
             name: getattr(py_builtins, name)
-            for name in safe_builtins
+            for name in safe_builtin_names
             if hasattr(py_builtins, name)
         }
 
+        sandbox_ref = self
+
         def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if not self.validate_import(name):
+            if level and level > 0:
+                pkg = (globals or {}).get("__package__", "")
+                if pkg != target_package and not str(pkg).startswith(f"{target_package}."):
+                    raise ImportError(f"Relative import blocked by sandbox: {name}")
+            if not sandbox_ref.validate_import(name):
                 raise ImportError(f"Import blocked by sandbox: {name}")
+            if fromlist:
+                for sub in fromlist:
+                    if sub != "*" and isinstance(sub, str):
+                        candidate = f"{name}.{sub}"
+                        if candidate in sandbox_ref._blocked_imports or (
+                            name not in sandbox_ref._allowed_imports
+                            and not sandbox_ref.validate_import(candidate)
+                        ):
+                            raise ImportError(f"Import blocked by sandbox: {candidate}")
             return py_builtins.__import__(name, globals, locals, fromlist, level)
 
         restricted_builtins["__import__"] = guarded_import
 
         return {
             "__builtins__": restricted_builtins,
-            "__name__": self.manifest.name,
-            "__package__": self.manifest.name,
+            "__name__": target_name,
+            "__package__": target_package,
         }
 
     def validate_import(self, module_name: str) -> bool:
-        """Check if import is allowed"""
-        # Check exact match
-        if module_name in self._allowed_imports:
+        """Fail-closed import validation: only explicitly allowlisted modules or plugin submodules pass."""
+        if not module_name or not isinstance(module_name, str):
+            return False
+
+        mod = module_name.strip()
+        if not mod or mod.startswith("."):
+            return False
+
+        # Allow plugin's own namespace with strict dot boundary
+        if mod == self.manifest.name or mod.startswith(f"{self.manifest.name}."):
             return True
 
-        # Check prefix match (e.g., "os.path" allowed if "os" allowed)
-        for allowed in self._allowed_imports:
-            if module_name.startswith(allowed + "."):
-                return True
+        # Must match explicit allowlist (exact or submodule of allowlisted package)
+        is_allowed = mod in self._allowed_imports or any(
+            mod.startswith(f"{allowed}.") for allowed in self._allowed_imports
+        )
+        if not is_allowed:
+            return False
 
-        # Check if blocked
-        if module_name in self._blocked_imports:
+        # Blocklist check (explicitly blocked unless a deeper allowlist entry like urllib.parse matches)
+        if mod in self._blocked_imports:
             return False
 
         for blocked in self._blocked_imports:
-            if module_name.startswith(blocked + "."):
-                return False
+            if mod.startswith(f"{blocked}."):
+                if mod not in self._allowed_imports and not any(
+                    mod.startswith(f"{allowed}.") and len(allowed) > len(blocked)
+                    for allowed in self._allowed_imports
+                ):
+                    return False
 
-        # Default: allow if not explicitly blocked
         return True
+
+    def execute_with_limits(
+        self,
+        func: Callable[..., Any],
+        *args: Any,
+        timeout_seconds: float = 5.0,
+        max_memory_mb: Optional[int] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute an untrusted plugin callable inside the import sandbox with timeout and optional memory limits."""
+        def _runner():
+            with self.sandboxed_import():
+                if max_memory_mb is not None and max_memory_mb > 0:
+                    was_tracing = tracemalloc.is_tracing()
+                    if not was_tracing:
+                        tracemalloc.start()
+                    try:
+                        res = func(*args, **kwargs)
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        if not was_tracing:
+                            tracemalloc.stop()
+                    if peak > max_memory_mb * 1024 * 1024:
+                        raise MemoryError(
+                            f"Plugin '{self.manifest.name}' exceeded memory limit ({max_memory_mb} MB)"
+                        )
+                    return res
+                return func(*args, **kwargs)
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_runner)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(
+                f"Plugin '{self.manifest.name}' execution timed out after {timeout_seconds}s"
+            ) from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def execute(
+        self,
+        code: str,
+        context: Optional[dict[str, Any]] = None,
+        timeout_seconds: float = 5.0,
+        max_memory_mb: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Execute untrusted Python source code in isolated restricted globals with limits."""
+        sandbox_globals = self.create_restricted_globals()
+        if context:
+            for key, value in context.items():
+                if key != "__builtins__":
+                    sandbox_globals[key] = value
+
+        compiled = py_builtins.compile(code, f"<plugin:{self.manifest.name}>", "exec")
+
+        def _exec_code():
+            py_builtins.exec(compiled, sandbox_globals)
+            return sandbox_globals
+
+        return self.execute_with_limits(
+            _exec_code,
+            timeout_seconds=timeout_seconds,
+            max_memory_mb=max_memory_mb,
+        )
 
 
 class SandboxImportHook:
-    """Import hook for sandboxed plugin imports"""
+    """Thread-scoped import hook for sandboxed plugin imports."""
 
-    def __init__(self, sandbox: PluginSandbox):
+    def __init__(self, sandbox: PluginSandbox, owner_tid: int | None = None):
         self.sandbox = sandbox
+        self.owner_tid = owner_tid
 
-    def find_spec(self, fullname, path, target=None):
-        """Find module spec"""
-        # Allow plugin's own modules
-        if fullname.startswith(self.sandbox.manifest.name):
-            return None  # Use default finder
+    def find_spec(self, fullname: str, path: Any, target: Any = None):
+        """Enforce fail-closed import policy only on the owning sandbox thread."""
+        if self.owner_tid is not None and threading.get_ident() != self.owner_tid:
+            return None
 
-        # Check if import is allowed
+        plugin_name = self.sandbox.manifest.name
+        if fullname == plugin_name or fullname.startswith(f"{plugin_name}."):
+            return None  # Use default finder for plugin's own modules
+
         if not self.sandbox.validate_import(fullname):
             raise ImportError(f"Import blocked by sandbox: {fullname}")
 
-        return None  # Use default finder
+        return None
 
     def create_module(self, spec):
-        """Create module"""
-        return None  # Use default
+        return None
 
     def exec_module(self, module):
-        """Execute module"""
-        pass  # Use default
+        pass
+
+
+def _resolve_contained_path(plugin_path: Path, relative_file: str) -> Path:
+    """Resolve a relative plugin file path and ensure it cannot escape plugin_path."""
+    base = plugin_path.resolve()
+    candidate = (base / relative_file).resolve()
+    if not candidate.is_relative_to(base):
+        raise ValueError(f"Plugin path escapes plugin directory: {relative_file!r}")
+    return candidate
 
 
 def create_plugin_module(manifest: PluginManifest, plugin_path: Path) -> ModuleType:
-    """Create a new module for the plugin"""
+    """Create a new module for the plugin."""
     module_name = manifest.name
     spec = importlib.util.spec_from_loader(module_name, loader=None)
     module = importlib.util.module_from_spec(spec)
-    module.__file__ = str(plugin_path / manifest.entry_point)
-    module.__path__ = [str(plugin_path)]
+    entry_point = _resolve_contained_path(plugin_path, manifest.entry_point)
+    module.__file__ = str(entry_point)
+    module.__path__ = [str(plugin_path.resolve())]
     module.__manifest__ = manifest
     module.__plugin_path__ = plugin_path
     return module
 
 
 def load_plugin_module(manifest: PluginManifest, plugin_path: Path) -> ModuleType:
-    """Load plugin module with sandboxing"""
+    """Load plugin module and optional hooks module with strict sandboxing and isolated globals."""
+    errors = manifest.validate()
+    if errors:
+        raise ValueError(f"Invalid plugin manifest for {manifest.name}: {'; '.join(errors)}")
+
     sandbox = PluginSandbox(manifest, plugin_path)
+    entry_point = _resolve_contained_path(plugin_path, manifest.entry_point)
+    if not entry_point.exists():
+        raise FileNotFoundError(f"Entry point not found: {entry_point}")
 
     with sandbox.sandboxed_import():
-        # Load main module
-        entry_point = plugin_path / manifest.entry_point
-        if not entry_point.exists():
-            raise FileNotFoundError(f"Entry point not found: {entry_point}")
-
         spec = importlib.util.spec_from_file_location(manifest.name, entry_point)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to create module spec for {entry_point}")
         module = importlib.util.module_from_spec(spec)
 
-        # Set module attributes
+        # Isolate restricted_globals per module
+        module.__dict__.update(
+            sandbox.create_restricted_globals(module_name=manifest.name, package_name=manifest.name)
+        )
         module.__manifest__ = manifest
         module.__plugin_path__ = plugin_path
         module.__sandbox__ = sandbox
 
-        # Execute with restricted globals
-        restricted_globals = sandbox.create_restricted_globals()
-        module.__dict__.update(restricted_globals)
-
-        # Execute module
         spec.loader.exec_module(module)
 
-        # Load hooks module if exists
-        hooks_path = plugin_path / manifest.hooks_file
-        hooks_module = None
+        # Load hooks module if exists (with its own fresh isolated globals dict)
+        hooks_path = _resolve_contained_path(plugin_path, manifest.hooks_file)
         if hooks_path.exists():
-            hooks_spec = importlib.util.spec_from_file_location(f"{manifest.name}.hooks", hooks_path)
+            hooks_name = f"{manifest.name}.hooks"
+            hooks_spec = importlib.util.spec_from_file_location(hooks_name, hooks_path)
+            if hooks_spec is None or hooks_spec.loader is None:
+                raise ImportError(f"Unable to create hooks spec for {hooks_path}")
             hooks_module = importlib.util.module_from_spec(hooks_spec)
-            hooks_module.__dict__.update(restricted_globals)
+            hooks_module.__dict__.update(
+                sandbox.create_restricted_globals(module_name=hooks_name, package_name=manifest.name)
+            )
+            hooks_module.__manifest__ = manifest
+            hooks_module.__plugin_path__ = plugin_path
+            hooks_module.__sandbox__ = sandbox
             hooks_spec.loader.exec_module(hooks_module)
             module.__hooks__ = hooks_module
 

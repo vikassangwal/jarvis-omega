@@ -18,62 +18,16 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
+from .manifest import (
+    PluginDependency,
+    PluginHook,
+    PluginManifest,
+    PluginPermission,
+    PluginType,
+)
+from .sandbox import PluginSandbox, load_plugin_module
 
 logger = logging.getLogger("jarvis.plugins.loader")
-
-
-# =============================================================================
-# PLUGIN TYPES
-# =============================================================================
-
-@dataclass
-class PluginManifest:
-    """Plugin metadata and configuration."""
-    name: str
-    version: str
-    description: str
-    author: str
-    license: str = "MIT"
-    homepage: str = ""
-    repository: str = ""
-    keywords: list[str] = field(default_factory=list)
-    dependencies: list[str] = field(default_factory=list)
-    min_jarvis_version: str = "1.0.0"
-    config_schema: dict = field(default_factory=dict)
-    required_permissions: list[str] = field(default_factory=list)
-    entry_point: str = "Plugin"
-
-
-class PluginSandbox:
-    """Sandbox for plugin execution."""
-
-    def __init__(self, plugin_name: str):
-        self.plugin_name = plugin_name
-        self._globals = {
-            "__name__": f"plugin_{plugin_name}",
-            "__package__": f"jarvis.plugins.{plugin_name}",
-        }
-        self._restricted_builtins = {
-            "open", "exec", "eval", "compile", "__import__",
-            "input", "exit", "quit", "help",
-        }
-
-    def execute(self, code: str, context: dict | None = None) -> Any:
-        """Execute code in sandbox."""
-        sandbox_globals = self._globals.copy()
-        if context:
-            sandbox_globals.update(context)
-
-        # Remove dangerous builtins
-        safe_builtins = {k: v for k, v in __builtins__.items() if k not in self._restricted_builtins}
-        sandbox_globals["__builtins__"] = safe_builtins
-
-        try:
-            exec(code, sandbox_globals)
-            return sandbox_globals
-        except Exception as e:
-            logger.error(f"Sandbox execution failed for {self.plugin_name}: {e}")
-            raise
 
 
 class BasePlugin:
@@ -176,9 +130,11 @@ class PluginLoader:
                     manifest_file = item / "manifest.json"
                     if manifest_file.exists():
                         try:
-                            with open(manifest_file) as f:
-                                manifest_data = json.load(f)
-                            manifest = PluginManifest(**manifest_data)
+                            manifest = PluginManifest.from_file(manifest_file)
+                            errors = manifest.validate()
+                            if errors:
+                                logger.warning(f"Manifest validation errors for {item.name}: {errors}")
+                                continue
                             self._manifests[item.name] = manifest
                             discovered.append(item.name)
                         except Exception as e:
@@ -233,18 +189,23 @@ class PluginLoader:
         plugin_name: str,
         config: dict | None,
     ) -> BasePlugin | None:
-        """Load plugin from Python module."""
+        """Load plugin from Python module using the canonical PluginSandbox."""
         try:
-            # Find plugin module
             module = None
+            manifest = self._manifests.get(plugin_name)
             for plugin_dir in self.plugin_dirs:
                 plugin_path = Path(plugin_dir) / plugin_name
                 if plugin_path.exists():
-                    # Add to path
-                    if str(plugin_path.parent) not in sys.path:
-                        sys.path.insert(0, str(plugin_path.parent))
-
-                    module = importlib.import_module(plugin_name)
+                    if manifest is None:
+                        manifest_file = plugin_path / "manifest.json"
+                        if manifest_file.exists():
+                            manifest = PluginManifest.from_file(manifest_file)
+                            self._manifests[plugin_name] = manifest
+                    if manifest is not None:
+                        module = load_plugin_module(manifest, plugin_path)
+                    else:
+                        logger.error(f"Missing manifest.json for untrusted plugin: {plugin_name}")
+                        return None
                     break
 
             if not module:
@@ -253,7 +214,6 @@ class PluginLoader:
 
             # Get plugin class
             plugin_class = None
-            manifest = self._manifests.get(plugin_name)
             if manifest:
                 for name, obj in inspect.getmembers(module, inspect.isclass):
                     if name == manifest.entry_point or name.endswith("Plugin"):
@@ -261,7 +221,6 @@ class PluginLoader:
                         break
 
             if not plugin_class:
-                # Try common names
                 for name in ["Plugin", f"{plugin_name.title()}Plugin", f"{plugin_name.capitalize()}Plugin"]:
                     if hasattr(module, name):
                         plugin_class = getattr(module, name)

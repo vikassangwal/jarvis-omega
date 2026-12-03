@@ -5,17 +5,19 @@ Tests for the state management system.
 """
 
 import pytest
-import asyncio
-from backend.core.state_manager import StateManager
+import pytest_asyncio
+from core.state_manager import StateManager
 
 
-@pytest.fixture
-async def state_manager():
-    """Create state manager for tests."""
-    mgr = StateManager(persistence_path="/tmp/test_state")
+@pytest_asyncio.fixture
+async def state_manager(tmp_path):
+    """Create state manager for tests using an isolated temporary directory."""
+    mgr = StateManager(persistence_path=str(tmp_path / "test_state"))
     await mgr.initialize()
-    yield mgr
-    await mgr.shutdown()
+    try:
+        yield mgr
+    finally:
+        await mgr.shutdown()
 
 
 @pytest.mark.asyncio
@@ -81,9 +83,9 @@ async def test_state_subscribe(state_manager):
 
 @pytest.mark.asyncio
 async def test_state_snapshots(state_manager):
-    """Test state snapshots."""
+    """Test state snapshots and snapshot immutability after restore."""
     state_manager.set("key1", "value1")
-    state_manager.set("key2", "value2")
+    state_manager.set("nested.item", "initial")
 
     snapshot_id = state_manager.create_snapshot("test snapshot")
 
@@ -92,11 +94,16 @@ async def test_state_snapshots(state_manager):
 
     assert state_manager.get("key1") == "modified"
 
-    state_manager.restore_snapshot(snapshot_id)
+    assert state_manager.restore_snapshot(snapshot_id) is True
 
     assert state_manager.get("key1") == "value1"
-    assert state_manager.get("key2") == "value2"
+    assert state_manager.get("nested.item") == "initial"
     assert state_manager.get("key3") is None
+
+    # Mutating state after restore must not corrupt the stored snapshot
+    state_manager.set("nested.item", "corrupted")
+    assert state_manager.restore_snapshot(snapshot_id) is True
+    assert state_manager.get("nested.item") == "initial"
 
 
 @pytest.mark.asyncio
@@ -122,8 +129,6 @@ async def test_state_lock_context_manager(state_manager):
     """Test lock context manager."""
     async with state_manager.lock("ctx_lock") as acquired:
         assert acquired
-        # Lock is held
-    # Lock should be released
 
 
 @pytest.mark.asyncio

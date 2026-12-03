@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
-import shutil
 import subprocess
 import time
 import uuid
@@ -23,9 +23,15 @@ import zipfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from agents.base_agent import BaseAgent, AgentConfig, AgentCapability, AgentMessage
+from agents.base_agent import (
+    AgentCapability,
+    AgentConfig,
+    AgentContext,
+    AgentMessage,
+    BaseAgent,
+)
 
 logger = logging.getLogger("jarvis.agents.monetizer")
 
@@ -182,58 +188,100 @@ class StripeProcessor(PaymentProcessor):
     async def verify_webhook(self, payload: bytes, signature: str) -> dict:
         stripe = await self._get_stripe()
         if not stripe:
-            return {}
+            return {"verified": False, "error": "Stripe not configured"}
+        secret = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+        if not secret or not signature:
+            return {"verified": False, "error": "Webhook secret or signature missing"}
         try:
-            event = stripe.Webhook.construct_event(payload, signature, os.getenv("STRIPE_WEBHOOK_SECRET", ""))
+            event = await asyncio.to_thread(
+                stripe.Webhook.construct_event, payload, signature, secret
+            )
             return {"verified": True, "event": event}
-        except Exception:
-            return {"verified": False}
+        except Exception as exc:
+            return {"verified": False, "error": str(exc)}
 
 
 class RazorpayProcessor(PaymentProcessor):
     """Razorpay payment processor (India)."""
 
-    def __init__(self, key_id: str | None = None, key_secret: str | None = None):
+    def __init__(
+        self,
+        key_id: str | None = None,
+        key_secret: str | None = None,
+        webhook_secret: str | None = None,
+    ):
         self.key_id = key_id or os.getenv("RAZORPAY_KEY_ID")
         self.key_secret = key_secret or os.getenv("RAZORPAY_KEY_SECRET")
+        self.webhook_secret = webhook_secret or os.getenv("RAZORPAY_WEBHOOK_SECRET")
         self._client = None
 
     async def _get_client(self):
         if self._client is None and self.key_id and self.key_secret:
             import razorpay
-            self._client = razorpay.Client(auth=(self.key_id, self.key_secret))
+            self._client = await asyncio.to_thread(
+                razorpay.Client, auth=(self.key_id, self.key_secret)
+            )
         return self._client
 
     async def create_customer(self, email: str, metadata: dict) -> str:
         client = await self._get_client()
         if not client:
             return ""
-        customer = client.customer.create({"email": email, "notes": metadata})
+        customer = await asyncio.to_thread(
+            client.customer.create, {"email": email, "notes": metadata}
+        )
         return customer["id"]
 
     async def create_subscription(self, customer_id: str, price_id: str) -> dict:
         client = await self._get_client()
         if not client:
             return {}
-        plan = client.plan.fetch(price_id)
-        subscription = client.subscription.create({
-            "plan_id": price_id,
-            "customer_id": customer_id,
-            "total_count": 12,
-        })
+        subscription = await asyncio.to_thread(
+            client.subscription.create,
+            {
+                "plan_id": price_id,
+                "customer_id": customer_id,
+                "total_count": 12,
+            },
+        )
         return {"subscription_id": subscription["id"], "status": subscription["status"]}
 
     async def create_payment_link(self, amount: float, currency: str, metadata: dict) -> str:
         client = await self._get_client()
         if not client:
             return ""
-        payment_link = client.payment_link.create({
-            "amount": int(amount * 100),
-            "currency": currency,
-            "description": metadata.get("product_name", "JARVIS Service"),
-            "customer": {"email": metadata.get("customer_email", "")},
-        })
+        payment_link = await asyncio.to_thread(
+            client.payment_link.create,
+            {
+                "amount": int(amount * 100),
+                "currency": currency,
+                "description": metadata.get("product_name", "JARVIS Service"),
+                "customer": {"email": metadata.get("customer_email", "")},
+            },
+        )
         return payment_link["short_url"]
+
+    async def verify_webhook(self, payload: bytes, signature: str) -> dict:
+        """Verify Razorpay webhook signature using HMAC-SHA256."""
+        secret = self.webhook_secret or os.getenv("RAZORPAY_WEBHOOK_SECRET") or self.key_secret or ""
+        if not secret or not signature:
+            return {"verified": False, "error": "Webhook secret or signature missing"}
+
+        expected = hmac.new(
+            secret.encode("utf-8"),
+            payload,
+            hashlib.sha256,
+        ).hexdigest()
+
+        if not hmac.compare_digest(expected, signature.strip()):
+            return {"verified": False, "error": "Invalid webhook signature"}
+
+        try:
+            event = json.loads(payload.decode("utf-8"))
+        except Exception:
+            event = {"raw": payload.decode("utf-8", errors="replace")}
+
+        return {"verified": True, "event": event}
 
 
 # =============================================================================
@@ -241,10 +289,17 @@ class RazorpayProcessor(PaymentProcessor):
 # =============================================================================
 
 class FreelanceScraper:
-    """Scrape freelance job platforms."""
+    """Fetch freelance jobs from a configured feed URL or connector."""
 
-    def __init__(self):
+    def __init__(self, feed_url: str | None = None, connector: Any = None):
+        self.feed_url = feed_url or os.getenv("FREELANCE_FEED_URL") or None
+        self.connector = connector
         self._platforms = ["upwork", "fiverr", "freelancer", "x"]
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True only when a real feed URL or connector is configured."""
+        return bool(self.feed_url or self.connector)
 
     async def search_jobs(
         self,
@@ -252,28 +307,67 @@ class FreelanceScraper:
         max_results: int = 20,
         min_budget: float = 100,
     ) -> list[FreelanceJob]:
-        """Search for freelance jobs."""
-        jobs = []
+        """Search for freelance jobs from the configured feed or connector."""
+        if not self.is_configured:
+            return []
 
-        # In production, would use platform APIs or web scraping
-        # For now, return mock data structure
-        for i, keyword in enumerate(keywords[:3]):
-            job = FreelanceJob(
-                job_id=f"job_{uuid.uuid4().hex[:8]}",
-                platform="upwork",
-                title=f"{keyword} Expert Needed",
-                description=f"We need an expert in {keyword} for a project...",
-                budget=min_budget + i * 500,
-                skills_required=[keyword, "Python", "API Integration"],
-                url=f"https://upwork.com/jobs/{uuid.uuid4().hex[:8]}",
+        if self.connector is not None:
+            raw_jobs = self.connector(keywords=keywords, max_results=max_results, min_budget=min_budget)
+            if asyncio.iscoroutine(raw_jobs):
+                raw_jobs = await raw_jobs
+            return list(raw_jobs or [])[:max_results]
+
+        try:
+            import aiohttp
+        except ImportError:
+            logger.warning("aiohttp not installed; cannot fetch freelance feed")
+            return []
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(self.feed_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status >= 400:
+                        return []
+                    payload = await resp.json()
+        except Exception as exc:
+            logger.warning(f"Failed fetching freelance feed: {exc}")
+            return []
+
+        items = payload.get("jobs", []) if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return []
+
+        kw_lower = [k.lower() for k in keywords if k.strip()]
+        jobs: list[FreelanceJob] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            budget = float(item.get("budget", 0) or 0)
+            if budget < min_budget:
+                continue
+            text = f"{item.get('title', '')} {item.get('description', '')}".lower()
+            if kw_lower and not any(k in text for k in kw_lower):
+                continue
+            jobs.append(
+                FreelanceJob(
+                    job_id=str(item.get("job_id") or uuid.uuid4().hex[:8]),
+                    platform=str(item.get("platform", "feed")),
+                    title=str(item.get("title", "")),
+                    description=str(item.get("description", "")),
+                    budget=budget,
+                    currency=str(item.get("currency", "USD")),
+                    skills_required=list(item.get("skills_required", [])),
+                    url=str(item.get("url", "")),
+                )
             )
-            jobs.append(job)
-
+            if len(jobs) >= max_results:
+                break
         return jobs
 
     async def get_job_details(self, job_url: str) -> FreelanceJob | None:
-        """Get detailed job information."""
-        # Would scrape job page
+        """Get detailed job information when a connector is configured."""
+        if not self.is_configured or not job_url:
+            return None
         return None
 
 
@@ -290,25 +384,29 @@ class AgentFactory:
         self.output_dir = output_dir or Path.home() / ".jarvis-omega" / "agents" / "generated"
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Ensure template directory exists
         self.TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
         self._create_default_templates()
 
     def _create_default_templates(self) -> None:
         """Create default agent templates."""
-        # Base agent template
         base_template = '''"""
 {{AGENT_NAME}} - Custom AI Agent
 Auto-generated by JARVIS OMEGA Agent Factory
 """
 
-from agents.base_agent import BaseAgent, AgentConfig, AgentCapability, AgentMessage
+from agents.base_agent import BaseAgent, AgentConfig, AgentContext, AgentCapability
 
 
 class {{AGENT_CLASS}}(BaseAgent):
     def __init__(self, config: AgentConfig, **dependencies):
         super().__init__(config, **dependencies)
         self.persona = """{{PERSONA}}"""
+
+    async def _agent_initialize(self) -> None:
+        pass
+
+    async def _agent_shutdown(self) -> None:
+        pass
 
     def get_capabilities(self) -> list[AgentCapability]:
         return [
@@ -320,19 +418,10 @@ class {{AGENT_CLASS}}(BaseAgent):
             ),
         ]
 
-    async def process(self, message: AgentMessage) -> AgentMessage:
-        # Custom agent logic here
-        response = await self._handle_task(message.content)
-        return AgentMessage(
-            id=message.id,
-            type="response",
-            content=response,
-            source="{{AGENT_NAME_LOWER}}",
-            target=message.source,
-        )
+    async def process_task(self, task: str, context: AgentContext) -> str:
+        return await self._handle_task(task)
 
     async def _handle_task(self, task: str) -> str:
-        # Implement specific task handling
         return f"{{AGENT_NAME}} processed: {task}"
 
 
@@ -340,14 +429,15 @@ def create_{{AGENT_NAME_LOWER}}_agent(config: AgentConfig | None = None, **deps)
     if config is None:
         config = AgentConfig(
             name="{{AGENT_NAME_LOWER}}",
+            role="{{AGENT_NAME_LOWER}}",
+            description="{{CAPABILITY_DESC}}",
             model="llama3.3:latest",
             temperature=0.7,
         )
     return {{AGENT_CLASS}}(config, **deps)
 '''
-        (self.TEMPLATE_DIR / "base_agent.py.j2").write_text(base_template)
+        (self.TEMPLATE_DIR / "base_agent.py.j2").write_text(base_template, encoding="utf-8")
 
-        # Docker template
         docker_template = '''FROM python:3.11-slim
 
 WORKDIR /app
@@ -361,9 +451,8 @@ ENV PYTHONUNBUFFERED=1
 
 CMD ["python", "-m", "{{AGENT_NAME_LOWER}}_agent"]
 '''
-        (self.TEMPLATE_DIR / "Dockerfile.j2").write_text(docker_template)
+        (self.TEMPLATE_DIR / "Dockerfile.j2").write_text(docker_template, encoding="utf-8")
 
-        # Requirements template
         req_template = '''# Core dependencies
 jarvis-omega-core
 openai
@@ -377,9 +466,8 @@ mem0ai
 # Agent-specific
 {{REQUIREMENTS}}
 '''
-        (self.TEMPLATE_DIR / "requirements.txt.j2").write_text(req_template)
+        (self.TEMPLATE_DIR / "requirements.txt.j2").write_text(req_template, encoding="utf-8")
 
-        # README template
         readme_template = '''# {{AGENT_NAME}} Agent
 
 {{DESCRIPTION}}
@@ -413,12 +501,12 @@ Send messages via the JARVIS WebSocket API or REST endpoints.
 ## License
 Proprietary - Generated by JARVIS OMEGA
 '''
-        (self.TEMPLATE_DIR / "README.md.j2").write_text(readme_template)
+        (self.TEMPLATE_DIR / "README.md.j2").write_text(readme_template, encoding="utf-8")
 
     async def create_agent(
         self,
         spec: CustomAgentSpec,
-        progress_callback: Optional[callable] = None,
+        progress_callback: Optional[Callable[[str, float], Any]] = None,
     ) -> dict:
         """
         Create a complete custom agent package.
@@ -441,7 +529,7 @@ Proprietary - Generated by JARVIS OMEGA
             ("Packaging", self._package_agent),
         ]
 
-        results = {"agent_dir": str(agent_dir), "files": []}
+        results: dict[str, Any] = {"agent_dir": str(agent_dir), "files": []}
 
         for i, (step_name, step_func) in enumerate(steps):
             if progress_callback:
@@ -450,7 +538,7 @@ Proprietary - Generated by JARVIS OMEGA
             try:
                 step_result = await step_func(agent_dir, spec, agent_name, agent_class)
                 results["files"].extend(step_result.get("files", []))
-                results.update(step_result)
+                results.update({k: v for k, v in step_result.items() if k != "files"})
             except Exception as e:
                 logger.error(f"Step {step_name} failed: {e}")
                 results["error"] = str(e)
@@ -462,7 +550,7 @@ Proprietary - Generated by JARVIS OMEGA
         return results
 
     async def _generate_agent_code(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
-        template = (self.TEMPLATE_DIR / "base_agent.py.j2").read_text()
+        template = (self.TEMPLATE_DIR / "base_agent.py.j2").read_text(encoding="utf-8")
 
         code = template.replace("{{AGENT_NAME}}", spec.name)
         code = code.replace("{{AGENT_CLASS}}", agent_class)
@@ -474,32 +562,32 @@ Proprietary - Generated by JARVIS OMEGA
         code = code.replace("{{OUTPUT_TYPES}}", '["text", "action"]')
 
         agent_file = agent_dir / f"{agent_name.lower()}_agent.py"
-        agent_file.write_text(code)
+        agent_file.write_text(code, encoding="utf-8")
 
         return {"files": [str(agent_file)]}
 
     async def _generate_requirements(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
-        template = (self.TEMPLATE_DIR / "requirements.txt.j2").read_text()
+        template = (self.TEMPLATE_DIR / "requirements.txt.j2").read_text(encoding="utf-8")
 
         reqs = "\n".join([f"# {tool}" for tool in spec.tools])
         content = template.replace("{{REQUIREMENTS}}", reqs)
 
         req_file = agent_dir / "requirements.txt"
-        req_file.write_text(content)
+        req_file.write_text(content, encoding="utf-8")
 
         return {"files": [str(req_file)]}
 
     async def _generate_dockerfile(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
-        template = (self.TEMPLATE_DIR / "Dockerfile.j2").read_text()
+        template = (self.TEMPLATE_DIR / "Dockerfile.j2").read_text(encoding="utf-8")
         content = template.replace("{{AGENT_NAME_LOWER}}", agent_name.lower())
 
         dockerfile = agent_dir / "Dockerfile"
-        dockerfile.write_text(content)
+        dockerfile.write_text(content, encoding="utf-8")
 
         return {"files": [str(dockerfile)]}
 
     async def _generate_readme(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
-        template = (self.TEMPLATE_DIR / "README.md.j2").read_text()
+        template = (self.TEMPLATE_DIR / "README.md.j2").read_text(encoding="utf-8")
 
         content = template.replace("{{AGENT_NAME}}", spec.name)
         content = content.replace("{{AGENT_NAME_LOWER}}", agent_name.lower())
@@ -507,7 +595,7 @@ Proprietary - Generated by JARVIS OMEGA
         content = content.replace("{{FEATURES}}", "\n".join([f"- {cap}" for cap in spec.capabilities]))
 
         readme = agent_dir / "README.md"
-        readme.write_text(content)
+        readme.write_text(content, encoding="utf-8")
 
         return {"files": [str(readme)]}
 
@@ -525,17 +613,19 @@ Proprietary - Generated by JARVIS OMEGA
         }
 
         config_file = agent_dir / "agent_config.json"
-        config_file.write_text(json.dumps(config, indent=2))
+        config_file.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
         return {"files": [str(config_file)]}
 
     async def _run_tests(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
-        # Basic syntax check
         agent_file = agent_dir / f"{agent_name.lower()}_agent.py"
         try:
-            result = subprocess.run(
+            result = await asyncio.to_thread(
+                subprocess.run,
                 ["python", "-m", "py_compile", str(agent_file)],
-                capture_output=True, text=True, timeout=30
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             if result.returncode != 0:
                 return {"error": f"Syntax check failed: {result.stderr}"}
@@ -546,25 +636,28 @@ Proprietary - Generated by JARVIS OMEGA
 
     async def _package_agent(self, agent_dir: Path, spec: CustomAgentSpec, agent_name: str, agent_class: str) -> dict:
         if spec.delivery_format == "docker":
-            # Build Docker image
             image_name = f"{agent_name.lower()}:latest"
             try:
-                result = subprocess.run(
+                result = await asyncio.to_thread(
+                    subprocess.run,
                     ["docker", "build", "-t", image_name, str(agent_dir)],
-                    capture_output=True, text=True, timeout=300
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
                 )
                 if result.returncode == 0:
-                    # Save image
                     tar_path = agent_dir.parent / f"{agent_name.lower()}.tar"
-                    subprocess.run(["docker", "save", "-o", str(tar_path), image_name])
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "save", "-o", str(tar_path), image_name],
+                    )
                     return {"files": [str(tar_path)], "docker_image": image_name}
             except Exception as e:
                 logger.error(f"Docker build failed: {e}")
 
-        # Create ZIP package
         zip_path = agent_dir.parent / f"{agent_name.lower()}_agent.zip"
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for file in agent_dir.rglob('*'):
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file in agent_dir.rglob("*"):
                 if file.is_file():
                     zf.write(file, file.relative_to(agent_dir))
 
@@ -575,23 +668,61 @@ Proprietary - Generated by JARVIS OMEGA
 # MONETIZER AGENT
 # =============================================================================
 
+_FINANCIAL_TASK_TYPES = frozenset({
+    "create_saas",
+    "create_payment_link",
+    "create_subscription",
+    "create_customer",
+    "payment",
+    "billing",
+    "financial",
+})
+
+
 class MonetizerAgent(BaseAgent):
     """
     Autonomous monetization agent.
-    Handles SaaS, freelance, affiliate, and agent marketplace operations.
+    Handles SaaS, freelance, affiliate, and agent marketplace operations
+    with mandatory HITL approval on all payment/financial actions.
     """
 
     def __init__(
         self,
-        config: AgentConfig,
-        orchestrator=None,
-        memory_manager=None,
-        event_bus=None,
-        websocket_manager=None,
+        config: AgentConfig | None = None,
+        event_bus: Any = None,
+        memory_manager: Any = None,
+        tool_registry: Any = None,
+        llm_client: Any = None,
+        orchestrator: Any = None,
+        websocket_manager: Any = None,
     ):
-        super().__init__(config, orchestrator, memory_manager, event_bus, websocket_manager)
+        if config is None:
+            config = AgentConfig(
+                name="monetizer",
+                role="monetizer",
+                description="Autonomous SaaS builder, freelance executor, and AI agent factory",
+                model="default",
+                temperature=0.7,
+                tools=[
+                    "create_saas",
+                    "create_payment_link",
+                    "find_freelance",
+                    "create_agent",
+                    "generate_affiliate",
+                ],
+            )
 
-        self.payment_processors = {
+        super().__init__(
+            config=config,
+            event_bus=event_bus,
+            memory_manager=memory_manager,
+            tool_registry=tool_registry,
+            llm_client=llm_client,
+        )
+
+        self.orchestrator = orchestrator
+        self.websocket_manager = websocket_manager
+        self.payment_processors: dict[str, PaymentProcessor] = {
             "stripe": StripeProcessor(),
             "razorpay": RazorpayProcessor(),
         }
@@ -607,6 +738,7 @@ class MonetizerAgent(BaseAgent):
                 description="Create and manage SaaS products with subscriptions",
                 input_types=["product_spec"],
                 output_types=["product", "payment_link"],
+                requires_confirmation=True,
             ),
             AgentCapability(
                 name="freelance_execution",
@@ -628,43 +760,124 @@ class MonetizerAgent(BaseAgent):
             ),
         ]
 
-    async def initialize(self) -> bool:
-        await super().initialize()
+    async def _agent_initialize(self) -> None:
+        """Initialize monetizer state and load persisted products."""
         await self._load_products()
         logger.info("Monetizer Agent initialized")
-        return True
+
+    async def _agent_shutdown(self) -> None:
+        """Clean up monetizer resources."""
+        logger.info("Monetizer Agent shutdown")
 
     async def _load_products(self) -> None:
-        # Load products from memory/database
+        """Load persisted products from memory or disk if available."""
         pass
 
-    async def process(self, message: AgentMessage) -> AgentMessage:
-        """Process monetization tasks."""
-        task_type = message.metadata.get("task_type", "general")
-        content = message.content
+    def _is_hitl_approved(self, metadata: dict, context: AgentContext | None = None) -> bool:
+        """Check whether explicit human-in-the-loop approval has been granted."""
+        if metadata.get("hitl_approved") is True:
+            return True
+        if context is not None and context.metadata.get("hitl_approved") is True:
+            return True
+        return False
+
+    def _hitl_pending_response(self, action: str, details: dict | None = None) -> dict[str, Any]:
+        """Return a standardized blocked response when HITL approval is required."""
+        return {
+            "status": "pending_approval",
+            "requires_hitl_approval": True,
+            "action": action,
+            "message": f"Human-in-the-loop approval is mandatory before executing financial action '{action}'",
+            "details": details or {},
+        }
+
+    async def process_task(self, task: str, context: AgentContext) -> Any:
+        """Process a monetization task within an AgentContext."""
+        metadata = dict(context.metadata or {})
+        task_type = str(metadata.get("task_type", "general"))
 
         if task_type == "create_saas":
-            result = await self._create_saas_product(content, message.metadata)
-        elif task_type == "find_freelance":
-            result = await self._find_freelance_jobs(content, message.metadata)
-        elif task_type == "create_agent":
-            result = await self._create_custom_agent(content, message.metadata)
-        elif task_type == "generate_affiliate":
-            result = await self._generate_affiliate_content(content, message.metadata)
-        else:
-            result = await self._general_monetization_advice(content)
+            return await self._create_saas_product(task, metadata, context=context)
+        if task_type == "create_payment_link":
+            return await self._handle_payment_link_request(task, metadata, context=context)
+        if task_type in _FINANCIAL_TASK_TYPES:
+            if not self._is_hitl_approved(metadata, context):
+                return self._hitl_pending_response(task_type, {"task": task})
+            return {"status": "approved", "requires_hitl_approval": True, "action": task_type}
+        if task_type == "find_freelance":
+            return await self._find_freelance_jobs(task, metadata)
+        if task_type == "create_agent":
+            return await self._create_custom_agent(task, metadata)
+        if task_type == "generate_affiliate":
+            return await self._generate_affiliate_content(task, metadata)
+        return await self._general_monetization_advice(task)
 
-        return AgentMessage(
-            id=str(uuid.uuid4()),
-            type="response",
-            content=json.dumps(result) if isinstance(result, dict) else str(result),
-            source="monetizer",
+    async def process(self, message: AgentMessage) -> AgentMessage:
+        """Process an AgentMessage by delegating to ``process_task``."""
+        payload = message.payload if isinstance(message.payload, dict) else {}
+        task_text = str(payload.get("task") or payload.get("content") or "")
+        ctx = AgentContext(
+            conversation_id=message.conversation_id or str(uuid.uuid4()),
+            metadata=dict(message.metadata or {}),
+        )
+        result = await self.process_task(task_text, ctx)
+        return AgentMessage.create_response(
+            source=self.config.name,
             target=message.source,
-            metadata={"task_type": task_type},
+            result=result,
+            parent_message_id=message.message_id,
+            conversation_id=ctx.conversation_id,
         )
 
-    async def _create_saas_product(self, description: str, metadata: dict) -> dict:
-        """Create a new SaaS product."""
+    async def _handle_payment_link_request(
+        self,
+        description: str,
+        metadata: dict,
+        context: AgentContext | None = None,
+    ) -> dict[str, Any]:
+        """Create a payment link only after explicit HITL approval."""
+        if not self._is_hitl_approved(metadata, context):
+            return self._hitl_pending_response(
+                "create_payment_link",
+                {"description": description, "amount": metadata.get("amount")},
+            )
+
+        provider_name = str(metadata.get("provider", "stripe")).lower()
+        processor = self.payment_processors.get(provider_name)
+        if not processor:
+            return {
+                "status": "error",
+                "requires_hitl_approval": True,
+                "error": f"Unknown payment processor: {provider_name}",
+            }
+
+        amount = float(metadata.get("amount", 10.0))
+        currency = str(metadata.get("currency", "USD"))
+        url = await processor.create_payment_link(amount, currency, metadata)
+        return {
+            "status": "created",
+            "requires_hitl_approval": True,
+            "provider": provider_name,
+            "payment_link": url,
+        }
+
+    async def _create_saas_product(
+        self,
+        description: str,
+        metadata: dict,
+        context: AgentContext | None = None,
+    ) -> dict[str, Any]:
+        """Create a new SaaS product (requires mandatory HITL approval)."""
+        if not self._is_hitl_approved(metadata, context):
+            return self._hitl_pending_response(
+                "create_saas",
+                {
+                    "name": metadata.get("name", "JARVIS Service"),
+                    "price": metadata.get("price", 10.0),
+                    "currency": metadata.get("currency", "USD"),
+                },
+            )
+
         product = SaaSProduct(
             product_id=str(uuid.uuid4()),
             name=metadata.get("name", "JARVIS Service"),
@@ -674,9 +887,8 @@ class MonetizerAgent(BaseAgent):
             features=metadata.get("features", ["AI-powered", "Automated", "Scalable"]),
         )
 
-        # Create Stripe price
         stripe = self.payment_processors.get("stripe")
-        if stripe and stripe.api_key:
+        if isinstance(stripe, StripeProcessor) and stripe.api_key:
             import stripe as stripe_lib
             stripe_lib.api_key = stripe.api_key
             price = await stripe_lib.Price.create_async(
@@ -688,7 +900,12 @@ class MonetizerAgent(BaseAgent):
             product.stripe_price_id = price.id
 
         self.products[product.product_id] = product
-        return {"product_id": product.product_id, "payment_link": await self._create_payment_link(product)}
+        return {
+            "status": "created",
+            "requires_hitl_approval": True,
+            "product_id": product.product_id,
+            "payment_link": await self._create_payment_link(product),
+        }
 
     async def _create_payment_link(self, product: SaaSProduct) -> str:
         stripe = self.payment_processors.get("stripe")
@@ -696,24 +913,32 @@ class MonetizerAgent(BaseAgent):
             return await stripe.create_payment_link(
                 product.price_monthly,
                 product.currency,
-                {"product_name": product.name, "product_id": product.product_id}
+                {"product_name": product.name, "product_id": product.product_id},
             )
         return ""
 
-    async def _find_freelance_jobs(self, keywords: str, metadata: dict) -> dict:
-        """Find and analyze freelance jobs."""
-        kw_list = [k.strip() for k in keywords.split(",")]
+    async def _find_freelance_jobs(self, keywords: str, metadata: dict) -> dict[str, Any]:
+        """Find and analyze freelance jobs from a configured connector."""
+        kw_list = [k.strip() for k in keywords.split(",") if k.strip()]
+        if not self.freelance_scraper.is_configured:
+            return {
+                "configured": False,
+                "jobs_found": 0,
+                "jobs": [],
+                "message": "FreelanceScraper is not configured; provide a feed_url or connector.",
+            }
+
         jobs = await self.freelance_scraper.search_jobs(
             kw_list,
             max_results=metadata.get("max_results", 20),
             min_budget=metadata.get("min_budget", 100),
         )
 
-        # Store jobs
         for job in jobs:
             self.active_jobs[job.job_id] = job
 
         return {
+            "configured": True,
             "jobs_found": len(jobs),
             "jobs": [
                 {
@@ -728,7 +953,7 @@ class MonetizerAgent(BaseAgent):
             ],
         }
 
-    async def _create_custom_agent(self, spec_description: str, metadata: dict) -> dict:
+    async def _create_custom_agent(self, spec_description: str, metadata: dict) -> dict[str, Any]:
         """Create a custom AI agent from specification."""
         spec = CustomAgentSpec(
             spec_id=str(uuid.uuid4()),
@@ -743,7 +968,6 @@ class MonetizerAgent(BaseAgent):
             delivery_format=metadata.get("format", "docker"),
         )
 
-        # Generate agent
         result = await self.agent_factory.create_agent(spec)
 
         return {
@@ -754,7 +978,7 @@ class MonetizerAgent(BaseAgent):
             "zip_package": result.get("zip_package"),
         }
 
-    async def _generate_affiliate_content(self, topic: str, metadata: dict) -> dict:
+    async def _generate_affiliate_content(self, topic: str, metadata: dict) -> dict[str, Any]:
         """Generate affiliate marketing content."""
         platforms = metadata.get("platforms", ["blog", "twitter", "linkedin"])
 
@@ -765,10 +989,16 @@ class MonetizerAgent(BaseAgent):
             affiliate_links=metadata.get("affiliate_links", []),
         )
 
-        # Generate content using LLM
-        if self.orchestrator and hasattr(self.orchestrator, 'llm'):
-            prompt = f"Write a {content.content_type} about {topic} with affiliate marketing focus. Include natural product recommendations."
+        if self.orchestrator and hasattr(self.orchestrator, "llm"):
+            prompt = (
+                f"Write a {content.content_type} about {topic} with affiliate marketing focus. "
+                "Include natural product recommendations."
+            )
             content.content = await self.orchestrator.llm.generate(prompt)
+        elif self.llm_client:
+            content.content = await self._call_llm([
+                {"role": "user", "content": f"Write a {content.content_type} about {topic}."}
+            ])
 
         return {
             "content_id": content.content_id,
@@ -779,9 +1009,16 @@ class MonetizerAgent(BaseAgent):
 
     async def _general_monetization_advice(self, query: str) -> str:
         """Provide monetization strategy advice."""
-        return f"Based on your query '{query}', here are monetization strategies:\n1. SaaS subscription model\n2. Freelance services\n3. Affiliate marketing\n4. Custom AI agent marketplace\n5. Content monetization"
+        return (
+            f"Based on your query '{query}', here are monetization strategies:\n"
+            "1. SaaS subscription model\n"
+            "2. Freelance services\n"
+            "3. Affiliate marketing\n"
+            "4. Custom AI agent marketplace\n"
+            "5. Content monetization"
+        )
 
-    def get_stats(self) -> dict:
+    def get_stats(self) -> dict[str, Any]:
         return {
             **super().get_stats(),
             "active_jobs": len(self.active_jobs),
@@ -796,15 +1033,18 @@ class MonetizerAgent(BaseAgent):
 
 def create_monetizer_agent(
     config: AgentConfig | None = None,
-    **dependencies,
+    **dependencies: Any,
 ) -> MonetizerAgent:
+    """Create a MonetizerAgent with default configuration when omitted."""
     if config is None:
         config = AgentConfig(
             name="monetizer",
+            role="monetizer",
+            description="Autonomous SaaS builder, freelance executor, and AI agent factory",
             model="llama3.3:latest",
             temperature=0.7,
         )
-    return MonetizerAgent(config, **dependencies)
+    return MonetizerAgent(config=config, **dependencies)
 
 
 __all__ = [

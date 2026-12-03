@@ -21,6 +21,66 @@ class ToolValidationError(ValueError):
     pass
 
 
+class _AwaitableList(list):
+    """List subclass that supports both synchronous iteration and ``await``."""
+
+    def __await__(self):
+        async def _resolve() -> "_AwaitableList":
+            return self
+
+        return _resolve().__await__()
+
+
+def _normalize_parameter(param: Any) -> "ToolParameter":
+    """Convert a ToolParameter-like object or dict into this module's ToolParameter."""
+    if isinstance(param, ToolParameter):
+        return param
+    if isinstance(param, dict):
+        return ToolParameter(
+            name=param.get("name", ""),
+            type=param.get("type", "string"),
+            description=param.get("description", ""),
+            required=bool(param.get("required", False)),
+            default=param.get("default"),
+            enum=param.get("enum"),
+        )
+    return ToolParameter(
+        name=getattr(param, "name", ""),
+        type=getattr(param, "type", "string"),
+        description=getattr(param, "description", ""),
+        required=bool(getattr(param, "required", False)),
+        default=getattr(param, "default", None),
+        enum=getattr(param, "enum", None),
+    )
+
+
+def _schema_to_parameters(schema: dict[str, Any] | list[Any] | None) -> list["ToolParameter"]:
+    """Convert a JSON Schema dict or parameter list into ToolParameter instances."""
+    if not schema:
+        return []
+    if isinstance(schema, list):
+        return [_normalize_parameter(p) for p in schema]
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            required_names = set(schema.get("required") or [])
+            params: list[ToolParameter] = []
+            for name, spec in properties.items():
+                spec_dict = spec if isinstance(spec, dict) else {}
+                params.append(
+                    ToolParameter(
+                        name=name,
+                        type=str(spec_dict.get("type", "string")),
+                        description=str(spec_dict.get("description", "")),
+                        required=name in required_names,
+                        default=spec_dict.get("default"),
+                        enum=spec_dict.get("enum"),
+                    )
+                )
+            return params
+    return []
+
+
 def validate_parameter(value: Any, param: "ToolParameter") -> tuple[bool, str | None]:
     """Validate a single parameter value against its schema."""
     if value is None:
@@ -143,6 +203,45 @@ class ToolMetadata:
 
 
 @dataclass
+class Tool:
+    """High-level tool wrapper supporting schema-based registration."""
+    name: str
+    description: str = ""
+    parameters: dict[str, Any] | list[ToolParameter] = field(default_factory=dict)
+    function: Callable[..., Any] | None = None
+    category: str = "general"
+    returns: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
+    sandboxed: bool = False
+    requires_approval: bool = False
+    tags: list[str] = field(default_factory=list)
+    version: str = "1.0.0"
+
+    def to_metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name=self.name,
+            description=self.description,
+            category=self.category,
+            parameters=_schema_to_parameters(self.parameters),
+            returns=self.returns,
+            sandboxed=self.sandboxed,
+            requires_approval=self.requires_approval,
+            tags=list(self.tags),
+            version=self.version,
+        )
+
+
+@dataclass
+class ToolResult:
+    """Structured result returned by tool execution."""
+    success: bool
+    result: Any = None
+    error: str | None = None
+    execution_time: float = 0.0
+    tool_name: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class RegisteredTool:
     """Internal record of a registered tool handler and metadata."""
     name: str
@@ -153,20 +252,96 @@ class RegisteredTool:
     total_time: float = 0.0
 
 
+def _normalize_metadata(metadata: Any, fallback_name: str) -> ToolMetadata:
+    """Ensure metadata and its parameters belong to this module's dataclasses."""
+    if isinstance(metadata, ToolMetadata):
+        metadata.parameters = [_normalize_parameter(p) for p in metadata.parameters]
+        return metadata
+    return ToolMetadata(
+        name=getattr(metadata, "name", fallback_name),
+        description=getattr(metadata, "description", ""),
+        category=getattr(metadata, "category", "general"),
+        parameters=[_normalize_parameter(p) for p in getattr(metadata, "parameters", [])],
+        returns=getattr(metadata, "returns", {"type": "object"}),
+        sandboxed=bool(getattr(metadata, "sandboxed", False)),
+        requires_approval=bool(getattr(metadata, "requires_approval", False)),
+        tags=list(getattr(metadata, "tags", [])),
+        version=getattr(metadata, "version", "1.0.0"),
+    )
+
+
+def _invoke_tool_callable(
+    func: Callable[..., Any],
+    payload: dict[str, Any],
+    requestor: str | None = None,
+) -> Any:
+    """Invoke a tool function supporting both ``func(params)`` and ``func(**params)`` signatures."""
+    sig = inspect.signature(func)
+    params = sig.parameters
+    extra_kwargs: dict[str, Any] = {}
+    if "requestor" in params:
+        extra_kwargs["requestor"] = requestor
+
+    non_requestor = [p for name, p in params.items() if name != "requestor"]
+    if not non_requestor:
+        return func(**extra_kwargs)
+
+    first = non_requestor[0]
+    if len(non_requestor) == 1 and first.name in ("params", "payload", "parameters"):
+        return func(payload, **extra_kwargs)
+
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in non_requestor):
+        return func(**payload, **extra_kwargs)
+
+    accepted = {p.name for p in non_requestor}
+    matched_kwargs = {k: v for k, v in payload.items() if k in accepted}
+    if matched_kwargs or not payload:
+        return func(**matched_kwargs, **extra_kwargs)
+
+    return func(payload, **extra_kwargs)
+
+
 class ToolRegistry:
     """Registry for registering, discovering, and executing tools."""
 
-    def __init__(self):
+    def __init__(self, register_builtin: bool = True):
         self._tools: dict[str, RegisteredTool] = {}
+        if register_builtin:
+            self._register_builtins()
+
+    def _register_builtins(self) -> None:
+        """Register built-in tools if available."""
+        try:
+            from .builtin import register_all_builtin_tools
+
+            register_all_builtin_tools(self)
+        except Exception as e:
+            logger.warning(f"Failed registering some built-in tools: {e}")
 
     def register(
         self,
-        name: str,
-        func: Callable[..., Any],
+        name_or_tool: str | Tool,
+        func: Callable[..., Any] | None = None,
         metadata: ToolMetadata | None = None,
     ) -> None:
-        meta = metadata or ToolMetadata(name=name, description=getattr(func, "__doc__", "") or "")
-        self._tools[name] = RegisteredTool(name=name, func=func, metadata=meta)
+        """Register a tool by ``(name, func, metadata)`` or by ``Tool`` instance."""
+        if isinstance(name_or_tool, Tool):
+            if name_or_tool.function is None:
+                raise ValueError(f"Tool '{name_or_tool.name}' must define a callable function")
+            name = name_or_tool.name
+            callable_func = name_or_tool.function
+            meta = name_or_tool.to_metadata()
+        else:
+            if func is None:
+                raise ValueError(f"Tool '{name_or_tool}' requires a callable function")
+            name = name_or_tool
+            callable_func = func
+            if metadata is not None:
+                meta = _normalize_metadata(metadata, name)
+            else:
+                meta = ToolMetadata(name=name, description=getattr(func, "__doc__", "") or "")
+
+        self._tools[name] = RegisteredTool(name=name, func=callable_func, metadata=meta)
         logger.debug(f"Registered tool: {name} ({meta.category})")
 
     def unregister(self, name: str) -> bool:
@@ -178,8 +353,9 @@ class ToolRegistry:
     def get_tool(self, name: str) -> RegisteredTool | None:
         return self._tools.get(name)
 
-    async def list_tools(self, category: str | None = None) -> list[dict[str, Any]]:
-        tools = []
+    def list_tools(self, category: str | None = None) -> _AwaitableList:
+        """List registered tools (usable both synchronously and with ``await``)."""
+        tools = _AwaitableList()
         for entry in self._tools.values():
             if category and entry.metadata.category != category:
                 continue
@@ -197,51 +373,112 @@ class ToolRegistry:
             if not category or entry.metadata.category == category
         ]
 
+    def get_categories(self) -> list[str]:
+        """Return sorted unique categories for all registered tools."""
+        return sorted({entry.metadata.category for entry in self._tools.values()})
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return aggregate execution statistics across registered tools."""
+        total_calls = sum(entry.call_count for entry in self._tools.values())
+        failed_calls = sum(entry.error_count for entry in self._tools.values())
+        return {
+            "tools_registered": len(self._tools),
+            "total_calls": total_calls,
+            "successful_calls": max(0, total_calls - failed_calls),
+            "failed_calls": failed_calls,
+            "categories": self.get_categories(),
+            "tools": {
+                name: {
+                    "call_count": entry.call_count,
+                    "error_count": entry.error_count,
+                    "total_time": entry.total_time,
+                }
+                for name, entry in self._tools.items()
+            },
+        }
+
+    async def execute_result(
+        self,
+        name: str,
+        params: dict[str, Any] | None = None,
+        requestor: str | None = None,
+        validate: bool = True,
+    ) -> ToolResult:
+        """Execute a tool and always return a structured ``ToolResult``."""
+        return await self.execute(
+            name=name,
+            params=params,
+            requestor=requestor,
+            validate=validate,
+            return_result=True,
+        )
+
     async def execute(
         self,
         name: str,
         params: dict[str, Any] | None = None,
         requestor: str | None = None,
         validate: bool = True,
+        return_result: bool = False,
     ) -> Any:
         entry = self._tools.get(name)
         if not entry:
-            raise KeyError(f"Tool '{name}' is not registered")
+            msg = f"Tool '{name}' is not registered (not found)"
+            if return_result:
+                return ToolResult(success=False, error=msg, tool_name=name)
+            raise KeyError(msg)
 
         payload = dict(params or {})
-        if validate:
-            validated_payload, errors = validate_tool_params(payload, entry.metadata)
-            if errors:
-                raise ToolValidationError(
-                    f"Tool '{name}' parameter validation failed: {'; '.join(errors)}"
-                )
-            payload = validated_payload
-        else:
-            for param in entry.metadata.parameters:
-                if isinstance(param, ToolParameter):
-                    if param.name not in payload:
+        try:
+            if validate:
+                validated_payload, errors = validate_tool_params(payload, entry.metadata)
+                if errors:
+                    raise ToolValidationError(
+                        f"Tool '{name}' parameter validation failed: {'; '.join(errors)}"
+                    )
+                payload = validated_payload
+            else:
+                for param in entry.metadata.parameters:
+                    if isinstance(param, ToolParameter) and param.name not in payload:
                         if param.default is not None:
                             payload[param.name] = param.default
                         elif param.required:
-                            raise ValueError(f"Tool '{name}' missing required parameter '{param.name}'")
+                            raise ValueError(
+                                f"Tool '{name}' missing required parameter '{param.name}'"
+                            )
+        except Exception as exc:
+            if return_result:
+                return ToolResult(success=False, error=str(exc), tool_name=name)
+            raise
 
         start = time.time()
         entry.call_count += 1
         try:
-            sig = inspect.signature(entry.func)
-            if "requestor" in sig.parameters:
-                result = entry.func(payload, requestor=requestor)
-            else:
-                result = entry.func(payload)
-
+            result = _invoke_tool_callable(entry.func, payload, requestor=requestor)
             if inspect.isawaitable(result):
                 result = await result
 
-            entry.total_time += time.time() - start
+            elapsed = time.time() - start
+            entry.total_time += elapsed
+            if return_result:
+                return ToolResult(
+                    success=True,
+                    result=result,
+                    execution_time=elapsed,
+                    tool_name=name,
+                )
             return result
-        except Exception:
+        except Exception as exc:
+            elapsed = time.time() - start
             entry.error_count += 1
-            entry.total_time += time.time() - start
+            entry.total_time += elapsed
+            if return_result:
+                return ToolResult(
+                    success=False,
+                    error=str(exc),
+                    execution_time=elapsed,
+                    tool_name=name,
+                )
             raise
 
 
@@ -252,17 +489,13 @@ def get_tool_registry(register_builtin: bool = True) -> ToolRegistry:
     """Get or initialize the global ToolRegistry singleton."""
     global _global_registry
     if _global_registry is None:
-        _global_registry = ToolRegistry()
-        if register_builtin:
-            try:
-                from tools.builtin import register_all_builtin_tools
-                register_all_builtin_tools(_global_registry)
-            except Exception as e:
-                logger.warning(f"Failed registering some built-in tools: {e}")
+        _global_registry = ToolRegistry(register_builtin=register_builtin)
     return _global_registry
 
 
 __all__ = [
+    "Tool",
+    "ToolResult",
     "ToolParameter",
     "ToolMetadata",
     "RegisteredTool",

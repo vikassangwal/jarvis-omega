@@ -1,0 +1,89 @@
+version: '3.8'
+
+# Lightweight CPU-Only Docker Compose for JARVIS OMEGA
+# Tuned for 8 GB RAM hosts: SQLite local persistence (no Neo4j/ChromaDB/Redis containers),
+# CPU-only Ollama (~4G limit) + API (~2G limit), internal network isolation.
+
+services:
+  jarvis-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: jarvis-api-lightweight
+    restart: unless-stopped
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      - OLLAMA_HOST=http://ollama:11434
+      - DATABASE_URL=sqlite+aiosqlite:////home/jarvis/.jarvis-omega/jarvis.db
+      - MEMORY_BACKEND=sqlite
+      - ENABLE_NEO4J=false
+      - ENABLE_CHROMADB=false
+      - ENABLE_REDIS=false
+      - DEVICE=cpu
+      - STT_MODEL=base
+      - TTS_MODEL=edge
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - jarvis-data:/home/jarvis/.jarvis-omega
+      - jarvis-logs:/home/jarvis/.jarvis-omega/logs
+    depends_on:
+      ollama:
+        condition: service_healthy
+    networks:
+      - jarvis-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '1'
+          memory: 512M
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: jarvis-ollama-lightweight
+    restart: unless-stopped
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_MODELS=/models
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+    expose:
+      - "11434"
+    volumes:
+      - ollama-models:/models
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - jarvis-network
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 4G
+        reservations:
+          cpus: '2'
+          memory: 2G
+
+volumes:
+  jarvis-data:
+    driver: local
+  jarvis-logs:
+    driver: local
+  ollama-models:
+    driver: local
+  ollama-data:
+    driver: local
+
+networks:
+  jarvis-network:
+    driver: bridge

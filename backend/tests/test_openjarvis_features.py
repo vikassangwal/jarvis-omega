@@ -99,19 +99,27 @@ class TestOpenJarvisFeatures(unittest.TestCase):
         import main
 
         with TestClient(main.app) as client:
-            r_sched = client.get("/api/v1/schedules")
+            api_key = main.get_settings().api_key
+            tok_resp = client.post(
+                "/api/v1/auth/token",
+                json={"user_id": "tester", "role": "admin", "api_key": api_key},
+            )
+            self.assertEqual(tok_resp.status_code, 200)
+            headers = {"Authorization": f"Bearer {tok_resp.json()['access_token']}"}
+
+            r_sched = client.get("/api/v1/schedules", headers=headers)
             self.assertEqual(r_sched.status_code, 200)
             self.assertGreaterEqual(len(r_sched.json()["schedules"]), 3)
 
-            r_run = client.post("/api/v1/schedules/monitor_operative/run")
+            r_run = client.post("/api/v1/schedules/monitor_operative/run", headers=headers)
             self.assertEqual(r_run.status_code, 200)
             self.assertIn("CPU", r_run.json()["schedule"]["last_output"])
 
-            r_skills = client.get("/api/v1/skills")
+            r_skills = client.get("/api/v1/skills", headers=headers)
             self.assertEqual(r_skills.status_code, 200)
             self.assertGreaterEqual(len(r_skills.json()["skills"]), 4)
 
-            r_eff = client.get("/api/v1/efficiency")
+            r_eff = client.get("/api/v1/efficiency", headers=headers)
             self.assertEqual(r_eff.status_code, 200)
             self.assertIn("summary", r_eff.json())
 

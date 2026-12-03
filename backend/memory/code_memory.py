@@ -1,13 +1,16 @@
 """
 JARVIS OMEGA - Code Memory (CODE_MEMORY Tier)
-Semantic code search using CodeBERT/GraphCodeBERT embeddings + ChromaDB
+Semantic code search using CodeBERT/GraphCodeBERT embeddings + ChromaDB,
+with strict user_id isolation, local fallback, TTL, export, and user deletion.
 """
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
-import os
-import uuid
+import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -28,12 +31,20 @@ except ImportError:
     SentenceTransformer = None  # type: ignore[assignment]
     HAS_SENTENCE_TRANSFORMERS = False
 
-from .memory_manager import MemoryTier, MemoryEntry as MemoryItem
+from .memory_manager import (
+    MemoryEntry as MemoryItem,
+    MemoryTier,
+    compute_content_hash,
+    normalize_user_id,
+)
+
+logger = logging.getLogger("jarvis.memory.code")
 
 
 @dataclass
 class CodeEmbedding:
-    """Code embedding with metadata"""
+    """Code embedding with metadata and user_id scoping."""
+
     id: str
     content: str
     embedding: list[float]
@@ -51,9 +62,25 @@ class CodeEmbedding:
     repo: str = ""
     commit: str = ""
     created_at: datetime = field(default_factory=datetime.now)
+    user_id: str = "default"
+    provenance: str = "code_analysis"
+    created_by_agent: Optional[str] = None
+    expires_at: Optional[float] = None
+    content_hash: str = ""
 
-    def to_chroma_metadata(self) -> dict:
-        """Convert to ChromaDB metadata"""
+    def __post_init__(self) -> None:
+        self.user_id = normalize_user_id(self.user_id)
+        if not self.content_hash:
+            self.content_hash = compute_content_hash(self.content)
+
+    def is_expired(self, now: float | None = None) -> bool:
+        if self.expires_at is None:
+            return False
+        current = time.time() if now is None else now
+        return current >= float(self.expires_at)
+
+    def to_chroma_metadata(self) -> dict[str, Any]:
+        """Convert to ChromaDB metadata."""
         return {
             "file_path": self.file_path,
             "language": self.language,
@@ -69,12 +96,35 @@ class CodeEmbedding:
             "repo": self.repo,
             "commit": self.commit,
             "created_at": self.created_at.isoformat(),
+            "user_id": self.user_id,
+            "provenance": self.provenance,
+            "created_by_agent": self.created_by_agent or "",
+            "expires_at": self.expires_at if self.expires_at is not None else -1.0,
+            "content_hash": self.content_hash,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "content": self.content,
+            "embedding": self.embedding,
+            **self.to_chroma_metadata(),
+            "dependencies": list(self.dependencies),
+            "tags": list(self.tags),
+            "expires_at": self.expires_at,
+            "created_by_agent": self.created_by_agent,
         }
 
     @classmethod
     def from_chroma(cls, doc: dict, embedding: list[float]) -> "CodeEmbedding":
-        """Create from ChromaDB document"""
+        """Create from ChromaDB document."""
         meta = doc.get("metadata", {})
+        raw_exp = meta.get("expires_at")
+        expires_at = None if (raw_exp is None or raw_exp == -1.0) else float(raw_exp)
+        raw_deps = meta.get("dependencies", "[]")
+        raw_tags = meta.get("tags", "[]")
+        deps = json.loads(raw_deps) if isinstance(raw_deps, str) else list(raw_deps or [])
+        tags = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags or [])
         return cls(
             id=doc["id"],
             content=doc["document"],
@@ -85,31 +135,35 @@ class CodeEmbedding:
             name=meta.get("name", ""),
             signature=meta.get("signature") or None,
             docstring=meta.get("docstring") or None,
-            start_line=meta.get("start_line", 0),
-            end_line=meta.get("end_line", 0),
+            start_line=int(meta.get("start_line", 0)),
+            end_line=int(meta.get("end_line", 0)),
             complexity=meta.get("complexity"),
-            dependencies=json.loads(meta.get("dependencies", "[]")),
-            tags=json.loads(meta.get("tags", "[]")),
+            dependencies=deps,
+            tags=tags,
             repo=meta.get("repo", ""),
             commit=meta.get("commit", ""),
             created_at=datetime.fromisoformat(meta.get("created_at", datetime.now().isoformat())),
+            user_id=normalize_user_id(meta.get("user_id", "default")),
+            provenance=meta.get("provenance", "code_analysis"),
+            created_by_agent=meta.get("created_by_agent") or None,
+            expires_at=expires_at,
+            content_hash=meta.get("content_hash", ""),
         )
 
 
 class CodeMemory:
     """
-    Semantic code memory using vector embeddings.
-    Supports CodeBERT, GraphCodeBERT, UniXcoder models for code understanding.
+    Semantic code memory using vector embeddings + ChromaDB (with local fallback).
+    Enforces strict user_id isolation across all operations.
     """
 
-    # Model configurations
     MODELS = {
         "codebert": "microsoft/codebert-base",
         "graphcodebert": "microsoft/graphcodebert-base",
         "unixcoder": "microsoft/unixcoder-base",
         "codebert-python": "microsoft/codebert-base-python",
-        "minilm": "sentence-transformers/all-MiniLM-L6-v2",  # Fast, general
-        "minilm-code": "sentence-transformers/all-MiniLM-L6-v2",  # Can fine-tune
+        "minilm": "sentence-transformers/all-MiniLM-L6-v2",
+        "minilm-code": "sentence-transformers/all-MiniLM-L6-v2",
     }
 
     def __init__(
@@ -124,57 +178,81 @@ class CodeMemory:
         self.persist_dir = Path(persist_dir)
         self.embedding_dim = embedding_dim
 
-        self._model: Optional[SentenceTransformer] = None
-        self._client: Optional[chromadb.Client] = None
+        self._model: Optional[Any] = None
+        self._client: Optional[Any] = None
         self._collection = None
+        self._fallback_store: dict[str, dict[str, Any]] = {}
+        self._fallback_path = self.persist_dir / f"{self.collection_name}_fallback.json"
+        self._initialized = False
 
     async def initialize(self):
-        """Initialize model and ChromaDB"""
-        # Load embedding model
-        model_path = self.MODELS.get(self.model_name, self.model_name)
-        self._model = SentenceTransformer(model_path)
-
-        # Initialize ChromaDB
+        """Initialize model and ChromaDB (or fallback store when unavailable)."""
         self.persist_dir.mkdir(parents=True, exist_ok=True)
-        self._client = chromadb.PersistentClient(
-            path=str(self.persist_dir),
-            settings=Settings(anonymized_telemetry=False),
-        )
 
-        # Get or create collection
-        self._collection = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        if self._fallback_path.exists():
+            try:
+                self._fallback_store = json.loads(self._fallback_path.read_text(encoding="utf-8"))
+            except Exception:
+                self._fallback_store = {}
 
-    def _get_model(self) -> SentenceTransformer:
-        if self._model is None:
-            raise RuntimeError("CodeMemory not initialized. Call initialize() first.")
-        return self._model
+        if HAS_SENTENCE_TRANSFORMERS:
+            try:
+                model_path = self.MODELS.get(self.model_name, self.model_name)
+                self._model = SentenceTransformer(model_path)
+            except Exception as e:
+                logger.warning(f"CodeMemory embedding model init failed: {e}")
 
-    def _get_collection(self):
-        if self._collection is None:
-            raise RuntimeError("CodeMemory not initialized. Call initialize() first.")
-        return self._collection
+        if HAS_CHROMADB:
+            try:
+                self._client = chromadb.PersistentClient(
+                    path=str(self.persist_dir),
+                    settings=Settings(anonymized_telemetry=False),
+                )
+                self._collection = self._client.get_or_create_collection(
+                    name=self.collection_name,
+                    metadata={"hnsw:space": "cosine"},
+                )
+            except Exception as e:
+                logger.warning(f"CodeMemory ChromaDB init failed: {e}")
 
-    def _generate_id(self, file_path: str, name: str, element_type: str) -> str:
-        """Generate deterministic ID for code element"""
-        content = f"{file_path}:{name}:{element_type}"
+        self._initialized = True
+
+    def _save_fallback(self) -> None:
+        try:
+            self.persist_dir.mkdir(parents=True, exist_ok=True)
+            self._fallback_path.write_text(
+                json.dumps(self._fallback_store, default=str),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning(f"Failed to save CodeMemory fallback: {e}")
+
+    def _generate_id(
+        self,
+        file_path: str,
+        name: str,
+        element_type: str,
+        user_id: str = "default",
+    ) -> str:
+        """Generate deterministic user-scoped ID for code element."""
+        uid = normalize_user_id(user_id)
+        content = f"{uid}:{file_path}:{name}:{element_type}"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     async def embed_code(self, code: str) -> list[float]:
-        """Generate embedding for code snippet"""
-        model = self._get_model()
-        # Run in thread pool since sentence-transformers is synchronous
-        loop = asyncio.get_event_loop()
-        embedding = await loop.run_in_executor(None, model.encode, code)
+        """Generate embedding for code snippet."""
+        if self._model is None:
+            return []
+        loop = asyncio.get_running_loop()
+        embedding = await loop.run_in_executor(None, self._model.encode, code)
         return embedding.tolist()
 
     async def embed_batch(self, codes: list[str]) -> list[list[float]]:
-        """Generate embeddings for multiple code snippets"""
-        model = self._get_model()
-        loop = asyncio.get_event_loop()
-        embeddings = await loop.run_in_executor(None, model.encode, codes)
+        """Generate embeddings for multiple code snippets."""
+        if self._model is None:
+            return [[] for _ in codes]
+        loop = asyncio.get_running_loop()
+        embeddings = await loop.run_in_executor(None, self._model.encode, codes)
         return [e.tolist() for e in embeddings]
 
     async def add_code_element(
@@ -193,19 +271,20 @@ class CodeMemory:
         tags: Optional[list[str]] = None,
         repo: str = "",
         commit: str = "",
+        user_id: str = "default",
+        provenance: str = "code_analysis",
+        created_by_agent: Optional[str] = None,
+        expires_at: Optional[float] = None,
     ) -> str:
-        """Add a code element to memory"""
-        element_id = self._generate_id(file_path, name, element_type)
-
-        # Create searchable content
+        """Add a code element to memory scoped to user_id."""
+        uid = normalize_user_id(user_id)
+        element_id = self._generate_id(file_path, name, element_type, user_id=uid)
         searchable_content = self._create_searchable_content(
             content, name, signature, docstring, element_type
         )
-
-        # Generate embedding
         embedding = await self.embed_code(searchable_content)
+        c_hash = compute_content_hash(searchable_content)
 
-        # Create metadata
         metadata = {
             "file_path": file_path,
             "language": language,
@@ -221,19 +300,32 @@ class CodeMemory:
             "repo": repo,
             "commit": commit,
             "created_at": datetime.now().isoformat(),
+            "user_id": uid,
+            "provenance": provenance,
+            "created_by_agent": created_by_agent or "",
+            "expires_at": expires_at if expires_at is not None else -1.0,
+            "content_hash": c_hash,
         }
 
-        # Add to ChromaDB
-        collection = self._get_collection()
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.upsert,
-            ids=[element_id],
-            documents=[searchable_content],
-            embeddings=[embedding],
-            metadatas=[metadata],
-        )
+        if self._collection is not None and embedding:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None,
+                lambda: self._collection.upsert(
+                    ids=[element_id],
+                    documents=[searchable_content],
+                    embeddings=[embedding],
+                    metadatas=[metadata],
+                ),
+            )
 
+        self._fallback_store[element_id] = {
+            "id": element_id,
+            "document": searchable_content,
+            "embedding": embedding,
+            "metadata": metadata,
+        }
+        self._save_fallback()
         return element_id
 
     def _create_searchable_content(
@@ -244,11 +336,7 @@ class CodeMemory:
         docstring: Optional[str],
         element_type: str,
     ) -> str:
-        """Create searchable text from code element"""
-        parts = [
-            f"Type: {element_type}",
-            f"Name: {name}",
-        ]
+        parts = [f"Type: {element_type}", f"Name: {name}"]
         if signature:
             parts.append(f"Signature: {signature}")
         if docstring:
@@ -264,234 +352,256 @@ class CodeMemory:
         element_type: Optional[str] = None,
         repo: Optional[str] = None,
         min_score: float = 0.0,
+        user_id: str = "default",
     ) -> list[CodeEmbedding]:
-        """Search for similar code elements"""
-        # Generate query embedding
+        """Search for similar code elements strictly within user_id."""
+        uid = normalize_user_id(user_id)
         query_embedding = await self.embed_code(query)
 
-        # Build where filter
-        where = {}
-        if language:
-            where["language"] = language
-        if element_type:
-            where["element_type"] = element_type
-        if repo:
-            where["repo"] = repo
+        if self._collection is not None and query_embedding:
+            filters: list[dict[str, Any]] = [{"user_id": uid}]
+            if language:
+                filters.append({"language": language})
+            if element_type:
+                filters.append({"element_type": element_type})
+            if repo:
+                filters.append({"repo": repo})
+            where: dict[str, Any] = filters[0] if len(filters) == 1 else {"$and": filters}
 
-        # Search
-        collection = self._get_collection()
-        results = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.query,
-            query_embeddings=[query_embedding],
-            n_results=n_results,
-            where=where if where else None,
-            include=["documents", "embeddings", "metadatas"],
-        )
+            loop = asyncio.get_running_loop()
+            results = await loop.run_in_executor(
+                None,
+                lambda: self._collection.query(
+                    query_embeddings=[query_embedding],
+                    n_results=n_results,
+                    where=where,
+                    include=["documents", "embeddings", "metadatas", "distances"],
+                ),
+            )
+            embeddings: list[CodeEmbedding] = []
+            if results["ids"] and results["ids"][0]:
+                for i, doc_id in enumerate(results["ids"][0]):
+                    distance = results["distances"][0][i] if results.get("distances") else 0
+                    score = 1.0 - distance
+                    if score >= min_score:
+                        item = CodeEmbedding.from_chroma(
+                            {
+                                "id": doc_id,
+                                "document": results["documents"][0][i],
+                                "metadata": results["metadatas"][0][i],
+                            },
+                            results["embeddings"][0][i] if results.get("embeddings") else [],
+                        )
+                        if item.user_id == uid and not item.is_expired():
+                            embeddings.append(item)
+            return embeddings
 
-        # Convert to CodeEmbedding objects
-        embeddings = []
-        if results["ids"] and results["ids"][0]:
-            for i, doc_id in enumerate(results["ids"][0]):
-                distance = results["distances"][0][i] if results["distances"] else 0
-                score = 1.0 - distance  # Convert cosine distance to similarity
+        # Fallback keyword search
+        query_lower = query.lower().strip()
+        tokens = [t for t in query_lower.split() if t]
+        scored: list[tuple[float, CodeEmbedding]] = []
+        for doc in self._fallback_store.values():
+            item = CodeEmbedding.from_chroma(doc, doc.get("embedding", []))
+            if item.user_id != uid or item.is_expired():
+                continue
+            if language and item.language != language:
+                continue
+            if element_type and item.element_type != element_type:
+                continue
+            if repo and item.repo != repo:
+                continue
+            haystack = item.content.lower()
+            if not query_lower:
+                score = 1.0
+            elif query_lower in haystack:
+                score = 1.0
+            elif tokens:
+                hits = sum(1 for t in tokens if t in haystack)
+                score = hits / len(tokens) if hits else 0.0
+            else:
+                score = 0.0
+            if score > 0 and score >= min_score:
+                scored.append((score, item))
 
-                if score >= min_score:
-                    embedding = CodeEmbedding.from_chroma(
-                        {
-                            "id": doc_id,
-                            "document": results["documents"][0][i],
-                            "metadata": results["metadatas"][0][i],
-                        },
-                        results["embeddings"][0][i] if results["embeddings"] else [],
-                    )
-                    embeddings.append(embedding)
-
-        return embeddings
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [x[1] for x in scored[:n_results]]
 
     async def search_by_name(
         self,
         name: str,
         n_results: int = 10,
+        user_id: str = "default",
         **kwargs,
     ) -> list[CodeEmbedding]:
-        """Search by function/class name"""
-        return await self.search(f"name:{name}", n_results=n_results, **kwargs)
+        return await self.search(f"name:{name}", n_results=n_results, user_id=user_id, **kwargs)
 
     async def search_by_signature(
         self,
         signature: str,
         n_results: int = 10,
+        user_id: str = "default",
         **kwargs,
     ) -> list[CodeEmbedding]:
-        """Search by function signature"""
-        return await self.search(f"signature:{signature}", n_results=n_results, **kwargs)
+        return await self.search(f"signature:{signature}", n_results=n_results, user_id=user_id, **kwargs)
 
     async def find_similar(
         self,
         element_id: str,
         n_results: int = 10,
+        user_id: str = "default",
         **kwargs,
     ) -> list[CodeEmbedding]:
-        """Find similar code elements to a given element"""
-        collection = self._get_collection()
-
-        # Get element embedding
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            ids=[element_id],
-            include=["embeddings"],
-        )
-
-        if not result["ids"]:
+        uid = normalize_user_id(user_id)
+        existing = await self.get_element(element_id, user_id=uid)
+        if not existing:
             return []
+        results = await self.search(existing.name, n_results=n_results + 1, user_id=uid, **kwargs)
+        return [r for r in results if r.id != element_id][:n_results]
 
-        embedding = result["embeddings"][0]
+    async def get_element(
+        self,
+        element_id: str,
+        user_id: str = "default",
+    ) -> Optional[CodeEmbedding]:
+        """Get a specific code element by ID strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
+        if element_id in self._fallback_store:
+            doc = self._fallback_store[element_id]
+            item = CodeEmbedding.from_chroma(doc, doc.get("embedding", []))
+            if item.user_id != uid or item.is_expired():
+                return None
+            return item
 
-        # Search for similar
-        results = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.query,
-            query_embeddings=[embedding],
-            n_results=n_results + 1,  # +1 to exclude self
-            include=["documents", "embeddings", "metadatas"],
-        )
-
-        # Convert and exclude self
-        embeddings = []
-        if results["ids"] and results["ids"][0]:
-            for i, doc_id in enumerate(results["ids"][0]):
-                if doc_id == element_id:
-                    continue
-                distance = results["distances"][0][i] if results["distances"] else 0
-                score = 1.0 - distance
-
-                embedding = CodeEmbedding.from_chroma(
-                    {
-                        "id": doc_id,
-                        "document": results["documents"][0][i],
-                        "metadata": results["metadatas"][0][i],
-                    },
-                    results["embeddings"][0][i] if results["embeddings"] else [],
-                )
-                embeddings.append(embedding)
-
-                if len(embeddings) >= n_results:
-                    break
-
-        return embeddings
-
-    async def get_element(self, element_id: str) -> Optional[CodeEmbedding]:
-        """Get a specific code element by ID"""
-        collection = self._get_collection()
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            ids=[element_id],
-            include=["documents", "embeddings", "metadatas"],
-        )
-
-        if result["ids"]:
-            return CodeEmbedding.from_chroma(
-                {
-                    "id": result["ids"][0],
-                    "document": result["documents"][0],
-                    "metadata": result["metadatas"][0],
-                },
-                result["embeddings"][0] if result["embeddings"] else [],
+        if self._collection is not None:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: self._collection.get(
+                    ids=[element_id],
+                    include=["documents", "embeddings", "metadatas"],
+                ),
             )
+            if result["ids"]:
+                item = CodeEmbedding.from_chroma(
+                    {
+                        "id": result["ids"][0],
+                        "document": result["documents"][0],
+                        "metadata": result["metadatas"][0],
+                    },
+                    result["embeddings"][0] if result.get("embeddings") else [],
+                )
+                if item.user_id == uid and not item.is_expired():
+                    return item
         return None
 
     async def update_element(
         self,
         element_id: str,
+        user_id: str = "default",
         **updates,
     ) -> bool:
-        """Update a code element"""
-        # Get existing
-        existing = await self.get_element(element_id)
+        """Update a code element strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        existing = await self.get_element(element_id, user_id=uid)
         if not existing:
             return False
 
-        # Apply updates
         for key, value in updates.items():
+            if key == "user_id":
+                continue
             if hasattr(existing, key):
                 setattr(existing, key, value)
 
-        # Re-embed if content changed
+        searchable = self._create_searchable_content(
+            existing.content,
+            existing.name,
+            existing.signature,
+            existing.docstring,
+            existing.element_type,
+        )
+        existing.content_hash = compute_content_hash(searchable)
         if "content" in updates or "name" in updates or "signature" in updates:
-            searchable = self._create_searchable_content(
-                existing.content,
-                existing.name,
-                existing.signature,
-                existing.docstring,
-                existing.element_type,
-            )
             embedding = await self.embed_code(searchable)
-        else:
-            embedding = existing.embedding
+            existing.embedding = embedding
 
-        # Update in ChromaDB
-        collection = self._get_collection()
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.update,
-            ids=[element_id],
-            documents=[searchable] if "content" in updates else None,
-            embeddings=[embedding],
-            metadatas=[existing.to_chroma_metadata()],
-        )
+        if self._collection is not None and existing.embedding:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None,
+                lambda: self._collection.update(
+                    ids=[element_id],
+                    documents=[searchable],
+                    embeddings=[existing.embedding],
+                    metadatas=[existing.to_chroma_metadata()],
+                ),
+            )
 
+        self._fallback_store[element_id] = {
+            "id": element_id,
+            "document": searchable,
+            "embedding": existing.embedding,
+            "metadata": existing.to_chroma_metadata(),
+        }
+        self._save_fallback()
         return True
 
-    async def delete_element(self, element_id: str) -> bool:
-        """Delete a code element"""
-        collection = self._get_collection()
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.delete,
-            ids=[element_id],
-        )
+    async def delete_element(self, element_id: str, user_id: str = "default") -> bool:
+        """Delete a code element strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        existing = await self.get_element(element_id, user_id=uid)
+        if not existing:
+            return False
+
+        if self._collection is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, lambda: self._collection.delete(ids=[element_id]))
+
+        self._fallback_store.pop(element_id, None)
+        self._save_fallback()
         return True
 
-    async def delete_by_file(self, file_path: str) -> int:
-        """Delete all elements from a file"""
-        collection = self._get_collection()
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            where={"file_path": file_path},
-            include=["ids"],
-        )
+    async def delete_by_file(self, file_path: str, user_id: str = "default") -> int:
+        uid = normalize_user_id(user_id)
+        matching = [
+            eid for eid, doc in self._fallback_store.items()
+            if doc.get("metadata", {}).get("file_path") == file_path
+            and normalize_user_id(doc.get("metadata", {}).get("user_id", "default")) == uid
+        ]
+        for eid in matching:
+            await self.delete_element(eid, user_id=uid)
+        return len(matching)
 
-        if result["ids"]:
-            await asyncio.get_event_loop().run_in_executor(
-                None,
-                collection.delete,
-                ids=result["ids"],
-            )
-            return len(result["ids"])
-        return 0
+    async def delete_by_repo(self, repo: str, user_id: str = "default") -> int:
+        uid = normalize_user_id(user_id)
+        matching = [
+            eid for eid, doc in self._fallback_store.items()
+            if doc.get("metadata", {}).get("repo") == repo
+            and normalize_user_id(doc.get("metadata", {}).get("user_id", "default")) == uid
+        ]
+        for eid in matching:
+            await self.delete_element(eid, user_id=uid)
+        return len(matching)
 
-    async def delete_by_repo(self, repo: str) -> int:
-        """Delete all elements from a repo"""
-        collection = self._get_collection()
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            where={"repo": repo},
-            include=["ids"],
-        )
-
-        if result["ids"]:
-            await asyncio.get_event_loop().run_in_executor(
-                None,
-                collection.delete,
-                ids=result["ids"],
-            )
-            return len(result["ids"])
-        return 0
+    async def delete_user_memories(self, user_id: str) -> int:
+        """Delete all code elements owned by user_id."""
+        uid = normalize_user_id(user_id)
+        matching = [
+            eid for eid, doc in self._fallback_store.items()
+            if normalize_user_id(doc.get("metadata", {}).get("user_id", "default")) == uid
+        ]
+        for eid in matching:
+            self._fallback_store.pop(eid, None)
+        if matching:
+            self._save_fallback()
+        if self._collection is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    None, lambda: self._collection.delete(where={"user_id": uid})
+                )
+            except Exception:
+                pass
+        return len(matching)
 
     async def list_elements(
         self,
@@ -499,70 +609,42 @@ class CodeMemory:
         element_type: Optional[str] = None,
         repo: Optional[str] = None,
         limit: int = 100,
+        user_id: str = "default",
     ) -> list[CodeEmbedding]:
-        """List code elements with filters"""
-        where = {}
-        if language:
-            where["language"] = language
-        if element_type:
-            where["element_type"] = element_type
-        if repo:
-            where["repo"] = repo
-
-        collection = self._get_collection()
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            where=where if where else None,
-            limit=limit,
-            include=["documents", "embeddings", "metadatas"],
-        )
-
-        embeddings = []
-        if result["ids"]:
-            for i, doc_id in enumerate(result["ids"]):
-                embedding = CodeEmbedding.from_chroma(
-                    {
-                        "id": doc_id,
-                        "document": result["documents"][i],
-                        "metadata": result["metadatas"][i],
-                    },
-                    result["embeddings"][i] if result["embeddings"] else [],
-                )
-                embeddings.append(embedding)
-
-        return embeddings
+        """List code elements strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
+        items: list[CodeEmbedding] = []
+        for doc in self._fallback_store.values():
+            item = CodeEmbedding.from_chroma(doc, doc.get("embedding", []))
+            if item.user_id != uid or item.is_expired():
+                continue
+            if language and item.language != language:
+                continue
+            if element_type and item.element_type != element_type:
+                continue
+            if repo and item.repo != repo:
+                continue
+            items.append(item)
+            if len(items) >= limit:
+                break
+        return items
 
     async def get_stats(self) -> dict:
-        """Get collection statistics"""
-        collection = self._get_collection()
-        count = await asyncio.get_event_loop().run_in_executor(None, collection.count)
+        languages: dict[str, int] = {}
+        types: dict[str, int] = {}
+        repos: dict[str, int] = {}
 
-        # Sample to get language/type distribution
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            collection.get,
-            limit=min(1000, count),
-            include=["metadatas"],
-        )
-
-        languages = {}
-        types = {}
-        repos = {}
-
-        if result["metadatas"]:
-            for meta in result["metadatas"]:
-                lang = meta.get("language", "unknown")
-                languages[lang] = languages.get(lang, 0) + 1
-
-                elem_type = meta.get("element_type", "unknown")
-                types[elem_type] = types.get(elem_type, 0) + 1
-
-                repo = meta.get("repo", "unknown")
-                repos[repo] = repos.get(repo, 0) + 1
+        for doc in self._fallback_store.values():
+            meta = doc.get("metadata", {})
+            lang = meta.get("language", "unknown")
+            languages[lang] = languages.get(lang, 0) + 1
+            etype = meta.get("element_type", "unknown")
+            types[etype] = types.get(etype, 0) + 1
+            r = meta.get("repo", "unknown")
+            repos[r] = repos.get(r, 0) + 1
 
         return {
-            "total_elements": count,
+            "total_elements": len(self._fallback_store),
             "languages": languages,
             "element_types": types,
             "repos": repos,
@@ -571,13 +653,9 @@ class CodeMemory:
         }
 
     async def close(self):
-        """Close connections"""
-        if self._client:
-            # ChromaDB persistent client doesn't need explicit close
-            pass
+        self._save_fallback()
 
 
-# Global code memory instance
 _code_memory: Optional[CodeMemory] = None
 
 
@@ -586,7 +664,6 @@ async def get_code_memory(
     model_name: str = "graphcodebert",
     persist_dir: str = "./data/chromadb",
 ) -> CodeMemory:
-    """Get or create global code memory"""
     global _code_memory
     if _code_memory is None:
         _code_memory = CodeMemory(collection_name, model_name, persist_dir)
@@ -594,47 +671,43 @@ async def get_code_memory(
     return _code_memory
 
 
-# Convenience search functions
-
 async def search_code(
     query: str,
     n_results: int = 10,
+    user_id: str = "default",
     **kwargs,
 ) -> list[CodeEmbedding]:
-    """Search code memory"""
     memory = await get_code_memory()
-    return await memory.search(query, n_results, **kwargs)
+    return await memory.search(query, n_results, user_id=user_id, **kwargs)
 
 
 async def find_similar_function(
     name: str,
     n_results: int = 5,
+    user_id: str = "default",
     **kwargs,
 ) -> list[CodeEmbedding]:
-    """Find functions similar to given name"""
     memory = await get_code_memory()
-    return await memory.search_by_name(name, n_results, **kwargs)
+    return await memory.search_by_name(name, n_results, user_id=user_id, **kwargs)
 
 
 async def find_similar_to_element(
     element_id: str,
     n_results: int = 5,
+    user_id: str = "default",
 ) -> list[CodeEmbedding]:
-    """Find code similar to element"""
     memory = await get_code_memory()
-    return await memory.find_similar(element_id, n_results)
+    return await memory.find_similar(element_id, n_results, user_id=user_id)
 
 
 async def index_repository(
     repo_path: str,
     repo_name: str = "",
     commit: str = "",
-    extensions: list[str] = None,
+    extensions: list[str] | None = None,
+    user_id: str = "default",
 ) -> int:
-    """
-    Index all code in a repository.
-    Uses AST analyzer to extract functions, classes, etc.
-    """
+    """Index all code in a repository using AST analyzer scoped to user_id."""
     from ..tools.ast_analyzer import ASTAnalyzer
 
     if extensions is None:
@@ -647,15 +720,11 @@ async def index_repository(
     for ext in extensions:
         for file_path in Path(repo_path).rglob(f"*{ext}"):
             if any(part.startswith(".") for part in file_path.parts):
-                continue  # Skip hidden dirs
-
+                continue
             try:
                 content = file_path.read_text(encoding="utf-8")
                 rel_path = str(file_path.relative_to(repo_path))
-
-                # Analyze with AST
                 elements = analyzer.analyze_file(content, rel_path)
-
                 for elem in elements:
                     await memory.add_code_element(
                         file_path=rel_path,
@@ -672,10 +741,21 @@ async def index_repository(
                         tags=elem.get("tags"),
                         repo=repo_name or Path(repo_path).name,
                         commit=commit,
+                        user_id=user_id,
                     )
                     indexed += 1
-
             except Exception as e:
-                print(f"Failed to index {file_path}: {e}")
+                logger.warning(f"Failed to index {file_path}: {e}")
 
     return indexed
+
+
+__all__ = [
+    "CodeMemory",
+    "CodeEmbedding",
+    "get_code_memory",
+    "search_code",
+    "find_similar_function",
+    "find_similar_to_element",
+    "index_repository",
+]

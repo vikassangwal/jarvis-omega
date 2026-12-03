@@ -1,0 +1,47 @@
+# JARVIS OMEGA ∞ — Lightweight 8 GB RAM CPU-Only Requirements
+# Excludes heavy CUDA/GPU stacks (torch, torchvision, ultralytics, deepface, facenet-pytorch)
+# while preserving full API, 16-agent orchestration, memory tiers, security, and Edge-TTS/CPU STT.
+
+# Core Framework
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+starlette==1.10.0
+anyio==4.16.0
+
+# HTTP, Async & WebSockets
+httpx==0.29.0
+httpcore==1.0.9
+aiohttp==3.14.5
+websockets==17.4
+python-multipart==0.0.34
+
+# System Telemetry & Resource Scheduling
+psutil==7.2.2
+
+# Lightweight Numerical & Edge-TTS Audio
+numpy==2.4.6
+edge-tts==7.4.2
+
+# Database & Migrations (Local SQLite async + Alembic)
+sqlalchemy==2.1.9
+aiosqlite==0.22.1
+alembic==1.20.1
+mako==1.4.3
+
+# Security & Cryptography
+cryptography==51.0.0
+pyjwt==2.15.1
+cffi==2.1.1
+
+# Configuration & Utilities
+pyyaml==6.0.4
+python-dotenv==1.2.4
+tabulate==0.10.0
+click==8.5.1
+
+# Testing
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0

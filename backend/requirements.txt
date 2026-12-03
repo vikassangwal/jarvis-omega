@@ -1,90 +1,89 @@
-# JARVIS OMEGA - Backend Requirements
-# ===========================================================================
+# JARVIS OMEGA ∞ — Pinned Full Backend Requirements
+# For 8 GB RAM CPU-only machines without GPU ML stacks, use requirements-lightweight.txt.
+# Reproducible core/lightweight freeze is also stored in requirements.lock.
+
 # Core Framework
-fastapi>=0.110.0
-uvicorn[standard]>=0.28.0
-pydantic>=2.6.0
-pydantic-settings>=2.0.0
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+starlette==1.10.0
+anyio==4.16.0
 
 # HTTP & Async
-httpx>=0.27.0
-aiohttp>=3.9.0
-requests>=2.31.0
-websockets>=12.0
-python-multipart>=0.0.9
+httpx==0.29.0
+httpcore==1.0.9
+aiohttp==3.14.5
+requests==2.32.3
+websockets==17.4
+python-multipart==0.0.34
 
 # System & Monitoring
-psutil>=5.9.0
-prometheus-client>=0.20.0
+psutil==7.2.2
+prometheus-client==0.21.1
+GPUtil==1.4.0
 
-# Data Processing
-numpy>=1.24.0
-pandas>=2.1.0
+# Data & HTML Parsing
+numpy==2.4.6
+pandas==2.2.3
+beautifulsoup4==4.12.3
+Pillow==11.1.0
 
-# Audio Processing
-soundfile>=0.12.1
-librosa>=0.10.0
-webrtcvad>=2.0.10
+# Audio & Speech (Edge-TTS + CPU/Optional STT)
+soundfile==0.13.1
+librosa==0.10.2.post1
+webrtcvad==2.0.10
+edge-tts==7.4.2
+piper-tts==1.2.0
+faster-whisper==1.1.1
+openai-whisper==20240930
+openai==1.66.3
+vosk==0.3.45
+pvporcupine==3.0.5
 
-# TTS Engines
-edge-tts>=6.1.0
-piper-tts>=1.2.0
+# Computer Vision & Face Recognition (Optional GPU/Full Stack)
+opencv-python==4.11.0.86
+mediapipe==0.10.21
+ultralytics==8.3.85
+torch==2.6.0
+torchvision==0.21.0
+deepface==0.0.93
+facenet-pytorch==2.6.0
 
-# STT Engines
-faster-whisper>=1.0.0
-openai-whisper>=20231117
-
-# Wake Word Detection
-pvporcupine>=3.0.0
-
-# Computer Vision
-opencv-python>=4.8.0
-mediapipe>=0.10.0
-ultralytics>=8.1.0
-torch>=2.1.0
-torchvision>=0.16.0
-
-# Face Recognition
-deepface>=0.0.79
-facenet-pytorch>=2.5.0
-
-# Memory & Vector Stores
-chromadb>=0.4.0
-mem0ai>=0.1.0
-sentence-transformers>=2.2.0
-
-# Graph Database
-neo4j>=5.15.0
-neo4j-graphrag>=1.0.0
+# Memory, Vector & Graph Stores
+chromadb==0.6.3
+mem0ai==0.1.54
+sentence-transformers==3.4.1
+neo4j==5.28.1
+neo4j-graphrag==1.5.0
 
 # Redis & Caching
-redis>=5.0.0
+redis==5.2.1
 
-# Database
-sqlalchemy>=2.0.0
-asyncpg>=0.29.0
-alembic>=1.12.0
+# Database & Migrations
+sqlalchemy==2.1.9
+aiosqlite==0.22.1
+asyncpg==0.30.0
+alembic==1.20.1
+mako==1.4.3
 
 # Security & Cryptography
-cryptography>=42.0.0
-argon2-cffi>=23.1.0
-pyjwt>=2.8.0
-bcrypt>=4.1.0
+cryptography==51.0.0
+argon2-cffi==23.1.0
+pyjwt==2.15.1
+bcrypt==4.3.0
 
-# Configuration
-pyyaml>=6.0.1
-python-dotenv>=1.0.0
+# Configuration & Utilities
+pyyaml==6.0.4
+python-dotenv==1.2.4
+python-dateutil==2.9.0.post0
+tqdm==4.67.1
+rich==13.9.4
+tabulate==0.10.0
 
-# Utilities
-python-dateutil>=2.8.0
-tqdm>=4.66.0
-rich>=13.7.0
-
-# Testing
-pytest>=7.4.0
-pytest-asyncio>=0.21.0
-pytest-cov>=4.1.0
-
-# Type Stubs
-types-requests>=2.31.0
-types-psutil>=5.9.0
+# Testing & Type Stubs
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+types-requests==2.32.0.20250306
+types-psutil==7.0.0.20250218

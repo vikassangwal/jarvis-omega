@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -33,7 +34,14 @@ try:
 except ImportError:  # pragma: no cover
     from backend.config import get_settings
 
+try:
+    from security.anonymizer import get_anonymizer
+except ImportError:  # pragma: no cover
+    from backend.security.anonymizer import get_anonymizer
+
 logger = logging.getLogger("jarvis.core.inference_providers")
+
+_LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 
 class InferenceError(RuntimeError):
@@ -757,6 +765,52 @@ class InferenceManager:
             return provider.models[0]
         return "default"
 
+    @staticmethod
+    def _is_local_ollama(provider: InferenceProviderConfig) -> bool:
+        """Return True only when provider uses Ollama protocol bound to localhost."""
+        if provider.protocol != InferenceProtocol.OLLAMA:
+            return False
+        parsed = urlparse(provider.base_url or "")
+        hostname = (parsed.hostname or "").strip().lower()
+        return hostname in _LOCALHOST_HOSTS
+
+    def _anonymize_outbound_messages(
+        self,
+        provider: InferenceProviderConfig,
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Mask PII in outbound message content fields for non-local providers."""
+        if not messages or self._is_local_ollama(provider):
+            return messages
+
+        anonymizer = get_anonymizer()
+        sanitized: list[dict[str, Any]] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                sanitized.append(msg)
+                continue
+            new_msg = dict(msg)
+            content = new_msg.get("content")
+            if isinstance(content, str) and content:
+                masked, _ = anonymizer.anonymize(content)
+                new_msg["content"] = masked
+            elif isinstance(content, list):
+                new_blocks: list[Any] = []
+                for block in content:
+                    if isinstance(block, str):
+                        masked, _ = anonymizer.anonymize(block)
+                        new_blocks.append(masked)
+                    elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                        new_block = dict(block)
+                        masked, _ = anonymizer.anonymize(new_block["text"])
+                        new_block["text"] = masked
+                        new_blocks.append(new_block)
+                    else:
+                        new_blocks.append(block)
+                new_msg["content"] = new_blocks
+            sanitized.append(new_msg)
+        return sanitized
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -765,6 +819,7 @@ class InferenceManager:
         max_tokens: int = 4096,
         provider_id: str | None = None,
         fallback: bool = True,
+        anonymize_outbound: bool = True,
     ) -> str:
         """Execute a chat completion with circuit breaking and automatic provider fallback."""
         candidates = self._candidate_providers(provider_id=provider_id, fallback=fallback)
@@ -775,11 +830,16 @@ class InferenceManager:
         for idx, provider in enumerate(candidates):
             cb = get_circuit_breaker(f"inference:{provider.id}")
             target_model = self._resolve_provider_model(provider, model if idx == 0 else None)
+            outbound_messages = (
+                self._anonymize_outbound_messages(provider, messages)
+                if anonymize_outbound
+                else messages
+            )
             try:
                 return await cb.call(
                     self._complete_single,
                     provider,
-                    messages,
+                    outbound_messages,
                     target_model,
                     temperature,
                     max_tokens,
@@ -801,6 +861,7 @@ class InferenceManager:
         max_tokens: int = 4096,
         provider_id: str | None = None,
         fallback: bool = True,
+        anonymize_outbound: bool = True,
     ) -> AsyncGenerator[str, None]:
         """Stream completion chunks with circuit breaking and pre-yield fallback."""
         candidates = self._candidate_providers(provider_id=provider_id, fallback=fallback)
@@ -815,11 +876,16 @@ class InferenceManager:
                 continue
 
             target_model = self._resolve_provider_model(provider, model if idx == 0 else None)
+            outbound_messages = (
+                self._anonymize_outbound_messages(provider, messages)
+                if anonymize_outbound
+                else messages
+            )
             yielded_any = False
             try:
                 async for chunk in self._stream_single(
                     provider,
-                    messages,
+                    outbound_messages,
                     target_model,
                     temperature,
                     max_tokens,

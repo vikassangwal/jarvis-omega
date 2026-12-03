@@ -1,0 +1,111 @@
+# JARVIS OMEGA - Hardened Production Backend Dockerfile
+# ===========================================================================
+# Multi-stage, non-root runtime image with minimal attack surface.
+#
+# Build (default 8 GB RAM CPU-only lightweight profile):
+#   docker build -f backend/Dockerfile.prod -t jarvis-omega-api:prod ./backend
+#
+# Build (full GPU / heavy ML profile):
+#   docker build -f backend/Dockerfile.prod \
+#     --build-arg REQUIREMENTS_FILE=requirements.txt \
+#     -t jarvis-omega-api:prod-full ./backend
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: Builder (compiles wheels & isolated virtualenv)
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim-bookworm AS builder
+
+ARG REQUIREMENTS_FILE=requirements-lightweight.txt
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    gcc \
+    g++ \
+    libffi-dev \
+    libssl-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /build
+COPY requirements.txt requirements-lightweight.txt requirements.lock ./
+
+RUN pip install --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r "${REQUIREMENTS_FILE}"
+
+# ---------------------------------------------------------------------------
+# Stage 2: Hardened Non-Root Runtime
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim-bookworm AS runtime
+
+LABEL org.opencontainers.image.title="JARVIS OMEGA Backend" \
+      org.opencontainers.image.description="Hardened production API & multi-agent runtime for JARVIS OMEGA" \
+      org.opencontainers.image.version="1.0.0"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONFAULTHANDLER=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    HOME=/home/jarvis \
+    ENVIRONMENT=production \
+    HOST=0.0.0.0 \
+    PORT=8080
+
+# Minimal runtime shared libraries only (no compilers, git, or package caches)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    libsm6 \
+    libxext6 \
+    tini \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+# Create dedicated unprivileged user with non-interactive shell
+RUN groupadd --gid 10001 jarvis && \
+    useradd --uid 10001 --gid jarvis --create-home --home-dir /home/jarvis --shell /usr/sbin/nologin jarvis
+
+# Copy pre-built virtualenv owned by root (read-only for app user)
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+
+# Copy application source
+COPY --chown=jarvis:jarvis . /app
+
+# Strip any local dev/test artifacts if present in build context and prepare runtime dirs
+RUN rm -rf /app/.venv /app/.pytest_cache /app/__pycache__ /app/tests && \
+    mkdir -p /home/jarvis/.jarvis-omega/data \
+             /home/jarvis/.jarvis-omega/logs \
+             /home/jarvis/.jarvis-omega/cache \
+             /home/jarvis/.jarvis-omega/models \
+             /home/jarvis/.jarvis-omega/vault \
+             /home/jarvis/.jarvis-omega/tools/generated \
+             /home/jarvis/.jarvis-omega/tmp \
+             /app/data \
+             /app/logs && \
+    chown -R jarvis:jarvis /home/jarvis/.jarvis-omega /app/data /app/logs && \
+    chmod 0750 /home/jarvis/.jarvis-omega /home/jarvis/.jarvis-omega/vault /app/data /app/logs
+
+USER jarvis:jarvis
+
+EXPOSE 8080 8081
+
+# Uses unauthenticated liveness endpoint (/health/live); /health requires auth in production
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/health/live || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+
+CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--ws-ping-interval", "20", "--ws-ping-timeout", "30", "--no-server-header", "--proxy-headers"]

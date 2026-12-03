@@ -497,10 +497,7 @@ export function useWebSocket(): UseWebSocketReturn {
     try {
       return await send('approval_response', { approval_id: approvalId, approved })
     } finally {
-      const current = useVegaStore.getState().pendingApproval
-      if (current?.approval_id === approvalId) {
-        useVegaStore.getState().setPendingApproval(null)
-      }
+      useVegaStore.getState().resolveApproval(approvalId)
     }
   }, [send])
 

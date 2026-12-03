@@ -5,8 +5,7 @@ Tests for the agent system.
 """
 
 import pytest
-import asyncio
-from backend.agents import (
+from agents import (
     BaseAgent,
     AgentConfig,
     AgentState,
@@ -28,7 +27,7 @@ from backend.agents import (
     create_planner_agent,
     create_toolsmith_agent,
 )
-from backend.tools import ToolRegistry
+from tools import ToolRegistry
 
 
 @pytest.fixture
@@ -91,11 +90,11 @@ async def test_agent_response():
 async def test_tool_call():
     """Test tool call structure."""
     call = ToolCall(
-        tool="shell_exec",
+        tool="execute_shell",
         parameters={"command": "echo hello"},
         requestor="executor",
     )
-    assert call.tool == "shell_exec"
+    assert call.tool == "execute_shell"
     assert call.parameters["command"] == "echo hello"
 
 
@@ -130,7 +129,11 @@ async def test_executor_agent_creation():
     agent = ExecutorAgent()
     assert agent.config.name == "executor"
     assert agent.config.role == "executor"
-    assert "shell_exec" in agent.config.tools
+    assert "execute_shell" in agent.config.tools
+
+    via_factory = create_executor_agent()
+    assert isinstance(via_factory, ExecutorAgent)
+    assert via_factory.config.name == "executor"
 
 
 @pytest.mark.asyncio
@@ -141,6 +144,10 @@ async def test_researcher_agent_creation():
     assert agent.config.role == "researcher"
     assert "web_search" in agent.config.tools
 
+    via_factory = create_researcher_agent()
+    assert isinstance(via_factory, ResearcherAgent)
+    assert via_factory.config.name == "researcher"
+
 
 @pytest.mark.asyncio
 async def test_creative_agent_creation():
@@ -148,6 +155,10 @@ async def test_creative_agent_creation():
     agent = CreativeAgent()
     assert agent.config.name == "creative"
     assert agent.config.role == "creative"
+
+    via_factory = create_creative_agent()
+    assert isinstance(via_factory, CreativeAgent)
+    assert via_factory.config.name == "creative"
 
 
 @pytest.mark.asyncio
@@ -157,6 +168,10 @@ async def test_guardian_agent_creation():
     assert agent.config.name == "guardian"
     assert agent.config.role == "guardian"
 
+    via_factory = create_guardian_agent()
+    assert isinstance(via_factory, GuardianAgent)
+    assert via_factory.config.name == "guardian"
+
 
 @pytest.mark.asyncio
 async def test_planner_agent_creation():
@@ -164,6 +179,10 @@ async def test_planner_agent_creation():
     agent = PlannerAgent()
     assert agent.config.name == "planner"
     assert agent.config.role == "planner"
+
+    via_factory = create_planner_agent()
+    assert isinstance(via_factory, PlannerAgent)
+    assert via_factory.config.name == "planner"
 
 
 @pytest.mark.asyncio
@@ -174,18 +193,21 @@ async def test_toolsmith_agent_creation():
     assert agent.config.role == "toolsmith"
     assert agent.config.can_delegate is True
 
+    via_factory = create_toolsmith_agent()
+    assert isinstance(via_factory, ToolsmithAgent)
+    assert via_factory.config.name == "toolsmith"
+
 
 @pytest.mark.asyncio
 async def test_agent_state_transitions():
     """Test agent state management."""
-    from backend.agents.base_agent import BaseAgent
-    from backend.agents.base_agent import AgentConfig
-
     class TestAgent(BaseAgent):
         async def _agent_initialize(self):
             pass
+
         async def _agent_shutdown(self):
             pass
+
         async def process_task(self, task, context):
             return "done"
 

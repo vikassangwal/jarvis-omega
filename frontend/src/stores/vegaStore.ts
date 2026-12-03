@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
 import { useShallow } from 'zustand/react/shallow'
+import { getStoredValue, setStoredValue } from '@utils/api'
 
 export interface AgentStatus {
   name: string
@@ -111,10 +112,25 @@ export interface Task {
   agentResult?: string | null
 }
 
+export type WorkspaceTab = 'overview' | 'memory' | 'agents' | 'devices'
+export type MediaConsentKind = 'microphone' | 'webcam' | 'screen'
+export type BackendHealthStatus = 'online' | 'degraded' | 'offline'
+
+export interface MediaConsentState {
+  microphone: boolean
+  webcam: boolean
+  screen: boolean
+}
+
 interface VEGAState {
-  // Connection
+  // Connection & Runtime Health
   isConnected: boolean
   connectionQuality: 'excellent' | 'good' | 'poor' | 'disconnected'
+  backendStatus: BackendHealthStatus
+  activeModelTier: string
+
+  // Workspace View
+  activeWorkspaceTab: WorkspaceTab
 
   // HUD State
   hudVisible: boolean
@@ -127,6 +143,12 @@ interface VEGAState {
   // Vision
   detections: VisionDetection[]
   selectedDetection: VisionDetection | null
+  activeVisionSource: 'webcam' | 'screen' | null
+
+  // Media Consent & Device Selection
+  mediaConsent: MediaConsentState
+  pendingConsentKind: MediaConsentKind | null
+  selectedAudioInputId: string
 
   // System
   systemMetrics: SystemMetrics | null
@@ -135,6 +157,7 @@ interface VEGAState {
   messages: ChatMessage[]
   isStreaming: boolean
   pendingApproval: PendingApproval | null
+  approvalQueue: PendingApproval[]
 
   // Tasks
   tasks: Task[]
@@ -164,6 +187,9 @@ interface VEGAState {
   // Actions
   setConnected: (connected: boolean) => void
   setConnectionQuality: (quality: VEGAState['connectionQuality']) => void
+  setBackendStatus: (status: BackendHealthStatus) => void
+  setActiveModelTier: (tier: string) => void
+  setActiveWorkspaceTab: (tab: WorkspaceTab) => void
   setHUDVisible: (visible: boolean) => void
   setHUDMode: (mode: VEGAState['hudMode']) => void
 
@@ -175,6 +201,15 @@ interface VEGAState {
   addDetection: (detection: VisionDetection) => void
   clearDetections: () => void
   setSelectedDetection: (detection: VisionDetection | null) => void
+  setActiveVisionSource: (source: 'webcam' | 'screen' | null) => void
+
+  // Media consent & audio device actions
+  requestMediaConsent: (kind: MediaConsentKind) => void
+  cancelMediaConsent: () => void
+  grantMediaConsent: (kind: MediaConsentKind) => void
+  revokeMediaConsent: (kind: MediaConsentKind) => void
+  revokeAllMediaConsent: () => void
+  setSelectedAudioInputId: (deviceId: string) => void
 
   // System actions
   updateSystemMetrics: (metrics: SystemMetrics) => void
@@ -186,6 +221,7 @@ interface VEGAState {
   setStreaming: (streaming: boolean) => void
   clearMessages: () => void
   setPendingApproval: (approval: PendingApproval | null) => void
+  resolveApproval: (approvalId: string) => void
 
   // Task actions
   setTasks: (tasks: Task[]) => void
@@ -229,54 +265,47 @@ interface VEGAState {
   reset: () => void
 }
 
-const initialState: Omit<
+const initialState: Pick<
   VEGAState,
-  | 'setConnected'
-  | 'setConnectionQuality'
-  | 'setHUDVisible'
-  | 'setHUDMode'
-  | 'updateAgentStatus'
-  | 'setActiveAgent'
-  | 'addDetection'
-  | 'clearDetections'
-  | 'setSelectedDetection'
-  | 'updateSystemMetrics'
-  | 'addMessage'
-  | 'updateMessage'
-  | 'appendToMessage'
-  | 'setStreaming'
-  | 'clearMessages'
-  | 'setPendingApproval'
-  | 'setTasks'
-  | 'addTask'
-  | 'updateTask'
-  | 'removeTask'
-  | 'setSelectedTask'
-  | 'setNotifications'
-  | 'addNotification'
-  | 'markNotificationRead'
-  | 'markAsRead'
-  | 'markAllAsRead'
-  | 'acknowledgeNotification'
-  | 'dismissNotification'
-  | 'clearNotifications'
-  | 'clearAll'
-  | 'setListening'
-  | 'setSpeaking'
-  | 'setProcessing'
-  | 'setVoiceVolume'
-  | 'openCommandPalette'
-  | 'closeCommandPalette'
-  | 'togglePanel'
-  | 'setPanelOpen'
-  | 'closeAllPanels'
-  | 'setTheme'
-  | 'setAnimationsEnabled'
-  | 'setReducedMotion'
-  | 'reset'
+  | 'isConnected'
+  | 'connectionQuality'
+  | 'backendStatus'
+  | 'activeModelTier'
+  | 'activeWorkspaceTab'
+  | 'hudVisible'
+  | 'hudMode'
+  | 'agents'
+  | 'activeAgent'
+  | 'detections'
+  | 'selectedDetection'
+  | 'activeVisionSource'
+  | 'mediaConsent'
+  | 'pendingConsentKind'
+  | 'selectedAudioInputId'
+  | 'systemMetrics'
+  | 'messages'
+  | 'isStreaming'
+  | 'pendingApproval'
+  | 'approvalQueue'
+  | 'tasks'
+  | 'selectedTask'
+  | 'notifications'
+  | 'unreadCount'
+  | 'isListening'
+  | 'isSpeaking'
+  | 'isProcessing'
+  | 'voiceVolume'
+  | 'isCommandPaletteOpen'
+  | 'panelOpen'
+  | 'theme'
+  | 'animationsEnabled'
+  | 'reducedMotion'
 > = {
   isConnected: false,
   connectionQuality: 'disconnected',
+  backendStatus: 'offline',
+  activeModelTier: 'Local 8GB CPU',
+  activeWorkspaceTab: 'overview',
   hudVisible: true,
   hudMode: 'full',
   agents: {
@@ -291,10 +320,19 @@ const initialState: Omit<
   activeAgent: null,
   detections: [],
   selectedDetection: null,
+  activeVisionSource: null,
+  mediaConsent: {
+    microphone: false,
+    webcam: false,
+    screen: false,
+  },
+  pendingConsentKind: null,
+  selectedAudioInputId: getStoredValue('jarvis-audio-input-id', 'default') || 'default',
   systemMetrics: null,
   messages: [],
   isStreaming: false,
   pendingApproval: null,
+  approvalQueue: [],
   tasks: [],
   selectedTask: null,
   notifications: [],
@@ -324,13 +362,21 @@ export const useVegaStore = create<VEGAState>()(
   subscribeWithSelector((set) => ({
     ...initialState,
 
-    // Connection
-    setConnected: (connected) => set({
+    // Connection & Runtime Health
+    setConnected: (connected) => set((state) => ({
       isConnected: connected,
-      connectionQuality: connected ? 'excellent' : 'disconnected'
-    }),
+      connectionQuality: connected ? 'excellent' : 'disconnected',
+      backendStatus: connected
+        ? 'online'
+        : state.backendStatus === 'online'
+          ? 'degraded'
+          : state.backendStatus,
+    })),
 
     setConnectionQuality: (quality) => set({ connectionQuality: quality }),
+    setBackendStatus: (status) => set({ backendStatus: status }),
+    setActiveModelTier: (tier) => set({ activeModelTier: tier }),
+    setActiveWorkspaceTab: (tab) => set({ activeWorkspaceTab: tab }),
 
     // HUD
     setHUDVisible: (visible) => set({ hudVisible: visible }),
@@ -358,6 +404,58 @@ export const useVegaStore = create<VEGAState>()(
 
     setSelectedDetection: (detection) => set({ selectedDetection: detection }),
 
+    setActiveVisionSource: (source) => set({ activeVisionSource: source }),
+
+    // Media Consent & Device Selection
+    requestMediaConsent: (kind) => set({ pendingConsentKind: kind }),
+
+    cancelMediaConsent: () => set({ pendingConsentKind: null }),
+
+    grantMediaConsent: (kind) => set((state) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('jarvis:media-consent-granted', { detail: { kind } }))
+      }
+      return {
+        mediaConsent: { ...state.mediaConsent, [kind]: true },
+        pendingConsentKind: state.pendingConsentKind === kind ? null : state.pendingConsentKind,
+      }
+    }),
+
+    revokeMediaConsent: (kind) => set((state) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('jarvis:media-consent-revoked', { detail: { kind } }))
+      }
+      return {
+        mediaConsent: { ...state.mediaConsent, [kind]: false },
+        ...(kind === 'webcam' && state.activeVisionSource === 'webcam' ? { activeVisionSource: null } : {}),
+        ...(kind === 'screen' && state.activeVisionSource === 'screen' ? { activeVisionSource: null } : {}),
+        ...(kind === 'microphone' ? { isListening: false } : {}),
+      }
+    }),
+
+    revokeAllMediaConsent: () => set((state) => {
+      if (typeof window !== 'undefined') {
+        const kinds: Array<'microphone' | 'webcam' | 'screen'> = ['microphone', 'webcam', 'screen']
+        kinds.forEach((kind) => {
+          if (state.mediaConsent[kind]) {
+            window.dispatchEvent(new CustomEvent('jarvis:media-consent-revoked', { detail: { kind } }))
+          }
+        })
+      }
+      return {
+        mediaConsent: { microphone: false, webcam: false, screen: false },
+        pendingConsentKind: null,
+        activeVisionSource: null,
+        isListening: false,
+      }
+    }),
+
+    setSelectedAudioInputId: (deviceId) => {
+      const normalized = deviceId || 'default'
+      setStoredValue('jarvis-audio-input-id', normalized)
+      set({ selectedAudioInputId: normalized })
+    },
+
     // System
     updateSystemMetrics: (metrics) => set({ systemMetrics: metrics }),
 
@@ -382,7 +480,31 @@ export const useVegaStore = create<VEGAState>()(
 
     clearMessages: () => set({ messages: [] }),
 
-    setPendingApproval: (approval) => set({ pendingApproval: approval }),
+    setPendingApproval: (approval) => set((state) => {
+      if (!approval) {
+        return { pendingApproval: null }
+      }
+      const nextQueue = [
+        approval,
+        ...state.approvalQueue.filter((item) => item.approval_id !== approval.approval_id),
+      ]
+      return {
+        pendingApproval: approval,
+        approvalQueue: nextQueue,
+      }
+    }),
+
+    resolveApproval: (approvalId) => set((state) => {
+      const nextQueue = state.approvalQueue.filter((item) => item.approval_id !== approvalId)
+      const nextPending =
+        state.pendingApproval?.approval_id === approvalId
+          ? nextQueue[0] ?? null
+          : state.pendingApproval
+      return {
+        approvalQueue: nextQueue,
+        pendingApproval: nextPending,
+      }
+    }),
 
     // Tasks
     setTasks: (tasks) => set({ tasks }),

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import platform as _platform
+import secrets
 import socket
 import uuid
 from dataclasses import dataclass, field
@@ -200,7 +201,7 @@ class JarvisConfig:
     e2b_api_key: str = ""
     jwt_secret: str = ""
     api_key: str = ""
-    require_auth: bool = False
+    require_auth: bool = True
 
     # Subsystem toggles
     stt_enabled: bool = False
@@ -265,7 +266,12 @@ class JarvisConfig:
         if not (1 <= self.network.port <= 65535):
             warnings.append(f"Invalid PORT: {self.network.port}")
         if self.require_auth and not (self.jwt_secret or self.api_key):
-            warnings.append("require_auth=True but neither JWT_SECRET nor JARVIS_API_KEY is set")
+            if self.environment.strip().lower() == "production":
+                warnings.append(
+                    "CRITICAL: require_auth=True in production but neither JWT_SECRET nor JARVIS_API_KEY is set"
+                )
+            else:
+                warnings.append("require_auth=True but neither JWT_SECRET nor JARVIS_API_KEY is set")
         return warnings
 
 
@@ -506,9 +512,30 @@ class ConfigManager:
             "toolsmith": {"model": default_model, "temperature": 0.3},
         }
 
+        environment = os.getenv("ENVIRONMENT", "development")
+        env_lower = environment.strip().lower()
+        debug = os.getenv("DEBUG", "false").lower() == "true"
+        jwt_secret = os.getenv("JWT_SECRET", "")
+        api_key = os.getenv("JARVIS_API_KEY", "")
+        require_auth = os.getenv("REQUIRE_AUTH", "true").lower() == "true"
+
+        if require_auth and not (jwt_secret or api_key):
+            if env_lower != "production" and (env_lower in ("development", "testing") or debug):
+                jwt_secret = secrets.token_urlsafe(32)
+                api_key = secrets.token_urlsafe(32)
+                logger.warning(
+                    "REQUIRE_AUTH=True with no JWT_SECRET or JARVIS_API_KEY in %s mode; "
+                    "generated ephemeral dev/test secrets on config instance.",
+                    environment,
+                )
+            elif env_lower == "production":
+                logger.critical(
+                    "CRITICAL: REQUIRE_AUTH=True in production without JWT_SECRET or JARVIS_API_KEY."
+                )
+
         cfg = JarvisConfig(
-            environment=os.getenv("ENVIRONMENT", "development"),
-            debug=os.getenv("DEBUG", "false").lower() == "true",
+            environment=environment,
+            debug=debug,
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             workers=int(os.getenv("WORKERS", "1")),
             hardware=hardware,
@@ -529,9 +556,9 @@ class ConfigManager:
             chromadb_port=int(os.getenv("CHROMADB_PORT", "8000")),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
             e2b_api_key=os.getenv("E2B_API_KEY", ""),
-            jwt_secret=os.getenv("JWT_SECRET", ""),
-            api_key=os.getenv("JARVIS_API_KEY", ""),
-            require_auth=os.getenv("REQUIRE_AUTH", "false").lower() == "true",
+            jwt_secret=jwt_secret,
+            api_key=api_key,
+            require_auth=require_auth,
             stt_enabled=os.getenv("STT_ENABLED", "false").lower() == "true",
             vision_enabled=os.getenv("VISION_ENABLED", "false").lower() == "true",
             ollama_models=ollama_config.models,

@@ -1,12 +1,12 @@
 """
 JARVIS OMEGA - Memory Package
 ==============================
-7-Tier Memory Architecture:
-1. Short-term: Immediate context (Redis)
+7-Tier Memory Architecture + Code Memory:
+1. Short-term: Immediate context (in-memory LRU + TTL)
 2. Working: Active task memory (in-memory)
-3. Episodic: Personal experiences (Mem0)
-4. Semantic: Facts & knowledge (ChromaDB)
-5. Graph: Relationships (Neo4j + GraphRAG)
+3. Episodic: Personal experiences (Mem0 + local fallback)
+4. Semantic: Facts & knowledge (ChromaDB + local fallback)
+5. Graph: Relationships (Neo4j + local Graph fallback)
 6. Procedural: Skills & procedures (local)
 7. Reflective: Self-improvement logs (local)
 """
@@ -15,6 +15,9 @@ from .memory_manager import (
     MemoryManager,
     MemoryTier,
     MemoryEntry,
+    compute_content_hash,
+    normalize_user_id,
+    extract_entities_and_keywords,
     get_memory_manager,
     init_memory_manager,
     shutdown_memory_manager,
@@ -59,11 +62,20 @@ from .reflective import (
     ReflectiveConfig,
 )
 
+from .code_memory import (
+    CodeMemory,
+    CodeEmbedding,
+    get_code_memory,
+)
+
 __all__ = [
     # Memory Manager
     "MemoryManager",
     "MemoryTier",
     "MemoryEntry",
+    "compute_content_hash",
+    "normalize_user_id",
+    "extract_entities_and_keywords",
     "get_memory_manager",
     "init_memory_manager",
     "shutdown_memory_manager",
@@ -99,4 +111,9 @@ __all__ = [
     # Reflective
     "ReflectiveMemory",
     "ReflectiveConfig",
+
+    # Code Memory
+    "CodeMemory",
+    "CodeEmbedding",
+    "get_code_memory",
 ]

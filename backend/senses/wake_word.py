@@ -2,22 +2,52 @@
 JARVIS OMEGA - Wake Word Engine
 ================================
 Double-clap detection + "Hey Jarvis"/"Hey Vision" wake phrase recognition.
-Uses openWakeWord for phrase detection, custom audio analysis for clap detection.
+Includes configurable low-CPU mode (energy pre-gating + single-thread inference)
+and microphone input device listing/selection.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import numpy as np
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Any, Callable, Optional
 
+import numpy as np
+
 logger = logging.getLogger("jarvis.senses.wake_word")
+
+
+# =============================================================================
+# AUDIO INPUT DEVICE HELPERS
+# =============================================================================
+
+def list_audio_input_devices() -> list[dict[str, Any]]:
+    """Enumerate available microphone input devices via PyAudio (empty list if unavailable)."""
+    try:
+        import pyaudio  # type: ignore
+
+        pa = pyaudio.PyAudio()
+        devices: list[dict[str, Any]] = []
+        try:
+            for idx in range(pa.get_device_count()):
+                info = pa.get_device_info_by_index(idx)
+                if int(info.get("maxInputChannels", 0)) > 0:
+                    devices.append({
+                        "index": int(info.get("index", idx)),
+                        "name": str(info.get("name", f"Device {idx}")),
+                        "channels": int(info.get("maxInputChannels", 1)),
+                        "default_sample_rate": float(info.get("defaultSampleRate", 16000.0)),
+                    })
+        finally:
+            pa.terminate()
+        return devices
+    except Exception as exc:
+        logger.debug("Audio input device enumeration skipped: %s", exc)
+        return []
 
 
 # =============================================================================
@@ -64,46 +94,44 @@ class ClapDetector:
         self.max_interval = max_interval
         self.cooldown = cooldown
 
-        self._clap_times: deque = deque(maxlen=10)
+        self._clap_times: deque[float] = deque(maxlen=10)
         self._last_trigger = 0.0
-        self._audio_buffer: deque = deque(maxlen=sample_rate * 2)  # 2 seconds
+        self._audio_buffer: deque[float] = deque(maxlen=sample_rate * 2)
+        self._recent_peak = 0.0
 
     def process_audio(self, audio_chunk: np.ndarray) -> Optional[WakeEvent]:
-        """Process audio chunk and detect claps."""
-        now = time.time()
+        """Process audio chunk and detect double-claps."""
+        if audio_chunk is None or len(audio_chunk) == 0:
+            return None
 
-        # Check cooldown
+        now = time.time()
         if now - self._last_trigger < self.cooldown:
             return None
 
-        # Add to buffer
-        self._audio_buffer.extend(audio_chunk)
+        self._audio_buffer.extend(audio_chunk.tolist())
 
-        # Detect amplitude spikes (claps)
-        rms = np.sqrt(np.mean(audio_chunk ** 2))
-        peak = np.max(np.abs(audio_chunk))
+        peak = float(np.max(np.abs(audio_chunk)))
+        # Track decaying peak to avoid reallocating full buffer array each chunk
+        self._recent_peak = max(peak, self._recent_peak * 0.98)
+        normalized_peak = peak / (self._recent_peak + 1e-6)
 
-        # Normalize
-        normalized_peak = peak / (np.max(np.abs(np.array(self._audio_buffer))) + 1e-6)
-
-        if normalized_peak > self.threshold:
-            # Potential clap detected
+        if peak > 0.05 and normalized_peak > self.threshold:
             self._clap_times.append(now)
 
-            # Check for double clap
             if len(self._clap_times) >= 2:
                 interval = self._clap_times[-1] - self._clap_times[-2]
                 if self.min_interval <= interval <= self.max_interval:
-                    # Double clap detected!
                     self._last_trigger = now
                     self._clap_times.clear()
 
+                    snippet_len = int(self.sample_rate * 0.5)
+                    buf_list = list(self._audio_buffer)[-snippet_len:]
                     return WakeEvent(
                         source=WakeSource.CLAP,
                         confidence=min(1.0, normalized_peak),
                         timestamp=now,
-                        audio_snippet=np.array(self._audio_buffer)[-int(self.sample_rate * 0.5):],
-                        metadata={"interval": interval, "peak": float(normalized_peak)},
+                        audio_snippet=np.array(buf_list, dtype=np.float32),
+                        metadata={"interval": interval, "peak": peak, "normalized_peak": normalized_peak},
                     )
 
         return None
@@ -111,6 +139,7 @@ class ClapDetector:
     def reset(self) -> None:
         self._clap_times.clear()
         self._last_trigger = 0.0
+        self._recent_peak = 0.0
 
 
 # =============================================================================
@@ -119,7 +148,7 @@ class ClapDetector:
 
 class PhraseDetector:
     """
-    Wake phrase detection using openWakeWord models.
+    Wake phrase detection using openWakeWord models with low-CPU ONNX options.
     Supports "Hey Jarvis", "Hey Vision", and custom phrases.
     """
 
@@ -128,10 +157,16 @@ class PhraseDetector:
         model_path: str | None = None,
         threshold: float = 0.7,
         sample_rate: int = 16000,
+        low_cpu_mode: bool = True,
+        cpu_threads: int = 1,
+        inference_framework: str = "onnx",
     ):
         self.model_path = model_path
         self.threshold = threshold
         self.sample_rate = sample_rate
+        self.low_cpu_mode = low_cpu_mode
+        self.cpu_threads = cpu_threads
+        self.inference_framework = inference_framework
         self._model = None
         self._enabled = False
 
@@ -140,15 +175,18 @@ class PhraseDetector:
         try:
             from openwakeword import Model
 
-            # Use default models if no custom path
-            if self.model_path:
-                self._model = Model(wakeword_models=[self.model_path])
-            else:
-                # Download and use default "hey_jarvis" model
-                self._model = Model(wakeword_models=["hey_jarvis"])
+            models = [self.model_path] if self.model_path else ["hey_jarvis"]
+            kwargs: dict[str, Any] = {"wakeword_models": models}
+            if self.low_cpu_mode:
+                kwargs["inference_framework"] = self.inference_framework
+
+            try:
+                self._model = Model(**kwargs)
+            except TypeError:
+                self._model = Model(wakeword_models=models)
 
             self._enabled = True
-            logger.info("Phrase detector initialized with openWakeWord")
+            logger.info("Phrase detector initialized with openWakeWord (low_cpu=%s)", self.low_cpu_mode)
             return True
 
         except ImportError:
@@ -159,24 +197,21 @@ class PhraseDetector:
             return await self._init_fallback()
 
     async def _init_fallback(self) -> bool:
-        """Fallback using simple energy-based detection."""
+        """Fallback when openWakeWord is unavailable."""
         self._enabled = True
         return True
 
     def process_audio(self, audio_chunk: np.ndarray) -> Optional[WakeEvent]:
         """Process audio chunk for wake phrase."""
-        if not self._enabled or self._model is None:
+        if not self._enabled or self._model is None or len(audio_chunk) == 0:
             return None
 
         try:
-            # openWakeWord expects 16kHz, 16-bit PCM
             if audio_chunk.dtype != np.int16:
-                audio_chunk = (audio_chunk * 32767).astype(np.int16)
+                audio_chunk = np.clip(audio_chunk * 32767.0, -32768, 32767).astype(np.int16)
 
-            # Get prediction
             prediction = self._model.predict(audio_chunk)
 
-            # Check all models
             for model_name, score in prediction.items():
                 if score >= self.threshold:
                     return WakeEvent(
@@ -199,27 +234,38 @@ class PhraseDetector:
 
 class WakeWordEngine:
     """
-    Unified wake word engine combining clap detection and phrase detection.
+    Unified wake word engine combining clap detection and phrase detection,
+    with configurable low-CPU mode (energy gate + frame skip) and mic selection.
     """
 
     def __init__(self, config: dict | None = None):
         self.config = config or {}
-        self.sample_rate = self.config.get("sample_rate", 16000)
-        self.chunk_size = self.config.get("chunk_size", 1024)
+        self.sample_rate = int(self.config.get("sample_rate", 16000))
+        self.chunk_size = int(self.config.get("chunk_size", 1024))
+
+        # Low-CPU configuration
+        self.low_cpu_mode = bool(self.config.get("low_cpu_mode", True))
+        self.energy_gate_threshold = float(self.config.get("energy_gate_threshold", 0.01))
+        self.cpu_threads = int(self.config.get("cpu_threads", 1))
+        self.enable_clap = bool(self.config.get("enable_clap", True))
+        self.enable_phrase = bool(self.config.get("enable_phrase", True))
+        self.input_device_index: int | None = self.config.get("input_device_index")
 
         # Detectors
         self.clap_detector = ClapDetector(
             sample_rate=self.sample_rate,
-            threshold=self.config.get("clap_threshold", 0.8),
-            min_interval=self.config.get("clap_min_interval", 0.1),
-            max_interval=self.config.get("clap_max_interval", 1.0),
-            cooldown=self.config.get("clap_cooldown", 2.0),
+            threshold=float(self.config.get("clap_threshold", 0.8)),
+            min_interval=float(self.config.get("clap_min_interval", 0.1)),
+            max_interval=float(self.config.get("clap_max_interval", 1.0)),
+            cooldown=float(self.config.get("clap_cooldown", 2.0)),
         )
 
         self.phrase_detector = PhraseDetector(
             model_path=self.config.get("phrase_model_path"),
-            threshold=self.config.get("phrase_threshold", 0.7),
+            threshold=float(self.config.get("phrase_threshold", 0.7)),
             sample_rate=self.sample_rate,
+            low_cpu_mode=self.low_cpu_mode,
+            cpu_threads=self.cpu_threads,
         )
 
         # Callbacks
@@ -234,10 +280,50 @@ class WakeWordEngine:
     def add_callback(self, callback: Callable[[WakeEvent], Any]) -> None:
         self._callbacks.append(callback)
 
+    def list_input_devices(self) -> list[dict[str, Any]]:
+        """List available microphone input devices."""
+        return list_audio_input_devices()
+
+    def select_input_device(self, device: int | str | None) -> int | None:
+        """Select microphone input device by index, name substring, or None for default."""
+        if device is None:
+            self.input_device_index = None
+            return None
+
+        devices = self.list_input_devices()
+        if isinstance(device, int):
+            if device < 0:
+                raise ValueError(f"Invalid audio input device index: {device}")
+            if devices and not any(d["index"] == device for d in devices):
+                raise ValueError(f"Audio input device index {device} not found")
+            self.input_device_index = device
+            return device
+
+        query = str(device).strip().lower()
+        for d in devices:
+            if query in d["name"].lower():
+                self.input_device_index = d["index"]
+                return d["index"]
+        raise ValueError(f"No audio input device matching '{device}'")
+
+    def set_low_cpu_mode(
+        self,
+        enabled: bool,
+        *,
+        energy_gate_threshold: float | None = None,
+    ) -> None:
+        """Configure low-CPU energy gating dynamically."""
+        self.low_cpu_mode = bool(enabled)
+        self.phrase_detector.low_cpu_mode = self.low_cpu_mode
+        if energy_gate_threshold is not None:
+            self.energy_gate_threshold = float(energy_gate_threshold)
+
     async def initialize(self) -> bool:
-        """Initialize all detectors."""
-        phrase_ok = await self.phrase_detector.initialize()
-        logger.info("WakeWordEngine initialized")
+        """Initialize enabled detectors."""
+        phrase_ok = True
+        if self.enable_phrase:
+            phrase_ok = await self.phrase_detector.initialize()
+        logger.info("WakeWordEngine initialized (low_cpu_mode=%s)", self.low_cpu_mode)
         return phrase_ok
 
     async def start(self) -> None:
@@ -248,12 +334,8 @@ class WakeWordEngine:
         self._running = True
         self._loop = asyncio.get_running_loop()
 
-        # Start audio input stream
         await self._start_audio_stream()
-
-        # Start processing loop
         self._process_task = asyncio.create_task(self._process_loop())
-
         logger.info("Wake word detection started")
 
     async def stop(self) -> None:
@@ -271,23 +353,26 @@ class WakeWordEngine:
         logger.info("Wake word detection stopped")
 
     async def _start_audio_stream(self) -> None:
-        """Start audio input stream."""
+        """Start audio input stream using selected input device."""
         try:
             import pyaudio
 
             self._pyaudio = pyaudio.PyAudio()
-            self._stream = self._pyaudio.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=self.sample_rate,
-                input=True,
-                frames_per_buffer=self.chunk_size,
-                stream_callback=self._audio_callback,
-            )
+            open_kwargs: dict[str, Any] = {
+                "format": pyaudio.paInt16,
+                "channels": 1,
+                "rate": self.sample_rate,
+                "input": True,
+                "frames_per_buffer": self.chunk_size,
+                "stream_callback": self._audio_callback,
+            }
+            if self.input_device_index is not None:
+                open_kwargs["input_device_index"] = self.input_device_index
+
+            self._stream = self._pyaudio.open(**open_kwargs)
             self._stream.start_stream()
         except Exception as e:
             logger.error(f"Failed to start audio stream: {e}")
-            # Use fallback - simulate with queue
             self._stream = None
 
     async def _stop_audio_stream(self) -> None:
@@ -295,11 +380,15 @@ class WakeWordEngine:
         if self._stream:
             self._stream.stop_stream()
             self._stream.close()
-        if hasattr(self, '_pyaudio'):
+            self._stream = None
+        if hasattr(self, "_pyaudio"):
             self._pyaudio.terminate()
+            delattr(self, "_pyaudio")
 
     def _audio_callback(self, in_data, frame_count, time_info, status):
         """PyAudio callback for audio input."""
+        import pyaudio
+
         audio_data = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32767.0
         loop = getattr(self, "_loop", None)
         if loop and not loop.is_closed():
@@ -311,25 +400,43 @@ class WakeWordEngine:
             loop.call_soon_threadsafe(_enqueue)
         return (None, pyaudio.paContinue)
 
+    def _passes_energy_gate(self, audio_chunk: np.ndarray) -> bool:
+        """Cheap RMS energy gate to skip neural inference on silent frames in low-CPU mode."""
+        if not self.low_cpu_mode or self.energy_gate_threshold <= 0.0:
+            return True
+        if len(audio_chunk) == 0:
+            return False
+        rms = float(np.sqrt(np.mean(np.square(audio_chunk))))
+        return rms >= self.energy_gate_threshold
+
+    async def process_chunk(self, audio_chunk: np.ndarray) -> list[WakeEvent]:
+        """Process a single audio chunk through configured detectors (with low-CPU gating)."""
+        if not self._passes_energy_gate(audio_chunk):
+            return []
+
+        events: list[WakeEvent] = []
+        if self.enable_clap:
+            clap_event = self.clap_detector.process_audio(audio_chunk)
+            if clap_event:
+                events.append(clap_event)
+        if self.enable_phrase:
+            phrase_event = self.phrase_detector.process_audio(audio_chunk)
+            if phrase_event:
+                events.append(phrase_event)
+
+        for ev in events:
+            await self._emit_event(ev)
+        return events
+
     async def _process_loop(self) -> None:
         """Main processing loop."""
         while self._running:
             try:
-                # Get audio chunk
                 audio_chunk = await asyncio.wait_for(
                     self._audio_queue.get(),
                     timeout=0.1,
                 )
-
-                # Process with both detectors
-                clap_event = self.clap_detector.process_audio(audio_chunk)
-                phrase_event = self.phrase_detector.process_audio(audio_chunk)
-
-                # Emit events
-                for event in [clap_event, phrase_event]:
-                    if event:
-                        await self._emit_event(event)
-
+                await self.process_chunk(audio_chunk)
             except asyncio.TimeoutError:
                 continue
             except asyncio.CancelledError:
@@ -349,20 +456,28 @@ class WakeWordEngine:
             except Exception as e:
                 logger.error(f"Wake callback error: {e}")
 
-    # Manual trigger for testing
     def trigger_manual(self) -> WakeEvent:
+        """Manually trigger a wake event (safe in sync or async contexts)."""
         event = WakeEvent(
             source=WakeSource.MANUAL,
             confidence=1.0,
             timestamp=time.time(),
         )
-        asyncio.create_task(self._emit_event(event))
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._emit_event(event))
+        except RuntimeError:
+            pass
         return event
 
     def get_status(self) -> dict:
         return {
             "running": self._running,
-            "phrase_detector_enabled": self.phrase_detector._enabled,
+            "low_cpu_mode": self.low_cpu_mode,
+            "energy_gate_threshold": self.energy_gate_threshold,
+            "input_device_index": self.input_device_index,
+            "phrase_detector_enabled": self.phrase_detector._enabled and self.enable_phrase,
+            "clap_detector_enabled": self.enable_clap,
             "clap_detector_threshold": self.clap_detector.threshold,
             "sample_rate": self.sample_rate,
         }
@@ -401,6 +516,7 @@ __all__ = [
     "PhraseDetector",
     "WakeEvent",
     "WakeSource",
+    "list_audio_input_devices",
     "get_wake_word_engine",
     "init_wake_word_engine",
     "shutdown_wake_word_engine",

@@ -1,8 +1,7 @@
 """
 JARVIS OMEGA - Procedural Memory
 =================================
-Skills, procedures, and learned behaviors storage.
-Stores executable knowledge: how to perform tasks, use tools, workflows.
+Skills, procedures, and learned behaviors storage with strict user_id isolation.
 """
 
 from __future__ import annotations
@@ -10,10 +9,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
+from .memory_manager import (
+    MemoryEntry,
+    MemoryTier,
+    compute_content_hash,
+    normalize_user_id,
+)
 
 logger = logging.getLogger("jarvis.memory.procedural")
 
@@ -30,12 +38,14 @@ class ProceduralConfig:
 class ProceduralMemory:
     """
     Procedural memory for skills, procedures, and learned behaviors.
-    Stores executable knowledge: how to perform tasks, use tools, workflows.
+    Stores executable knowledge scoped per user_id.
     """
 
     def __init__(self, config: dict | None = None):
-        self.config = ProceduralConfig(**(config or {}))
-        self._store: dict[str, Any] = {}
+        valid_keys = {f.name for f in fields(ProceduralConfig)}
+        filtered = {k: v for k, v in (config or {}).items() if k in valid_keys}
+        self.config = ProceduralConfig(**filtered)
+        self._store: dict[str, dict[str, Any]] = {}
         self._skill_index: dict[str, list[str]] = {}  # category -> skill_ids
         self._storage_path = Path(self.config.storage_path)
         self._storage_path.mkdir(parents=True, exist_ok=True)
@@ -60,7 +70,7 @@ class ProceduralMemory:
         store_file = self._storage_path / "procedural_store.json"
         if store_file.exists():
             try:
-                with open(store_file) as f:
+                with open(store_file, encoding="utf-8") as f:
                     data = json.load(f)
                     self._store = data.get("skills", {})
                     self._skill_index = data.get("index", {})
@@ -76,21 +86,68 @@ class ProceduralMemory:
                 "index": self._skill_index,
                 "saved_at": time.time(),
             }
-            with open(store_file, "w") as f:
+            with open(store_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, default=str)
         except Exception as e:
             logger.error(f"Failed to save procedural store: {e}")
 
     # -------------------------------------------------------------------------
+    # CONVERSION HELPERS
+    # -------------------------------------------------------------------------
+
+    def _skill_to_entry(self, skill: dict[str, Any]) -> MemoryEntry:
+        return MemoryEntry(
+            entry_id=skill["entry_id"],
+            tier=MemoryTier.PROCEDURAL,
+            content=skill["description"],
+            metadata={
+                "skill_name": skill["name"],
+                "category": skill["category"],
+                "steps": skill["steps"],
+                "parameters": skill["parameters"],
+                "preconditions": skill["preconditions"],
+                "postconditions": skill["postconditions"],
+                "tools_required": skill["tools_required"],
+                "code": skill["code"],
+                "language": skill["language"],
+                "examples": skill["examples"],
+                "version": skill["version"],
+            },
+            timestamp=float(skill.get("timestamp", time.time())),
+            importance=float(skill.get("importance", 0.5)),
+            access_count=int(skill.get("access_count", 0)),
+            last_accessed=float(skill.get("last_accessed", skill.get("timestamp", time.time()))),
+            expires_at=skill.get("expires_at"),
+            source=skill.get("source", "user"),
+            tags=list(skill.get("tags", [])),
+            user_id=normalize_user_id(skill.get("user_id", "default")),
+            provenance=skill.get("provenance", "user_input"),
+            created_by_agent=skill.get("created_by_agent"),
+            content_hash=skill.get("content_hash", ""),
+        )
+
+    # -------------------------------------------------------------------------
     # CORE OPERATIONS
     # -------------------------------------------------------------------------
 
-    async def store(self, entry: Any) -> bool:
+    async def store(self, entry: MemoryEntry) -> bool:
         """Store procedural skill."""
-        skill_id = entry.entry_id
+        entry.tier = MemoryTier.PROCEDURAL
+        entry.user_id = normalize_user_id(getattr(entry, "user_id", "default"))
+        if not entry.content_hash:
+            entry.content_hash = compute_content_hash(entry.content)
 
+        skill_id = entry.entry_id
         skill_data = {
             "entry_id": skill_id,
+            "user_id": entry.user_id,
+            "provenance": entry.provenance,
+            "created_by_agent": entry.created_by_agent,
+            "expires_at": entry.expires_at,
+            "content_hash": entry.content_hash,
+            "source": entry.source,
+            "access_count": entry.access_count,
+            "last_accessed": entry.last_accessed,
             "name": entry.metadata.get("skill_name", entry.content[:50]),
             "description": entry.content,
             "category": entry.metadata.get("category", "general"),
@@ -105,7 +162,7 @@ class ProceduralMemory:
             "version": entry.metadata.get("version", "1.0"),
             "author": entry.metadata.get("author", "system"),
             "importance": entry.importance,
-            "tags": entry.tags,
+            "tags": list(entry.tags),
             "timestamp": entry.timestamp,
             "updated_at": time.time(),
             "execution_count": 0,
@@ -125,35 +182,39 @@ class ProceduralMemory:
         if skill_id not in self._skill_index[category]:
             self._skill_index[category].append(skill_id)
 
-    async def get_by_id(self, entry_id: str) -> Any | None:
-        """Get skill by ID."""
+    async def get_by_id(
+        self,
+        entry_id: str,
+        user_id: str = "default",
+    ) -> MemoryEntry | None:
+        """Get skill by ID strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
         if entry_id in self._store:
-            skill = self._store[entry_id]
-            return self._skill_to_entry(skill)
+            entry = self._skill_to_entry(self._store[entry_id])
+            if entry.user_id != uid:
+                return None
+            if entry.is_expired():
+                await self.delete(entry_id, user_id=uid)
+                return None
+            return entry
         return None
 
-    def _skill_to_entry(self, skill: dict) -> Any:
-        from memory.memory_manager import MemoryEntry
-        return MemoryEntry(
-            entry_id=skill["entry_id"],
-            content=skill["description"],
-            metadata={
-                "skill_name": skill["name"],
-                "category": skill["category"],
-                "steps": skill["steps"],
-                "parameters": skill["parameters"],
-                "preconditions": skill["preconditions"],
-                "postconditions": skill["postconditions"],
-                "tools_required": skill["tools_required"],
-                "code": skill["code"],
-                "language": skill["language"],
-                "examples": skill["examples"],
-                "version": skill["version"],
-            },
-            timestamp=skill["timestamp"],
-            importance=skill["importance"],
-            tags=skill["tags"],
-        )
+    async def find_by_content_hash(
+        self,
+        content_hash: str,
+        user_id: str = "default",
+    ) -> MemoryEntry | None:
+        """Find a non-expired skill by content_hash within user_id."""
+        uid = normalize_user_id(user_id)
+        for skill in self._store.values():
+            entry = self._skill_to_entry(skill)
+            if (
+                entry.user_id == uid
+                and entry.content_hash == content_hash
+                and not entry.is_expired()
+            ):
+                return entry
+        return None
 
     async def search(
         self,
@@ -161,26 +222,26 @@ class ProceduralMemory:
         limit: int = 10,
         min_importance: float = 0.0,
         tags: list[str] | None = None,
-    ) -> list[Any]:
-        """Search skills by name, description, or category."""
-        from memory.memory_manager import MemoryEntry
-
+        user_id: str = "default",
+    ) -> list[MemoryEntry]:
+        """Search skills strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
         query_lower = query.lower()
-        results = []
+        results: list[MemoryEntry] = []
 
-        for skill_id, skill in self._store.items():
-            if skill["importance"] < min_importance:
+        for skill in self._store.values():
+            entry = self._skill_to_entry(skill)
+            if entry.user_id != uid or entry.is_expired():
+                continue
+            if entry.importance < min_importance:
+                continue
+            if tags and not any(tag in entry.tags for tag in tags):
                 continue
 
-            if tags and not any(tag in skill["tags"] for tag in tags):
-                continue
-
-            # Search in name, description, category
             searchable = f"{skill['name']} {skill['description']} {skill['category']}".lower()
-            if query_lower in searchable:
-                results.append(self._skill_to_entry(skill))
+            if not query_lower or query_lower in searchable:
+                results.append(entry)
 
-        # Sort by relevance (exact matches first), then importance
         results.sort(
             key=lambda e: (
                 query_lower in e.metadata.get("skill_name", "").lower(),
@@ -188,120 +249,160 @@ class ProceduralMemory:
             ),
             reverse=True,
         )
-
         return results[:limit]
 
-    async def get_by_category(self, category: str, limit: int = 50) -> list[Any]:
-        """Get all skills in a category."""
-        from memory.memory_manager import MemoryEntry
-
+    async def get_by_category(
+        self,
+        category: str,
+        limit: int = 50,
+        user_id: str = "default",
+    ) -> list[MemoryEntry]:
+        """Get all skills in a category for user_id."""
+        uid = normalize_user_id(user_id)
         skill_ids = self._skill_index.get(category, [])
-        skills = []
-        for sid in skill_ids[:limit]:
+        skills: list[MemoryEntry] = []
+        for sid in skill_ids:
             if sid in self._store:
-                skills.append(self._skill_to_entry(self._store[sid]))
+                entry = self._skill_to_entry(self._store[sid])
+                if entry.user_id == uid and not entry.is_expired():
+                    skills.append(entry)
+                    if len(skills) >= limit:
+                        break
         return skills
 
-    async def update(self, entry_id: str, updates: dict) -> bool:
-        """Update skill."""
-        if entry_id in self._store:
-            skill = self._store[entry_id]
+    async def update(
+        self,
+        entry_id: str,
+        updates: dict,
+        user_id: str = "default",
+    ) -> bool:
+        """Update skill strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        if entry_id not in self._store:
+            return False
 
-            # Handle category change
-            old_category = skill["category"]
-            new_category = updates.get("category", old_category)
+        skill = self._store[entry_id]
+        if normalize_user_id(skill.get("user_id", "default")) != uid:
+            return False
 
-            # Update fields
-            for key, value in updates.items():
-                if key in skill or key in ["name", "description", "category", "steps", "parameters", "code"]:
-                    if key == "category":
-                        skill["category"] = value
-                    elif key == "name":
-                        skill["name"] = value
-                    elif key == "description":
-                        skill["description"] = value
-                    elif key == "steps":
-                        skill["steps"] = value
-                    elif key == "parameters":
-                        skill["parameters"] = value
-                    elif key == "code":
-                        skill["code"] = value
-                    elif key == "language":
-                        skill["language"] = value
-                    elif key == "examples":
-                        skill["examples"] = value
-                    elif key == "version":
-                        skill["version"] = value
-                    elif key == "importance":
-                        skill["importance"] = value
-                    elif key == "tags":
-                        skill["tags"] = value
-                    elif key in skill:
-                        skill[key] = value
+        old_category = skill["category"]
+        new_category = updates.get("category", old_category)
 
-            # Update index if category changed
-            if new_category != old_category:
-                if skill_id in self._skill_index.get(old_category, []):
-                    self._skill_index[old_category].remove(skill_id)
-                self._update_index(entry_id, new_category)
+        for key, value in updates.items():
+            if key == "user_id":
+                continue
+            if key == "content":
+                skill["description"] = value
+                skill["content_hash"] = compute_content_hash(str(value))
+            elif key in skill or key in ["name", "description", "category", "steps", "parameters", "code"]:
+                skill[key] = value
 
-            skill["updated_at"] = time.time()
+        if new_category != old_category:
+            if entry_id in self._skill_index.get(old_category, []):
+                self._skill_index[old_category].remove(entry_id)
+            self._update_index(entry_id, new_category)
+
+        skill["updated_at"] = time.time()
+        skill["last_accessed"] = time.time()
+        await self._save_store()
+        return True
+
+    async def delete(self, entry_id: str, user_id: str = "default") -> bool:
+        """Delete skill strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        if entry_id not in self._store:
+            return False
+
+        skill = self._store[entry_id]
+        if normalize_user_id(skill.get("user_id", "default")) != uid:
+            return False
+
+        category = skill["category"]
+        if category in self._skill_index:
+            self._skill_index[category] = [s for s in self._skill_index[category] if s != entry_id]
+        del self._store[entry_id]
+        await self._save_store()
+        return True
+
+    async def delete_user_memories(self, user_id: str) -> int:
+        """Delete all procedural skills owned by user_id."""
+        uid = normalize_user_id(user_id)
+        to_delete = [
+            eid for eid, skill in self._store.items()
+            if normalize_user_id(skill.get("user_id", "default")) == uid
+        ]
+        for eid in to_delete:
+            skill = self._store.pop(eid)
+            cat = skill.get("category", "general")
+            if cat in self._skill_index:
+                self._skill_index[cat] = [s for s in self._skill_index[cat] if s != eid]
+        if to_delete:
             await self._save_store()
-            return True
-        return False
+        return len(to_delete)
 
-    async def delete(self, entry_id: str) -> bool:
-        """Delete skill."""
-        if entry_id in self._store:
-            skill = self._store[entry_id]
-            category = skill["category"]
-            if category in self._skill_index:
-                self._skill_index[category] = [s for s in self._skill_index[category] if s != entry_id]
-            del self._store[entry_id]
+    async def purge_expired(self, now: float | None = None) -> int:
+        """Remove all expired procedural entries."""
+        current = time.time() if now is None else now
+        expired = [
+            eid for eid, skill in self._store.items()
+            if self._skill_to_entry(skill).is_expired(current)
+        ]
+        for eid in expired:
+            skill = self._store.pop(eid)
+            cat = skill.get("category", "general")
+            if cat in self._skill_index:
+                self._skill_index[cat] = [s for s in self._skill_index[cat] if s != eid]
+        if expired:
             await self._save_store()
-            return True
-        return False
+        return len(expired)
+
+    async def get_all_entries(self, user_id: str | None = None) -> list[MemoryEntry]:
+        """Return all non-expired entries (optionally filtered by user_id)."""
+        uid = normalize_user_id(user_id) if user_id is not None else None
+        entries: list[MemoryEntry] = []
+        for skill in self._store.values():
+            entry = self._skill_to_entry(skill)
+            if entry.is_expired():
+                continue
+            if uid is not None and entry.user_id != uid:
+                continue
+            entries.append(entry)
+        return entries
 
     async def execute_skill(
         self,
         skill_id: str,
         parameters: dict | None = None,
         context: dict | None = None,
+        user_id: str = "default",
     ) -> dict:
-        """Execute a stored skill."""
+        """Execute a stored skill owned by user_id."""
+        uid = normalize_user_id(user_id)
         skill = self._store.get(skill_id)
-        if not skill:
+        if not skill or normalize_user_id(skill.get("user_id", "default")) != uid:
             return {"success": False, "error": "Skill not found"}
 
-        # Update execution stats
         skill["execution_count"] = skill.get("execution_count", 0) + 1
-
-        # Prepare execution context
         exec_params = {**skill["parameters"], **(parameters or {})}
         exec_context = {**(context or {}), "skill": skill["name"]}
 
-        # Check preconditions
         for precondition in skill.get("preconditions", []):
             if not self._check_precondition(precondition, exec_context):
                 return {"success": False, "error": f"Precondition failed: {precondition}"}
 
-        # Execute based on language
         result = {"success": False, "output": None, "error": None}
-
         try:
             if skill["language"] == "python" and skill["code"]:
                 result = await self._execute_python(skill["code"], exec_params, exec_context)
             elif skill["language"] == "javascript" and skill["code"]:
                 result = await self._execute_javascript(skill["code"], exec_params, exec_context)
             elif skill["steps"]:
-                result = await self._execute_steps(skill["steps"], exec_params, exec_context)
+                result = await self._execute_steps(skill["steps"], exec_params, exec_context, user_id=uid)
             else:
                 result = {"success": False, "error": "No executable code or steps"}
-
         except Exception as e:
             result = {"success": False, "error": str(e)}
 
-        # Update success stats
         if result["success"]:
             skill["success_count"] = skill.get("success_count", 0) + 1
         skill["success_rate"] = skill.get("success_count", 0) / max(1, skill.get("execution_count", 1))
@@ -310,10 +411,8 @@ class ProceduralMemory:
         return result
 
     def _check_precondition(self, precondition: str, context: dict) -> bool:
-        """Check if precondition is met."""
-        # Simple evaluation - in production, use a proper expression evaluator
         try:
-            return eval(precondition, {"__builtins__": {}}, context)
+            return bool(eval(precondition, {"__builtins__": {}}, context))
         except Exception:
             return False
 
@@ -323,11 +422,8 @@ class ProceduralMemory:
         params: dict,
         context: dict,
     ) -> dict:
-        """Execute Python code."""
-        import subprocess
         import tempfile
 
-        # Prepare execution script
         script = f"""
 import json
 import sys
@@ -338,10 +434,8 @@ context = {json.dumps(context)}
 result = {{"success": False, "output": None, "error": None}}
 
 try:
-    # User code
 {chr(10).join('    ' + line for line in code.split(chr(10)))}
 
-    # If code doesn't set result, capture last expression
     if 'result' not in locals():
         result = {{"success": True, "output": "Code executed"}}
 except Exception as e:
@@ -356,7 +450,8 @@ print(json.dumps(result))
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, script_path,
+                sys.executable,
+                script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -382,8 +477,6 @@ print(json.dumps(result))
                 pass
 
     async def _execute_javascript(self, code: str, params: dict, context: dict) -> dict:
-        """Execute JavaScript code (Node.js)."""
-        import subprocess
         import tempfile
 
         script = f"""
@@ -408,7 +501,8 @@ console.log(JSON.stringify(result));
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "node", script_path,
+                "node",
+                script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -438,40 +532,52 @@ console.log(JSON.stringify(result));
         steps: list[dict],
         params: dict,
         context: dict,
+        user_id: str = "default",
     ) -> dict:
-        """Execute procedural steps."""
         results = []
         for i, step in enumerate(steps):
             action = step.get("action")
             step_params = {**params, **step.get("parameters", {})}
-
             if action == "call_skill":
-                sub_result = await self.execute_skill(step["skill_id"], step_params, context)
+                sub_result = await self.execute_skill(
+                    step["skill_id"], step_params, context, user_id=user_id
+                )
                 results.append(sub_result)
                 if not sub_result["success"]:
-                    return {"success": False, "error": f"Step {i+1} failed: {sub_result.get('error')}", "step_results": results}
-
+                    return {
+                        "success": False,
+                        "error": f"Step {i+1} failed: {sub_result.get('error')}",
+                        "step_results": results,
+                    }
         return {"success": True, "output": results}
 
-    async def get_recent(self, limit: int = 10) -> list[Any]:
-        skills = list(self._store.values())
-        skills.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
-        return [self._skill_to_entry(s) for s in skills[:limit]]
+    async def get_recent(
+        self,
+        limit: int = 10,
+        user_id: str = "default",
+    ) -> list[MemoryEntry]:
+        uid = normalize_user_id(user_id)
+        entries = await self.get_all_entries(user_id=uid)
+        entries.sort(key=lambda x: x.timestamp, reverse=True)
+        return entries[:limit]
 
     async def get_consolidation_candidates(
         self,
         limit: int = 100,
         min_importance: float = 0.7,
-    ) -> list[Any]:
-        candidates = []
-        for skill in self._store.values():
-            if skill["importance"] >= min_importance:
-                candidates.append(self._skill_to_entry(skill))
+        user_id: str | None = None,
+    ) -> list[MemoryEntry]:
+        uid = normalize_user_id(user_id) if user_id is not None else None
+        candidates = [
+            e for e in await self.get_all_entries(user_id=uid)
+            if e.importance >= min_importance
+        ]
         candidates.sort(key=lambda e: e.importance, reverse=True)
         return candidates[:limit]
 
     async def get_stats(self) -> dict:
         return {
+            "entry_count": len(self._store),
             "total_skills": len(self._store),
             "categories": len(self._skill_index),
             "skills_by_category": {k: len(v) for k, v in self._skill_index.items()},

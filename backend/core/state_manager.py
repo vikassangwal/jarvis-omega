@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -195,7 +196,7 @@ class StateManager:
         if not snapshot:
             return False
 
-        self._state = snapshot.data
+        self._state = copy.deepcopy(snapshot.data)
         self._version = snapshot.version
         self._mark_dirty()
         logger.info(f"Restored snapshot: {snapshot_id}")

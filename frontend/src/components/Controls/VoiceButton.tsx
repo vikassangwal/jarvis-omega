@@ -18,6 +18,8 @@ import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
+  ShieldOff,
+  ShieldCheck,
 } from 'lucide-react'
 import { getVoiceApi, type VoiceProfile, type VoicePreset } from '@/services/voiceApi'
 
@@ -28,12 +30,15 @@ interface VoiceButtonProps {
 }
 
 export function VoiceButton({ size = 'md', onClick, showLabel = true }: VoiceButtonProps) {
-  const { isListening, isSpeaking, isProcessing, voiceVolume } = useVegaStore((state) => ({
-    isListening: state.isListening,
-    isSpeaking: state.isSpeaking,
-    isProcessing: state.isProcessing,
-    voiceVolume: state.voiceVolume,
-  }))
+  const { isListening, isSpeaking, isProcessing, voiceVolume, mediaConsent, requestMediaConsent } =
+    useVegaStore((state) => ({
+      isListening: state.isListening,
+      isSpeaking: state.isSpeaking,
+      isProcessing: state.isProcessing,
+      voiceVolume: state.voiceVolume,
+      mediaConsent: state.mediaConsent,
+      requestMediaConsent: state.requestMediaConsent,
+    }))
 
   const [pulseScale, setPulseScale] = useState(1)
   const pulseRef = useRef<number | null>(null)
@@ -71,6 +76,10 @@ export function VoiceButton({ size = 'md', onClick, showLabel = true }: VoiceBut
   const state = getButtonState()
 
   const handleClick = () => {
+    if (!isListening && !mediaConsent.microphone) {
+      requestMediaConsent('microphone')
+      return
+    }
     if (onClick) {
       onClick()
     } else {
@@ -249,11 +258,22 @@ export function MicrophoneSelector({
 
 export function VoiceSettingsPanel() {
   const { settings, updateSettings, updateVoiceSettings } = useSettingsStore()
-  const { isListening, isSpeaking, isProcessing, addNotification } = useVegaStore((state) => ({
+  const {
+    isListening,
+    isSpeaking,
+    isProcessing,
+    addNotification,
+    mediaConsent,
+    requestMediaConsent,
+    revokeMediaConsent,
+  } = useVegaStore((state) => ({
     isListening: state.isListening,
     isSpeaking: state.isSpeaking,
     isProcessing: state.isProcessing,
     addNotification: state.addNotification,
+    mediaConsent: state.mediaConsent,
+    requestMediaConsent: state.requestMediaConsent,
+    revokeMediaConsent: state.revokeMediaConsent,
   }))
 
   const [selectedPreset, setSelectedPreset] = useState<string>('jarvis_classic')
@@ -840,6 +860,39 @@ export function VoiceSettingsPanel() {
           <label htmlFor="barge-in" className="text-sm text-vega-accent/70 cursor-pointer">
             Barge-in (interrupt while speaking)
           </label>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-2 border-t border-vega-border/40">
+          <div className="flex items-center gap-2 text-xs">
+            {mediaConsent.microphone ? (
+              <>
+                <ShieldCheck className="w-4 h-4 text-vega-green" />
+                <span className="text-vega-green">Microphone session consent granted</span>
+              </>
+            ) : (
+              <>
+                <ShieldOff className="w-4 h-4 text-vega-amber" />
+                <span className="text-vega-accent/70">Microphone requires explicit consent</span>
+              </>
+            )}
+          </div>
+          {mediaConsent.microphone ? (
+            <button
+              type="button"
+              onClick={() => revokeMediaConsent('microphone')}
+              className="px-2.5 py-1 rounded-lg border border-vega-red/40 bg-vega-red/15 text-xs text-vega-red hover:bg-vega-red/25 transition-colors"
+            >
+              Revoke Mic Consent
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => requestMediaConsent('microphone')}
+              className="px-2.5 py-1 rounded-lg border border-vega-accent/40 bg-vega-accent/15 text-xs text-vega-accent hover:bg-vega-accent/25 transition-colors"
+            >
+              Grant Mic Consent
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -1,7 +1,7 @@
 """
 JARVIS OMEGA - Short-term Memory
 =================================
-Immediate context memory with TTL and LRU eviction.
+Immediate context memory with TTL, LRU eviction, and strict user_id isolation.
 """
 
 from __future__ import annotations
@@ -10,10 +10,15 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, fields
+from typing import Any
 
-from memory.memory_manager import MemoryEntry, MemoryTier
+from .memory_manager import (
+    MemoryEntry,
+    MemoryTier,
+    compute_content_hash,
+    normalize_user_id,
+)
 
 logger = logging.getLogger("jarvis.memory.short_term")
 
@@ -27,13 +32,15 @@ class ShortTermConfig:
 
 class ShortTermMemory:
     """
-    Short-term memory with automatic expiration and LRU eviction.
+    Short-term memory with automatic expiration, LRU eviction, and user_id scoping.
     Used for immediate conversation context and recent interactions.
     """
 
     def __init__(self, config: dict | None = None):
-        self.config = ShortTermConfig(**(config or {}))
-        self._store: OrderedDict[str, Any] = OrderedDict()
+        valid_keys = {f.name for f in fields(ShortTermConfig)}
+        filtered = {k: v for k, v in (config or {}).items() if k in valid_keys}
+        self.config = ShortTermConfig(**filtered)
+        self._store: OrderedDict[str, MemoryEntry] = OrderedDict()
         self._timestamps: dict[str, float] = {}
         self._initialized = False
         self._cleanup_task: asyncio.Task | None = None
@@ -57,31 +64,65 @@ class ShortTermMemory:
     # CORE OPERATIONS
     # -------------------------------------------------------------------------
 
-    async def store(self, entry: Any) -> bool:
+    def _is_entry_expired(self, entry: MemoryEntry, now: float | None = None) -> bool:
+        current = time.time() if now is None else now
+        if entry.is_expired(current):
+            return True
+        ts = self._timestamps.get(entry.entry_id, entry.timestamp)
+        return (current - ts) > self.config.ttl
+
+    async def store(self, entry: MemoryEntry) -> bool:
         """Store memory entry."""
-        # Move to end (most recent)
+        entry.tier = MemoryTier.SHORT_TERM
+        entry.user_id = normalize_user_id(getattr(entry, "user_id", "default"))
+        if not entry.content_hash:
+            entry.content_hash = compute_content_hash(entry.content)
+
         if entry.entry_id in self._store:
             self._store.move_to_end(entry.entry_id)
 
         self._store[entry.entry_id] = entry
         self._timestamps[entry.entry_id] = time.time()
 
-        # Enforce max entries
         if len(self._store) > self.config.max_entries:
             await self._evict_lru()
 
         return True
 
-    async def get_by_id(self, entry_id: str) -> Any | None:
-        """Get entry by ID."""
-        if entry_id in self._store:
-            # Update access time
-            self._store.move_to_end(entry_id)
-            self._timestamps[entry_id] = time.time()
-            entry = self._store[entry_id]
-            entry.access_count += 1
-            entry.last_accessed = time.time()
-            return entry
+    async def get_by_id(
+        self,
+        entry_id: str,
+        user_id: str = "default",
+    ) -> MemoryEntry | None:
+        """Get entry by ID strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
+        entry = self._store.get(entry_id)
+        if entry is None or entry.user_id != uid:
+            return None
+        if self._is_entry_expired(entry):
+            await self.delete(entry_id, user_id=uid)
+            return None
+
+        self._store.move_to_end(entry_id)
+        self._timestamps[entry_id] = time.time()
+        entry.access_count += 1
+        entry.last_accessed = time.time()
+        return entry
+
+    async def find_by_content_hash(
+        self,
+        content_hash: str,
+        user_id: str = "default",
+    ) -> MemoryEntry | None:
+        """Find a non-expired entry by content_hash within user_id."""
+        uid = normalize_user_id(user_id)
+        for entry in self._store.values():
+            if (
+                entry.user_id == uid
+                and entry.content_hash == content_hash
+                and not self._is_entry_expired(entry)
+            ):
+                return entry
         return None
 
     async def search(
@@ -90,47 +131,103 @@ class ShortTermMemory:
         limit: int = 10,
         min_importance: float = 0.0,
         tags: list[str] | None = None,
-    ) -> list[Any]:
-        """Search entries by content (simple text matching)."""
-        results = []
+        user_id: str = "default",
+    ) -> list[MemoryEntry]:
+        """Search entries by content strictly scoped to user_id."""
+        uid = normalize_user_id(user_id)
+        results: list[MemoryEntry] = []
         query_lower = query.lower()
 
         for entry in self._store.values():
+            if entry.user_id != uid or self._is_entry_expired(entry):
+                continue
             if entry.importance < min_importance:
                 continue
-
             if tags and not any(tag in entry.tags for tag in tags):
                 continue
-
-            if query_lower in entry.content.lower():
+            if not query_lower or query_lower in entry.content.lower():
                 results.append(entry)
 
-        # Sort by importance and recency
         results.sort(key=lambda e: (e.importance, e.timestamp), reverse=True)
         return results[:limit]
 
-    async def update(self, entry_id: str, updates: dict) -> bool:
-        """Update entry."""
-        if entry_id in self._store:
-            entry = self._store[entry_id]
-            for key, value in updates.items():
-                if hasattr(entry, key):
-                    setattr(entry, key, value)
-            entry.last_accessed = time.time()
-            return True
-        return False
+    async def update(
+        self,
+        entry_id: str,
+        updates: dict,
+        user_id: str = "default",
+    ) -> bool:
+        """Update entry strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        entry = self._store.get(entry_id)
+        if entry is None or entry.user_id != uid:
+            return False
 
-    async def delete(self, entry_id: str) -> bool:
-        """Delete entry."""
-        if entry_id in self._store:
-            del self._store[entry_id]
-            self._timestamps.pop(entry_id, None)
-            return True
-        return False
+        for key, value in updates.items():
+            if key == "user_id":
+                continue
+            if hasattr(entry, key):
+                setattr(entry, key, value)
+        if "content" in updates:
+            entry.content_hash = compute_content_hash(entry.content)
+        entry.last_accessed = time.time()
+        return True
 
-    async def get_recent(self, limit: int = 10) -> list[Any]:
-        """Get most recent entries."""
-        entries = list(self._store.values())[-limit:]
+    async def delete(self, entry_id: str, user_id: str = "default") -> bool:
+        """Delete entry strictly owned by user_id."""
+        uid = normalize_user_id(user_id)
+        entry = self._store.get(entry_id)
+        if entry is None or entry.user_id != uid:
+            return False
+
+        del self._store[entry_id]
+        self._timestamps.pop(entry_id, None)
+        return True
+
+    async def delete_user_memories(self, user_id: str) -> int:
+        """Remove all entries owned by user_id."""
+        uid = normalize_user_id(user_id)
+        to_delete = [eid for eid, e in self._store.items() if e.user_id == uid]
+        for eid in to_delete:
+            self._store.pop(eid, None)
+            self._timestamps.pop(eid, None)
+        return len(to_delete)
+
+    async def purge_expired(self, now: float | None = None) -> int:
+        """Remove all expired entries."""
+        current = time.time() if now is None else now
+        expired = [
+            eid for eid, entry in self._store.items()
+            if self._is_entry_expired(entry, current)
+        ]
+        for eid in expired:
+            self._store.pop(eid, None)
+            self._timestamps.pop(eid, None)
+        return len(expired)
+
+    async def get_all_entries(self, user_id: str | None = None) -> list[MemoryEntry]:
+        """Return all non-expired entries (optionally filtered by user_id)."""
+        uid = normalize_user_id(user_id) if user_id is not None else None
+        entries: list[MemoryEntry] = []
+        for entry in self._store.values():
+            if self._is_entry_expired(entry):
+                continue
+            if uid is not None and entry.user_id != uid:
+                continue
+            entries.append(entry)
+        return entries
+
+    async def get_recent(
+        self,
+        limit: int = 10,
+        user_id: str = "default",
+    ) -> list[MemoryEntry]:
+        """Get most recent non-expired entries for user_id."""
+        uid = normalize_user_id(user_id)
+        entries = [
+            e for e in self._store.values()
+            if e.user_id == uid and not self._is_entry_expired(e)
+        ][-limit:]
         entries.reverse()
         return entries
 
@@ -138,14 +235,23 @@ class ShortTermMemory:
         self,
         limit: int = 100,
         min_importance: float = 0.7,
-    ) -> list[Any]:
+        user_id: str | None = None,
+    ) -> list[MemoryEntry]:
         """Get candidates for promotion to working memory."""
-        candidates = []
+        uid = normalize_user_id(user_id) if user_id is not None else None
+        now = time.time()
+        candidates: list[MemoryEntry] = []
 
         for entry in self._store.values():
-            if (entry.importance >= min_importance and
-                entry.access_count > 2 and
-                time.time() - entry.timestamp > self.config.consolidate_after):
+            if self._is_entry_expired(entry, now):
+                continue
+            if uid is not None and entry.user_id != uid:
+                continue
+            if (
+                entry.importance >= min_importance
+                and entry.access_count > 2
+                and now - entry.timestamp > self.config.consolidate_after
+            ):
                 candidates.append(entry)
 
         candidates.sort(key=lambda e: e.importance, reverse=True)
@@ -178,7 +284,7 @@ class ShortTermMemory:
         """Periodic cleanup of expired entries."""
         while True:
             try:
-                await asyncio.sleep(60)  # Check every minute
+                await asyncio.sleep(60)
                 await self._cleanup_expired()
             except asyncio.CancelledError:
                 break
@@ -187,19 +293,9 @@ class ShortTermMemory:
 
     async def _cleanup_expired(self) -> None:
         """Remove expired entries."""
-        now = time.time()
-        expired = []
-
-        for entry_id, timestamp in self._timestamps.items():
-            if now - timestamp > self.config.ttl:
-                expired.append(entry_id)
-
-        for entry_id in expired:
-            self._store.pop(entry_id, None)
-            self._timestamps.pop(entry_id, None)
-
-        if expired:
-            logger.debug(f"Cleaned up {len(expired)} expired short-term entries")
+        removed = await self.purge_expired()
+        if removed:
+            logger.debug(f"Cleaned up {removed} expired short-term entries")
 
 
 def get_short_term_memory(config: dict | None = None) -> ShortTermMemory:

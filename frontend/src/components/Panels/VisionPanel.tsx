@@ -15,6 +15,7 @@ import {
   Square,
   Scan,
   AlertCircle,
+  ShieldOff,
 } from 'lucide-react'
 
 const API_BASE =
@@ -171,10 +172,22 @@ function normalizeVisionResponse(
 }
 
 export function VisionPanel() {
-  const { detections, addDetection, clearDetections } = useVegaStore((state) => ({
+  const {
+    detections,
+    addDetection,
+    clearDetections,
+    mediaConsent,
+    requestMediaConsent,
+    revokeMediaConsent,
+    setActiveVisionSource,
+  } = useVegaStore((state) => ({
     detections: state.detections,
     addDetection: state.addDetection,
     clearDetections: state.clearDetections,
+    mediaConsent: state.mediaConsent,
+    requestMediaConsent: state.requestMediaConsent,
+    revokeMediaConsent: state.revokeMediaConsent,
+    setActiveVisionSource: state.setActiveVisionSource,
   }))
   const safeDetections = useMemo(
     () => (Array.isArray(detections) ? detections : []),
@@ -202,6 +215,7 @@ export function VisionPanel() {
   const listRef = useRef<HTMLDivElement | null>(null)
   const analyzingRef = useRef(false)
   const frameTimestampsRef = useRef<number[]>([])
+  const pendingVisionActionRef = useRef<'webcam' | 'screen' | null>(null)
 
   const filteredDetections = useMemo(() => {
     if (filterType === 'all') return safeDetections
@@ -223,9 +237,10 @@ export function VisionPanel() {
     }
     frameTimestampsRef.current = []
     setActiveSource(null)
+    setActiveVisionSource(null)
     setFps(0)
     setLatestFrameDetections([])
-  }, [])
+  }, [setActiveVisionSource])
 
   const startCamera = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -243,10 +258,11 @@ export function VisionPanel() {
         track.onended = () => stopStream()
       })
       setActiveSource('webcam')
+      setActiveVisionSource('webcam')
     } catch (err) {
       setVisionError(err instanceof Error ? err.message : 'Unable to access camera.')
     }
-  }, [stopStream])
+  }, [setActiveVisionSource, stopStream])
 
   const startScreenCapture = useCallback(async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -264,10 +280,54 @@ export function VisionPanel() {
         track.onended = () => stopStream()
       })
       setActiveSource('screen')
+      setActiveVisionSource('screen')
     } catch (err) {
       setVisionError(err instanceof Error ? err.message : 'Screen capture was cancelled or denied.')
     }
-  }, [stopStream])
+  }, [setActiveVisionSource, stopStream])
+
+  const handleCameraClick = useCallback(() => {
+    if (!useVegaStore.getState().mediaConsent.webcam) {
+      pendingVisionActionRef.current = 'webcam'
+      requestMediaConsent('webcam')
+      return
+    }
+    void startCamera()
+  }, [requestMediaConsent, startCamera])
+
+  const handleScreenClick = useCallback(() => {
+    if (!useVegaStore.getState().mediaConsent.screen) {
+      pendingVisionActionRef.current = 'screen'
+      requestMediaConsent('screen')
+      return
+    }
+    void startScreenCapture()
+  }, [requestMediaConsent, startScreenCapture])
+
+  useEffect(() => {
+    const onConsentGranted = (event: Event) => {
+      const kind = (event as CustomEvent<{ kind?: string }>).detail?.kind
+      if (kind === 'webcam' && pendingVisionActionRef.current === 'webcam') {
+        pendingVisionActionRef.current = null
+        void startCamera()
+      } else if (kind === 'screen' && pendingVisionActionRef.current === 'screen') {
+        pendingVisionActionRef.current = null
+        void startScreenCapture()
+      }
+    }
+    const onConsentRevoked = (event: Event) => {
+      const kind = (event as CustomEvent<{ kind?: string }>).detail?.kind
+      if ((kind === 'webcam' && activeSource === 'webcam') || (kind === 'screen' && activeSource === 'screen')) {
+        stopStream()
+      }
+    }
+    window.addEventListener('jarvis:media-consent-granted', onConsentGranted)
+    window.addEventListener('jarvis:media-consent-revoked', onConsentRevoked)
+    return () => {
+      window.removeEventListener('jarvis:media-consent-granted', onConsentGranted)
+      window.removeEventListener('jarvis:media-consent-revoked', onConsentRevoked)
+    }
+  }, [activeSource, startCamera, startScreenCapture, stopStream])
 
   // Attach MediaStream to <video> whenever stream becomes active
   useEffect(() => {
@@ -427,6 +487,7 @@ export function VisionPanel() {
         streamRef.current.getTracks().forEach((track) => track.stop())
         streamRef.current = null
       }
+      useVegaStore.getState().setActiveVisionSource(null)
     }
   }, [])
 
@@ -481,7 +542,7 @@ export function VisionPanel() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void startCamera()}
+            onClick={handleCameraClick}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
               activeSource === 'webcam'
                 ? 'bg-vega-accent/20 border-vega-accent text-vega-accent'
@@ -494,7 +555,7 @@ export function VisionPanel() {
 
           <button
             type="button"
-            onClick={() => void startScreenCapture()}
+            onClick={handleScreenClick}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
               activeSource === 'screen'
                 ? 'bg-vega-accent/20 border-vega-accent text-vega-accent'
@@ -504,6 +565,30 @@ export function VisionPanel() {
             <Monitor className="w-3.5 h-3.5" />
             <span>Capture Screen</span>
           </button>
+
+          {mediaConsent.webcam && (
+            <button
+              type="button"
+              onClick={() => revokeMediaConsent('webcam')}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-vega-red/30 bg-vega-red/10 text-[11px] text-vega-red hover:bg-vega-red/20 transition-colors"
+              title="Revoke camera session consent"
+            >
+              <ShieldOff className="w-3 h-3" />
+              <span>Revoke Cam</span>
+            </button>
+          )}
+
+          {mediaConsent.screen && (
+            <button
+              type="button"
+              onClick={() => revokeMediaConsent('screen')}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-vega-red/30 bg-vega-red/10 text-[11px] text-vega-red hover:bg-vega-red/20 transition-colors"
+              title="Revoke screen capture session consent"
+            >
+              <ShieldOff className="w-3 h-3" />
+              <span>Revoke Screen</span>
+            </button>
+          )}
 
           {activeSource && (
             <>

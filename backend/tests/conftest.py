@@ -4,14 +4,42 @@ JARVIS OMEGA - Pytest Configuration
 Shared fixtures and configuration for tests.
 """
 
-import pytest
 import asyncio
 import sys
 from pathlib import Path
 
-# Add backend to path
-backend_path = Path(__file__).parent.parent
-sys.path.insert(0, str(backend_path))
+import pytest
+
+# Ensure backend directory is importable for top-level backend modules
+backend_path = Path(__file__).resolve().parent.parent
+if str(backend_path) not in sys.path:
+    sys.path.insert(0, str(backend_path))
+
+# Singleton attributes to reset across both ``module`` and ``backend.module`` namespaces
+_SINGLETON_TARGETS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
+    ("config", "ConfigManager", ("_instance", "_config")),
+    ("core.event_bus", None, ("_global_event_bus",)),
+    ("core.state_manager", None, ("_global_state_manager",)),
+    ("core.task_queue", None, ("_global_task_queue",)),
+    ("memory.memory_manager", None, ("_global_memory",)),
+    ("tools.tool_registry", None, ("_global_registry",)),
+    ("security.anonymizer", None, ("_default_anonymizer",)),
+)
+
+
+def _reset_target_singletons() -> None:
+    """Reset singleton globals on whichever import prefix is currently loaded."""
+    for module_name, class_name, attr_names in _SINGLETON_TARGETS:
+        for candidate_name in (module_name, f"backend.{module_name}"):
+            mod = sys.modules.get(candidate_name)
+            if mod is None:
+                continue
+            target_obj = getattr(mod, class_name, None) if class_name else mod
+            if target_obj is None:
+                continue
+            for attr in attr_names:
+                if hasattr(target_obj, attr):
+                    setattr(target_obj, attr, None)
 
 
 @pytest.fixture(scope="session")
@@ -24,46 +52,10 @@ def event_loop():
 
 @pytest.fixture(autouse=True)
 def reset_singletons():
-    """Reset singleton instances between tests."""
-    # Reset config manager
-    from backend.config import ConfigManager
-    ConfigManager._instance = None
-    ConfigManager._config = None
-
-    # Reset event bus
-    from backend.core.event_bus import _global_event_bus
-    import backend.core.event_bus
-    backend.core.event_bus._global_event_bus = None
-
-    # Reset state manager
-    from backend.core.state_manager import _global_state_manager
-    import backend.core.state_manager
-    backend.core.state_manager._global_state_manager = None
-
-    # Reset task queue
-    from backend.core.task_queue import _global_task_queue
-    import backend.core.task_queue
-    backend.core.task_queue._global_task_queue = None
-
-    # Reset memory manager
-    from backend.memory.memory_manager import _global_memory
-    import backend.memory.memory_manager
-    backend.memory.memory_manager._global_memory = None
-
-    # Reset tool registry
-    from backend.tools.tool_registry import _global_registry
-    import backend.tools.tool_registry
-    backend.tools.tool_registry._global_registry = None
-
-    # Reset anonymizer
-    from backend.security.anonymizer import _default_anonymizer
-    import backend.security.anonymizer
-    backend.security.anonymizer._default_anonymizer = None
-
+    """Reset singleton instances before and after each test."""
+    _reset_target_singletons()
     yield
-
-    # Cleanup after test
-    pass
+    _reset_target_singletons()
 
 
 # Pytest markers

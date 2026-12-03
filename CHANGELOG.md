@@ -5,6 +5,15 @@ All notable changes to JARVIS-OMEGA will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0-infinity] - 2026-12-03
+
+### Added
+- **JARVIS OMEGA ∞ Upgrade**:
+  - **P0 Security & Privacy**: Enabled authentication by default (`REQUIRE_AUTH=true`), centralized HTTP & WebSocket auth + RBAC (`user`/`operator`/`admin`), sliding-window rate limiting, live outbound PII anonymization middleware, protected `/api/voice/*` HTTP & WS routes, non-leaking opaque anonymizer tokens (`[EMAIL:tok_<hash>]`), fail-closed plugin sandbox + SHA-256/HMAC/Ed25519 manifest integrity checks, honest biometric liveness gating, hardened `src-tauri/tauri.conf.json` CSP, same-origin `Permissions-Policy`, and internal-only database/service ports in `docker-compose.prod.yml` + `docker-compose.lightweight.yml`.
+  - **P1 Reliability & Cleanup**: Consolidated duplicate orchestrator (`backend/core/orchestrator.py` → `backend/agents/orchestrator.py`), fixed `TaskQueue` handler registry/`enqueue_sync`/`get_running_tasks`, added deep-copy snapshots in `StateManager`, aligned `backend/tools` & `backend/agents` exports/tests, replaced fake `sandbox/factory.py` crashes with `LocalRestrictedSandbox` + capability reporting, hardened `MonetizerAgent` with HITL checks, and implemented real entity co-occurrence graph edges in `_build_graph_relations`.
+  - **P2 Reproducible Builds & Docs**: Added multi-stage non-root `backend/Dockerfile.prod`, pinned `backend/requirements.txt`, CPU-only `backend/requirements-lightweight.txt`, `backend/requirements.lock`, Alembic migration setup (`backend/alembic.ini` + `0001_initial_schema.py`), strict `frontend/package.json` lint/test scripts, root `README.md`, `docs/ARCHITECTURE.md`, and `docs/SECURITY.md`.
+  - **P3 8 GB RAM, 16-Agent Roster, Memory & HUD**: Added `AdaptiveResourceScheduler` (`backend/core/resource_scheduler.py`), typed 16-specialist roster (`backend/agents/specialists.py`) with non-bypassable 5-category HITL confirmation + audit log, mandatory `user_id` memory scoping/dedup/retention/JSON+Markdown export & wipe, CPU-friendly STT + barge-in + mic selector, and frontend `MemoryPanel`, `AgentTracePanel`, `DeviceControlPanel`, `MediaConsentModal`, plus live RAM pressure & active-recording indicators.
+
 ## [Unreleased]
 
 ### Added
