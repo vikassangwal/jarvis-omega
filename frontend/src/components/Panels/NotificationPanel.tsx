@@ -261,10 +261,11 @@ export function NotificationPanel() {
       switch (groupBy) {
         case 'type': key = n.type; break
         case 'source': key = n.source || 'system'; break
-        case 'time':
+        case 'time': {
           const date = new Date(n.timestamp)
           key = date.toLocaleDateString()
           break
+        }
         default: key = 'All'
       }
       if (!groups[key]) groups[key] = []

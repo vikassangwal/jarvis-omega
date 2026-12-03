@@ -4,10 +4,17 @@ JARVIS OMEGA - Three.js Scene Hook
 Custom hook for managing Three.js scene with React Three Fiber.
 */
 import { useRef, useEffect, useState, useCallback } from 'react'
-import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
-import { useVegaStore } from '@stores/vegaStore'
-import { useSettingsStore } from '@stores/settingsStore'
+
+const SCENE_CONFIG = {
+  backgroundColor: 0x0a0a0f,
+  fogColor: 0x0a0a0f,
+  fogNear: 1,
+  fogFar: 100,
+  cameraFov: 60,
+  cameraNear: 0.1,
+  cameraFar: 1000,
+}
 
 interface UseThreeSceneReturn {
   sceneRef: React.RefObject<THREE.Scene>
@@ -23,29 +30,17 @@ interface UseThreeSceneReturn {
 }
 
 export function useThreeScene(): UseThreeSceneReturn {
-  const { settings } = useSettingsStore()
-  const { hudMode, hudVisible } = useVegaStore()
-
   const sceneRef = useRef<THREE.Scene | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const composerRef = useRef<any>(null)
   const animationFrameRef = useRef<number | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const initializedRef = useRef(false)
   const [isInitialized, setIsInitialized] = useState(false)
 
-  const sceneConfig = {
-    backgroundColor: 0x0a0a0f,
-    fogColor: 0x0a0a0f,
-    fogNear: 1,
-    fogFar: 100,
-    cameraFov: 60,
-    cameraNear: 0.1,
-    cameraFar: 1000,
-  }
-
   const initScene = useCallback((container: HTMLDivElement) => {
-    if (isInitialized) return
+    if (initializedRef.current) return
 
     containerRef.current = container
     const width = container.clientWidth
@@ -53,16 +48,16 @@ export function useThreeScene(): UseThreeSceneReturn {
 
     // Create scene
     const scene = new THREE.Scene()
-    scene.background = new THREE.Color(sceneConfig.backgroundColor)
-    scene.fog = new THREE.Fog(sceneConfig.fogColor, sceneConfig.fogNear, sceneConfig.fogFar)
+    scene.background = new THREE.Color(SCENE_CONFIG.backgroundColor)
+    scene.fog = new THREE.Fog(SCENE_CONFIG.fogColor, SCENE_CONFIG.fogNear, SCENE_CONFIG.fogFar)
     sceneRef.current = scene
 
     // Create camera
     const camera = new THREE.PerspectiveCamera(
-      sceneConfig.cameraFov,
+      SCENE_CONFIG.cameraFov,
       width / height,
-      sceneConfig.cameraNear,
-      sceneConfig.cameraFar
+      SCENE_CONFIG.cameraNear,
+      SCENE_CONFIG.cameraFar
     )
     camera.position.set(0, 0, 5)
     camera.lookAt(0, 0, 0)
@@ -77,7 +72,7 @@ export function useThreeScene(): UseThreeSceneReturn {
     })
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-    renderer.setClearColor(sceneConfig.backgroundColor, 0)
+    renderer.setClearColor(SCENE_CONFIG.backgroundColor, 0)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
     renderer.toneMappingExposure = 1
     renderer.shadowMap.enabled = true
@@ -86,6 +81,7 @@ export function useThreeScene(): UseThreeSceneReturn {
 
     container.appendChild(renderer.domElement)
 
+    initializedRef.current = true
     setIsInitialized(true)
   }, [])
 
@@ -144,6 +140,7 @@ export function useThreeScene(): UseThreeSceneReturn {
       containerRef.current = null
     }
 
+    initializedRef.current = false
     setIsInitialized(false)
     console.log('Three.js scene disposed')
   }, [])

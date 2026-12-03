@@ -4,7 +4,7 @@ JARVIS OMEGA - Holographic HUD
 Main 3D HUD orchestration component that composes all HUD elements.
 */
 import * as THREE from 'three'
-import { useFrame, useThree } from '@react-three/fiber'
+import { useFrame } from '@react-three/fiber'
 import { useMemo } from 'react'
 import { AvatarCore } from './AvatarCore'
 import { AudioVisualizer } from './AudioVisualizer'
@@ -17,9 +17,8 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function HolographicHUD() {
-  const { scene, camera } = useThree()
   const { hudMode, hudVisible } = useVegaStore()
-  const { settings } = useSettingsStore()
+  useSettingsStore()
 
   const hudElements = useMemo(() => {
     if (!hudVisible) return []
@@ -42,7 +41,7 @@ export function HolographicHUD() {
   }, [hudVisible, hudMode])
 
   // Animation loop for HUD elements
-  useFrame((state, delta) => {
+  useFrame((state) => {
     // Global time for shaders
     if (state.clock) {
       // Global time uniform would be set here
@@ -60,9 +59,7 @@ export function HolographicHUD() {
 
 // HUD Camera rig for orthographic overlay
 export function HUDCamera() {
-  const { camera } = useThree()
-
-  const hudCamera = useMemo(() => {
+  useMemo(() => {
     const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000)
     cam.position.z = 10
     return cam
@@ -82,24 +79,4 @@ export function HUDLayer({ children }: { children: React.ReactNode }) {
       {children}
     </group>
   )
-}
-
-// Utility: World to screen coordinates
-export function worldToScreen(vector: THREE.Vector3, camera: THREE.Camera, renderer: THREE.WebGLRenderer) {
-  const vector2 = new THREE.Vector2()
-  vector.project(camera)
-  vector2.x = (vector.x * 0.5 + 0.5) * renderer.domElement.width
-  vector2.y = (-(vector.y - 1) * 0.5) * renderer.domElement.height
-  return vector2
-}
-
-// Utility: Screen to world coordinates
-export function screenToWorld(x: number, y: number, camera: THREE.Camera, renderer: THREE.WebGLRenderer) {
-  const mouse = new THREE.Vector2(
-    (x / renderer.domElement.width) * 2 - 1,
-    -(y / renderer.domElement.height) * 2 + 1
-  )
-  const ray = new THREE.Raycaster()
-  ray.setFromCamera(mouse, camera)
-  return ray
 }

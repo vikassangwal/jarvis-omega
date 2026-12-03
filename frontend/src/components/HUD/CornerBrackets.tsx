@@ -3,7 +3,7 @@ JARVIS OMEGA - Corner Brackets
 ==============================
 Animated corner brackets for HUD framing.
 */
-import { useFrame, useThree } from '@react-three/fiber'
+import { useFrame } from '@react-three/fiber'
 import { useMemo } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
@@ -14,24 +14,20 @@ export function CornerBrackets() {
   useSettingsStore()
 
   const bracketsGroup = useMemo(() => {
-    const bracketSize = 0.3
-    const bracketThickness = 0.02
     const bracketLength = 0.5
     const distance = 1.5
 
     const corners = [
-      { x: -distance, y: distance, rotation: 0 },      // Top-left
-      { x: distance, y: distance, rotation: -Math.PI / 2 },  // Top-right
-      { x: -distance, y: -distance, rotation: Math.PI / 2 }, // Bottom-left
-      { x: distance, y: -distance, rotation: Math.PI },      // Bottom-right
+      { x: -distance, y: distance },      // Top-left
+      { x: distance, y: distance },       // Top-right
+      { x: -distance, y: -distance },     // Bottom-left
+      { x: distance, y: -distance },      // Bottom-right
     ]
 
     const positions: number[] = []
 
-    corners.forEach((corner, i) => {
-      const { x, y, rotation } = corner
-      const cos = Math.cos(rotation)
-      const sin = Math.sin(rotation)
+    corners.forEach((corner) => {
+      const { x, y } = corner
 
       // Horizontal arm
       positions.push(
@@ -71,7 +67,7 @@ export function CornerBrackets() {
     const lines = brackets.children[0] as THREE.LineSegments | undefined
 
     if (lines && lines.material) {
-      ;(lines.material as THREE.LineBasicMaterial).opacity = 0.5 + Math.sin(time * 2) * 0.3
+      (lines.material as THREE.LineBasicMaterial).opacity = 0.5 + Math.sin(time * 2) * 0.3
       brackets.rotation.z = Math.sin(time * 0.5) * 0.02
     }
   })

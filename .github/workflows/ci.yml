@@ -52,7 +52,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Run cargo fmt
         run: cargo fmt --all -- --check || true
@@ -93,7 +93,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Run Rust tests
         run: cargo test --workspace --all-features || true
@@ -436,7 +436,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: "src-tauri -> target"
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --features mobile || true
@@ -518,6 +518,10 @@ jobs:
   security:
     name: Security Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

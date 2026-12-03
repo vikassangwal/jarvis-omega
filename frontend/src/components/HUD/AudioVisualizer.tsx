@@ -3,8 +3,8 @@ JARVIS OMEGA - Audio Visualizer
 ================================
 Real-time audio waveform and frequency visualization for voice feedback.
 */
-import { useFrame, useThree } from '@react-three/fiber'
-import { useMemo, useRef, useEffect } from 'react'
+import { useFrame } from '@react-three/fiber'
+import { useRef, useEffect } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
@@ -20,13 +20,10 @@ export function AudioVisualizer() {
 
   // Listen for audio data from voice engine
   useEffect(() => {
-    const handleAudioData = (data: Float32Array) => {
-      audioDataRef.current = data
+    // Subscribe to audio data events when WebSocket/event bus stream is attached
+    return () => {
+      audioDataRef.current = new Float32Array(0)
     }
-
-    // Subscribe to audio data events
-    // This would be connected via WebSocket/event bus
-    return () => {}
   }, [])
 
   // Animation

@@ -416,10 +416,14 @@ class VoiceApiClient {
     const reader = stream.getReader()
     const chunks: Uint8Array[] = []
 
-    while (true) {
+    let reading = true
+    while (reading) {
       const { done, value } = await reader.read()
-      if (done) break
-      if (value) chunks.push(value)
+      if (done) {
+        reading = false
+      } else if (value) {
+        chunks.push(value)
+      }
     }
 
     const allData = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0))

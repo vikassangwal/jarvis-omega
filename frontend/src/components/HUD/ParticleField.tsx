@@ -3,8 +3,8 @@ JARVIS OMEGA - Particle Field
 =============================
 Ambient particle system for HUD atmosphere.
 */
-import { useFrame, useThree } from '@react-three/fiber'
-import { useMemo, useRef } from 'react'
+import { useFrame } from '@react-three/fiber'
+import { useMemo } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'

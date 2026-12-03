@@ -3,7 +3,7 @@ JARVIS OMEGA - Status Rings
 ============================
 Animated status rings showing system health, agent activity, and network status.
 */
-import { useFrame, useThree } from '@react-three/fiber'
+import { useFrame } from '@react-three/fiber'
 import { useMemo } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
@@ -147,15 +147,13 @@ export function StatusRings() {
     })
 
     return group
-  }, [])
+  }, [ringData])
 
   // Update ring progress based on system metrics
   useFrame(() => {
     if (!ringsGroup || !hudVisible) return
 
-    const metrics = systemMetrics
-
-    ringData.forEach((data, index) => {
+    ringData.forEach((_data, index) => {
       let value = 0
       switch (ringData[index].label) {
         case 'CPU':

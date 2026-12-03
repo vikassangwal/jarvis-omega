@@ -176,7 +176,10 @@ export function VisionPanel() {
     addDetection: state.addDetection,
     clearDetections: state.clearDetections,
   }))
-  const safeDetections = Array.isArray(detections) ? detections : []
+  const safeDetections = useMemo(
+    () => (Array.isArray(detections) ? detections : []),
+    [detections]
+  )
   const [selectedDetection, setSelectedDetection] = useState<string | null>(null)
   const [filterType, setFilterType] = useState<string>('all')
   const [showOverlay, setShowOverlay] = useState(true)

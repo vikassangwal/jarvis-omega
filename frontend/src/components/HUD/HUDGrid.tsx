@@ -3,7 +3,7 @@ JARVIS OMEGA - HUD Grid
 =======================
 Perspective grid floor with glow lines for spatial reference.
 */
-import { useFrame, useThree } from '@react-three/fiber'
+import { useFrame } from '@react-three/fiber'
 import { useMemo } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
@@ -83,12 +83,12 @@ export function HUDGrid() {
     // Subtle grid pulse
     const mainGrid = grid.children[0] as THREE.GridHelper | undefined
     if (mainGrid && mainGrid.material) {
-      ;(mainGrid.material as THREE.Material).opacity = 0.1 + Math.sin(time * 2) * 0.05
+      (mainGrid.material as THREE.Material).opacity = 0.1 + Math.sin(time * 2) * 0.05
     }
 
     const subGrid = grid.children[1] as THREE.GridHelper | undefined
     if (subGrid && subGrid.material) {
-      ;(subGrid.material as THREE.Material).opacity = 0.03 + Math.sin(time * 3) * 0.02
+      (subGrid.material as THREE.Material).opacity = 0.03 + Math.sin(time * 3) * 0.02
     }
 
     // Axis pulse
@@ -97,7 +97,7 @@ export function HUDGrid() {
       axisGroup.children.forEach((axis, i) => {
         const line = axis as THREE.Line
         if (line.material) {
-          ;(line.material as THREE.Material).opacity = 0.3 + Math.sin(time * 4 + i) * 0.2
+          (line.material as THREE.Material).opacity = 0.3 + Math.sin(time * 4 + i) * 0.2
         }
       })
     }

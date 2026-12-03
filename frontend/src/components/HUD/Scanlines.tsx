@@ -3,7 +3,7 @@ JARVIS OMEGA - Scanlines Effect
 ===============================
 CRT-style scanline overlay for retro-futuristic HUD aesthetic.
 */
-import { useFrame, useThree } from '@react-three/fiber'
+import { useFrame } from '@react-three/fiber'
 import { useMemo } from 'react'
 import * as THREE from 'three'
 import { useVegaStore } from '@stores/vegaStore'
@@ -97,7 +97,6 @@ export function Scanlines() {
 
 // Alternative: Shader-based scanlines for better performance
 export function ScanlinesShader() {
-  const { scene } = useThree()
   const { hudVisible, hudMode } = useVegaStore()
 
   const scanlineMaterial = useMemo(() => {
