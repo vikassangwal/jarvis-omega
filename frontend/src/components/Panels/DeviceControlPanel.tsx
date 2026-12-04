@@ -196,8 +196,15 @@ export function DeviceControlPanel() {
           d.kind.toLowerCase()
         )
       )
+      const smartHomeMeta =
+        !Array.isArray(data) &&
+        data?.smart_home_bridge &&
+        typeof data.smart_home_bridge === 'object'
+          ? (data.smart_home_bridge as Record<string, unknown>)
+          : null
       const explicitBridge = Boolean(
-        !Array.isArray(data) && (data?.bridge_configured || data?.smart_home_bridge)
+        !Array.isArray(data) &&
+          (data?.bridge_configured === true || smartHomeMeta?.configured === true)
       )
 
       setPairedNodes(parsed)

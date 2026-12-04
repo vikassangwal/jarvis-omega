@@ -239,21 +239,23 @@ export function TaskPanel() {
   return (
     <div className="flex flex-col h-full glass-panel overflow-hidden">
       {/* Header */}
-      <div className="panel-header">
-        <div className="flex items-center gap-3">
-          <div className="p-2 rounded-lg bg-vega-gold/20">
-            <Kanban className="w-5 h-5 text-vega-gold" />
-          </div>
-          <div>
-            <h3 className="panel-title">Tasks</h3>
-            <p className="text-xs text-vega-accent/60">{tasks.length} tasks</p>
+      <div className="panel-header flex-col items-stretch gap-2">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="p-2 rounded-lg bg-vega-gold/20 shrink-0">
+              <Kanban className="w-4 h-4 text-vega-gold" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="panel-title">Tasks</h3>
+              <p className="text-xs text-vega-accent/60">{tasks.length} tasks</p>
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <select
             value={filterStatus || 'all'}
             onChange={(e) => setFilterStatus(e.target.value === 'all' ? null : e.target.value)}
-            className="input-primary text-xs py-1 px-2"
+            className="input-primary text-xs py-1 px-2 min-w-0 flex-1"
           >
             <option value="all">All Status</option>
             <option value="pending">Backlog</option>
@@ -264,7 +266,7 @@ export function TaskPanel() {
           <select
             value={filterPriority || 'all'}
             onChange={(e) => setFilterPriority(e.target.value === 'all' ? null : e.target.value)}
-            className="input-primary text-xs py-1 px-2"
+            className="input-primary text-xs py-1 px-2 min-w-0 flex-1"
           >
             <option value="all">All Priority</option>
             <option value="urgent">Urgent</option>
@@ -272,14 +274,14 @@ export function TaskPanel() {
             <option value="medium">Medium</option>
             <option value="low">Low</option>
           </select>
-          <div className="relative">
-            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-4 h-4 text-vega-accent/40" />
+          <div className="relative flex-1 min-w-[120px] w-full">
+            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-vega-accent/40" />
             <input
               type="text"
               placeholder="Search tasks..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-8 pr-8 py-1.5 text-xs bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-lg text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 w-48"
+              className="pl-7 pr-2 py-1 text-xs bg-vega-bg/80 backdrop-blur-sm border border-vega-border/50 rounded-lg text-white placeholder-vega-accent/30 focus:outline-none focus:ring-2 focus:ring-vega-accent/50 w-full"
             />
           </div>
         </div>

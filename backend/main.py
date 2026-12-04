@@ -2383,6 +2383,8 @@ async def list_devices(
 def _resolve_scope_user_id(claims: AuthClaims, requested_user_id: str | None) -> str:
     """Resolve user_id scope, blocking non-admin cross-user access with HTTP 403."""
     cleaned = requested_user_id.strip() if isinstance(requested_user_id, str) else ""
+    if claims.subject == "dev_local" and not get_settings().require_auth:
+        return cleaned or "jarvis_user"
     if not cleaned or cleaned == claims.subject:
         return claims.subject
     if claims.role != "admin":

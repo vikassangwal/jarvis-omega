@@ -325,21 +325,46 @@ export function NotificationPanel() {
   return (
     <div className="flex flex-col h-full glass-panel overflow-hidden">
       {/* Header */}
-      <div className="panel-header">
-        <div className="flex items-center gap-3">
-          <div className="p-2 rounded-lg bg-vega-accent/20">
-            <Bell className="w-5 h-5 text-vega-accent" />
+      <div className="panel-header flex-col items-stretch gap-2">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="p-2 rounded-lg bg-vega-accent/20 shrink-0">
+              <Bell className="w-4 h-4 text-vega-accent" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="panel-title">Notifications</h3>
+              <p className="text-[11px] text-vega-accent/60 truncate">{stats.total} total • {stats.unread} unread • {stats.unacknowledged} unack</p>
+            </div>
           </div>
-          <div>
-            <h3 className="panel-title">Notifications</h3>
-            <p className="text-xs text-vega-accent/60">{stats.total} total • {stats.unread} unread • {stats.unacknowledged} unacknowledged</p>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={handleMarkAllRead}
+              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
+              title="Mark all as read"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={handleClearAll}
+              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-red text-vega-red/60 transition-colors"
+              title="Clear all"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setShowSettings(!showSettings)}
+              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
+              title="Settings"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <select
             value={filter}
             onChange={(e) => setFilter(e.target.value as 'all' | 'unread' | 'unacknowledged')}
-            className="input-primary text-xs py-1 px-2 rounded-lg"
+            className="input-primary text-xs py-1 px-2 rounded-lg min-w-0 flex-1"
           >
             <option value="all">All</option>
             <option value="unread">Unread</option>
@@ -348,36 +373,13 @@ export function NotificationPanel() {
           <select
             value={groupBy}
             onChange={(e) => setGroupBy(e.target.value as 'none' | 'type' | 'source' | 'time')}
-            className="input-primary text-xs py-1 px-2 rounded-lg"
+            className="input-primary text-xs py-1 px-2 rounded-lg min-w-0 flex-1"
           >
             <option value="time">Group by Time</option>
             <option value="type">Group by Type</option>
             <option value="source">Group by Source</option>
             <option value="none">No Grouping</option>
           </select>
-          <div className="flex items-center gap-1">
-            <button
-              onClick={handleMarkAllRead}
-              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
-              title="Mark all as read"
-            >
-              <Check className="w-4 h-4" />
-            </button>
-            <button
-              onClick={handleClearAll}
-              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-red text-vega-red/60 transition-colors"
-              title="Clear all"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setShowSettings(!showSettings)}
-              className="p-1.5 rounded-lg hover:bg-vega-panel hover:text-vega-accent text-vega-accent/60 transition-colors"
-              title="Settings"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-          </div>
         </div>
       </div>
 
