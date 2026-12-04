@@ -104,6 +104,10 @@ function App() {
     approvalQueue: state.approvalQueue,
   }))
   const themeSetting = useSettingsStore((state) => state.settings.theme)
+  const autoListen = useSettingsStore((state) => state.settings.autoListen ?? true)
+  const updateSettings = useSettingsStore((state) => state.updateSettings)
+  const mediaConsentMic = useVegaStore((state) => state.mediaConsent.microphone)
+  const requestMediaConsent = useVegaStore((state) => state.requestMediaConsent)
   const [resolvedTheme, setResolvedTheme] = React.useState<'dark' | 'light'>('dark')
   const [settingsTab, setSettingsTab] = React.useState<SettingsTab>('general')
 
@@ -499,10 +503,42 @@ function App() {
         </div>
 
         {/* Bottom Voice Dock */}
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-4 z-30 pointer-events-none">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-3 z-30 pointer-events-none">
           <div className="pointer-events-auto">
             <VoiceButton onClick={handleVoiceToggle} />
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !autoListen
+              updateSettings({ autoListen: next })
+              if (next) {
+                if (mediaConsentMic) {
+                  window.dispatchEvent(new CustomEvent('jarvis:voice-start'))
+                } else {
+                  requestMediaConsent('microphone')
+                }
+              } else {
+                stopListening()
+              }
+            }}
+            className={`pointer-events-auto px-2.5 py-1.5 rounded-xl border text-[11px] font-mono transition-all ${
+              autoListen && mediaConsentMic
+                ? 'border-vega-green/60 bg-vega-green/15 text-vega-green shadow-[0_0_12px_rgba(0,255,136,0.25)]'
+                : autoListen
+                  ? 'border-vega-amber/50 bg-vega-amber/15 text-vega-amber'
+                  : 'glass-panel border-vega-border text-vega-accent/70 hover:text-white'
+            }`}
+            title={
+              autoListen
+                ? mediaConsentMic
+                  ? 'Auto Voice Active — click to disable hands-free mode'
+                  : 'Auto Voice armed — click to grant microphone permission'
+                : 'Enable Auto Hands-Free Voice'
+            }
+          >
+            {autoListen ? (mediaConsentMic ? 'AUTO: ON' : 'AUTO: ARM') : 'AUTO: OFF'}
+          </button>
         </div>
 
         {/* Modals */}

@@ -15,6 +15,7 @@ interface PendingRequest {
   resolve: (value: any) => void
   reject: (error: Error) => void
   timeout: ReturnType<typeof setTimeout>
+  timeoutMs: number
 }
 
 interface UseWebSocketReturn {
@@ -213,6 +214,14 @@ function connectSocket() {
       }
 
       if (type === 'chat_chunk') {
+        // Extend active pending timeouts while stream chunks arrive
+        pendingRequests.forEach((pending, reqId) => {
+          clearTimeout(pending.timeout)
+          pending.timeout = setTimeout(() => {
+            pendingRequests.delete(reqId)
+            pending.reject(new Error('Request timeout'))
+          }, pending.timeoutMs)
+        })
         const p: any = payload || {}
         const msgId: string | undefined = p.message_id
         const chunkText = String(p.chunk ?? p.content ?? '')
@@ -474,12 +483,13 @@ export function useWebSocket(): UseWebSocketReturn {
       }
 
       const reqId = requestId || crypto.randomUUID()
+      const timeoutMs = type === 'chat' ? 120000 : 60000
       const timeout = setTimeout(() => {
         pendingRequests.delete(reqId)
         reject(new Error('Request timeout'))
-      }, 60000)
+      }, timeoutMs)
 
-      pendingRequests.set(reqId, { resolve, reject, timeout })
+      pendingRequests.set(reqId, { resolve, reject, timeout, timeoutMs })
 
       sharedSocket.send(
         JSON.stringify({

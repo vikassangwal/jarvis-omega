@@ -2631,7 +2631,7 @@ async def list_inference_providers(_claims: AuthClaims = Depends(require_role(*_
 @app.post("/api/v1/inference/providers", tags=["Inference"])
 async def upsert_inference_provider(
     request: Request,
-    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
 ) -> Any:
     """Add or update any third-party inference or custom HTTP API configuration."""
     from core.inference_providers import get_inference_manager
@@ -2654,7 +2654,7 @@ async def upsert_inference_provider(
 @app.post("/api/v1/inference/providers/test", tags=["Inference"])
 async def test_unsaved_inference_provider(
     request: Request,
-    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
 ) -> dict[str, Any]:
     """Test any inference configuration payload live before or after saving."""
     from core.inference_providers import get_inference_manager
@@ -2666,7 +2666,7 @@ async def test_unsaved_inference_provider(
 @app.post("/api/v1/inference/providers/{provider_id}/test", tags=["Inference"])
 async def test_saved_inference_provider(
     provider_id: str,
-    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
 ) -> Any:
     """Test a saved inference provider connection and detect available models."""
     from core.inference_providers import get_inference_manager
@@ -2679,7 +2679,7 @@ async def test_saved_inference_provider(
 @app.post("/api/v1/inference/providers/{provider_id}/activate", tags=["Inference"])
 async def activate_inference_provider(
     provider_id: str,
-    _claims: AuthClaims = Depends(require_role(*_ADMIN_ROLES)),
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
 ) -> Any:
     """Switch active runtime inference provider without restart."""
     from core.inference_providers import get_inference_manager

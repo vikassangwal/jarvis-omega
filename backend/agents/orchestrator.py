@@ -77,9 +77,15 @@ class AgentRegistry:
         """Find best agent for task based on capabilities."""
         task_lower = task.lower()
 
-        # Keyword-based routing
+        # Keyword-based routing (supports English & common Hinglish commands)
         routing_keywords = {
-            "executor": ["code", "run", "execute", "script", "terminal", "command", "install", "file", "folder", "browser", "click", "type", "automat"],
+            "executor": [
+                "code", "run", "execute", "script", "terminal", "command", "install",
+                "file", "folder", "browser", "click", "type", "automat",
+                "open ", "opne ", "launch ", "start ", "khol", "chala", "youtube",
+                "google.com", "http://", "https://", "notepad", "calculator", "chrome",
+                "msedge", "explorer", "screenshot",
+            ],
             "researcher": ["search", "find", "research", "look up", "investigate", "analyze", "summarize", "compare", "news", "weather", "document"],
             "creative": ["create", "generate", "image", "video", "music", "write", "design", "draw", "art", "presentation", "slide"],
             "guardian": ["security", "auth", "face", "intruder", "lock", "unlock", "permission", "monitor", "alert", "camera"],
@@ -312,13 +318,12 @@ Always think step-by-step. Be concise but thorough in delegation."""
 
         plan = await self._create_task_plan(task, context)
 
-        # Keep direct conversational orchestrator responses clean without debug prefixes
-        is_direct_orchestrator = (
+        # Keep single-step direct responses clean without debug prefixes
+        is_direct_single = (
             plan.strategy == RoutingStrategy.DIRECT
             and len(plan.subtasks) == 1
-            and plan.subtasks[0].get("agent") == "orchestrator"
         )
-        if not is_direct_orchestrator:
+        if not is_direct_single:
             yield f"Plan: {plan.strategy.value} ({len(plan.subtasks)} steps)\n\n"
 
         async for chunk in self._execute_plan_stream(plan, context):

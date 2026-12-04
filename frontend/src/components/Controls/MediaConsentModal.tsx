@@ -172,7 +172,15 @@ export function MediaConsentModal() {
           </button>
           <button
             type="button"
-            onClick={() => grantMediaConsent(pendingConsentKind)}
+            onClick={() => {
+              const kind = pendingConsentKind
+              grantMediaConsent(kind)
+              if (kind === 'microphone') {
+                window.setTimeout(() => {
+                  window.dispatchEvent(new CustomEvent('jarvis:voice-start'))
+                }, 60)
+              }
+            }}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-vega-accent text-black text-xs font-semibold hover:bg-vega-accent/90 transition-colors"
           >
             <CheckCircle2 className="w-3.5 h-3.5" />

@@ -177,11 +177,22 @@ export function useVoice(): UseVoiceReturn {
   const audioChunksRef = useRef<Blob[]>([])
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const silenceThresholdRef = useRef(0.015)
-  const silenceDurationRef = useRef(1800)
+  const silenceDurationRef = useRef(2500)
   const transcriptDispatchedRef = useRef(false)
   const recognitionErroredRef = useRef(false)
   const isListeningRef = useRef(isListening)
   isListeningRef.current = isListening
+  const isSpeakingRef = useRef(isSpeaking)
+  isSpeakingRef.current = isSpeaking
+  const autoListenEnabled = settings.autoListen ?? true
+  const autoListenRef = useRef(autoListenEnabled)
+  autoListenRef.current = autoListenEnabled
+  const micConsent = useVegaStore((state) => state.mediaConsent.microphone)
+  const manualStopRef = useRef(false)
+  const pausedForSpeechRef = useRef(false)
+  const autoRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const speechFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const startListeningRef = useRef<() => Promise<void>>(async () => {})
 
   const initAudioContext = useCallback(() => {
     if (!audioContextRef.current) {
@@ -201,7 +212,11 @@ export function useVoice(): UseVoiceReturn {
     window.dispatchEvent(new CustomEvent('jarvis:voice-transcript', { detail: { text: trimmed } }))
   }, [])
 
-  const stopListening = useCallback(() => {
+  const releaseListeningSession = useCallback(() => {
+    if (autoRestartTimerRef.current) {
+      clearTimeout(autoRestartTimerRef.current)
+      autoRestartTimerRef.current = null
+    }
     if (meterRafRef.current !== null) {
       cancelAnimationFrame(meterRafRef.current)
       meterRafRef.current = null
@@ -252,8 +267,39 @@ export function useVoice(): UseVoiceReturn {
     setListening(false)
   }, [setListening, setVoiceVolume])
 
+  const stopListening = useCallback(() => {
+    manualStopRef.current = true
+    pausedForSpeechRef.current = false
+    releaseListeningSession()
+  }, [releaseListeningSession])
+
+  const scheduleAutoRestart = useCallback((delayMs = 400) => {
+    if (autoRestartTimerRef.current) {
+      clearTimeout(autoRestartTimerRef.current)
+      autoRestartTimerRef.current = null
+    }
+    if (!autoListenRef.current) return
+    if (!useVegaStore.getState().mediaConsent.microphone) return
+    if (manualStopRef.current || isSpeakingRef.current || isListeningRef.current) return
+
+    autoRestartTimerRef.current = setTimeout(() => {
+      autoRestartTimerRef.current = null
+      if (
+        autoListenRef.current &&
+        useVegaStore.getState().mediaConsent.microphone &&
+        !manualStopRef.current &&
+        !isSpeakingRef.current &&
+        !isListeningRef.current
+      ) {
+        void startListeningRef.current()
+      }
+    }, delayMs)
+  }, [])
+
   const startListening = useCallback(async () => {
     if (isListeningRef.current) return
+    manualStopRef.current = false
+    pausedForSpeechRef.current = false
 
     const SpeechRecognitionCtor = getSpeechRecognitionCtor()
     const hasMediaCapture = Boolean(
@@ -319,9 +365,9 @@ export function useVoice(): UseVoiceReturn {
               clearTimeout(silenceTimerRef.current)
               silenceTimerRef.current = null
             }
-          } else if (!silenceTimerRef.current) {
+          } else if (!autoListenRef.current && !silenceTimerRef.current) {
             silenceTimerRef.current = setTimeout(() => {
-              stopListening()
+              releaseListeningSession()
             }, silenceDurationRef.current)
           }
 
@@ -403,25 +449,42 @@ export function useVoice(): UseVoiceReturn {
 
         recognition.onresult = (event) => {
           const transcripts: string[] = []
-          for (let i = 0; i < event.results.length; i++) {
+          const startIdx = typeof (event as any).resultIndex === 'number' ? (event as any).resultIndex : 0
+          for (let i = startIdx; i < event.results.length; i++) {
             const entry = event.results[i]
             if (entry.isFinal && entry[0]?.transcript) {
               transcripts.push(entry[0].transcript)
             }
           }
-          const combined = transcripts.join(' ').trim()
+          let combined = transcripts.join(' ').trim()
           if (combined) {
-            dispatchTranscript(combined)
-            stopListening()
+            const wakePhrase = (settings.wakeWord || 'hey jarvis').trim().toLowerCase()
+            const lowerCombined = combined.toLowerCase()
+            if (wakePhrase && lowerCombined === wakePhrase) {
+              // Wake word alone: stay active and wait cleanly for command
+              return
+            }
+            if (wakePhrase && lowerCombined.startsWith(`${wakePhrase} `)) {
+              combined = combined.slice(wakePhrase.length).trim()
+            } else if (/^jarvis[\s,]+/i.test(combined)) {
+              combined = combined.replace(/^jarvis[\s,]+/i, '').trim()
+            }
+            if (combined) {
+              dispatchTranscript(combined)
+              if (!autoListenRef.current) {
+                stopListening()
+              }
+            }
           }
         }
 
         recognition.onerror = (event) => {
-          if (event.error !== 'aborted') {
+          if (event.error !== 'aborted' && event.error !== 'no-speech') {
             recognitionErroredRef.current = true
             console.warn('[Voice] SpeechRecognition error:', event.error)
           }
           if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            manualStopRef.current = true
             if (!mediaRecorderRef.current) {
               useVegaStore.getState().addNotification({
                 type: 'warning',
@@ -434,7 +497,10 @@ export function useVoice(): UseVoiceReturn {
 
         recognition.onend = () => {
           if (recognitionRef.current === recognition && isListeningRef.current) {
-            stopListening()
+            releaseListeningSession()
+            if (autoListenRef.current && !manualStopRef.current && !isSpeakingRef.current) {
+              scheduleAutoRestart(400)
+            }
           }
         }
 
@@ -445,16 +511,22 @@ export function useVoice(): UseVoiceReturn {
       setListening(true)
     } catch (error) {
       console.error('[Voice] Failed to start listening:', error)
-      stopListening()
+      releaseListeningSession()
       useVegaStore.getState().addNotification({
         type: 'error',
         title: 'Microphone Access Failed',
         message: error instanceof Error ? error.message : 'Unable to access microphone.',
       })
     }
-  }, [dispatchTranscript, initAudioContext, setListening, setProcessing, setVoiceVolume, settings.language, stopListening])
+  }, [dispatchTranscript, initAudioContext, releaseListeningSession, scheduleAutoRestart, setListening, setProcessing, setVoiceVolume, settings.language, settings.wakeWord, stopListening])
+
+  startListeningRef.current = startListening
 
   const cancelSpeech = useCallback(() => {
+    if (speechFallbackTimerRef.current) {
+      clearTimeout(speechFallbackTimerRef.current)
+      speechFallbackTimerRef.current = null
+    }
     if (currentAudioRef.current) {
       currentAudioRef.current.pause()
       currentAudioRef.current = null
@@ -469,11 +541,23 @@ export function useVoice(): UseVoiceReturn {
     setSpeaking(false)
   }, [setSpeaking])
 
+  const finishSpeakingAndResume = useCallback(() => {
+    if (speechFallbackTimerRef.current) {
+      clearTimeout(speechFallbackTimerRef.current)
+      speechFallbackTimerRef.current = null
+    }
+    setSpeaking(false)
+    if (pausedForSpeechRef.current || (autoListenRef.current && !manualStopRef.current)) {
+      pausedForSpeechRef.current = false
+      scheduleAutoRestart(350)
+    }
+  }, [scheduleAutoRestart, setSpeaking])
+
   const speakWithBrowserFallback = useCallback(
     (text: string) => {
       const cleaned = cleanTextForSpeech(text)
       if (!cleaned) {
-        setSpeaking(false)
+        finishSpeakingAndResume()
         return
       }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -491,20 +575,30 @@ export function useVoice(): UseVoiceReturn {
         utterance.rate = settings.voiceSpeed || 1.0
         utterance.pitch = Math.max(0.5, Math.min(2, 1 + (settings.voicePitch || 0) / 10))
         utterance.volume = Math.max(0, Math.min(1, settings.voiceVolume ?? 1))
-        utterance.onend = () => setSpeaking(false)
-        utterance.onerror = () => setSpeaking(false)
+        utterance.onend = () => finishSpeakingAndResume()
+        utterance.onerror = () => finishSpeakingAndResume()
+        const safetyMs = Math.min(30000, Math.max(4000, cleaned.length * 110))
+        speechFallbackTimerRef.current = setTimeout(() => {
+          finishSpeakingAndResume()
+        }, safetyMs)
         window.speechSynthesis.speak(utterance)
       } else {
-        setSpeaking(false)
+        finishSpeakingAndResume()
       }
     },
-    [setSpeaking, settings.language, settings.voicePitch, settings.voiceSpeed, settings.voiceVolume]
+    [finishSpeakingAndResume, settings.language, settings.voicePitch, settings.voiceSpeed, settings.voiceVolume]
   )
 
   const speak = useCallback(
     async (text: string, _options?: { emotion?: string; priority?: number }) => {
       const cleaned = cleanTextForSpeech(text)
       if (!cleaned) return
+
+      // Pause active listening briefly while speaking so mic does not capture JARVIS's own TTS
+      if (isListeningRef.current) {
+        pausedForSpeechRef.current = true
+        releaseListeningSession()
+      }
 
       cancelSpeech()
       setSpeaking(true)
@@ -555,10 +649,12 @@ export function useVoice(): UseVoiceReturn {
           if (currentAudioRef.current === audio) {
             currentAudioRef.current = null
           }
-          setSpeaking(false)
         }
 
-        audio.onended = cleanupAudio
+        audio.onended = () => {
+          cleanupAudio()
+          finishSpeakingAndResume()
+        }
         audio.onerror = () => {
           cleanupAudio()
           speakWithBrowserFallback(text)
@@ -570,7 +666,7 @@ export function useVoice(): UseVoiceReturn {
         speakWithBrowserFallback(text)
       }
     },
-    [cancelSpeech, setSpeaking, settings.language, settings.voiceId, settings.voicePitch, settings.voiceProvider, settings.voiceSpeed, settings.voiceVolume, speakWithBrowserFallback]
+    [cancelSpeech, finishSpeakingAndResume, releaseListeningSession, setSpeaking, settings.language, settings.voiceId, settings.voicePitch, settings.voiceProvider, settings.voiceSpeed, settings.voiceVolume, speakWithBrowserFallback]
   )
 
   const setVolume = useCallback(
@@ -580,16 +676,41 @@ export function useVoice(): UseVoiceReturn {
     [setVoiceVolume]
   )
 
+  // Unlock Web Audio playback on first user gesture so async TTS responses are never blocked
+  useEffect(() => {
+    const unlock = () => {
+      try {
+        initAudioContext()
+      } catch {
+        // Ignore locked audio context until next gesture
+      }
+    }
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true })
+    window.addEventListener('keydown', unlock, { once: true, passive: true })
+    return () => {
+      window.removeEventListener('pointerdown', unlock)
+      window.removeEventListener('keydown', unlock)
+    }
+  }, [initAudioContext])
+
+  // Auto-activate continuous voice listening once microphone session consent is granted
+  useEffect(() => {
+    if (micConsent && autoListenEnabled && !isListeningRef.current && !isSpeakingRef.current && !manualStopRef.current) {
+      scheduleAutoRestart(250)
+    }
+  }, [micConsent, autoListenEnabled, scheduleAutoRestart])
+
   useEffect(() => {
     return () => {
-      stopListening()
+      manualStopRef.current = true
+      releaseListeningSession()
       cancelSpeech()
       if (audioContextRef.current) {
         void audioContextRef.current.close().catch(() => {})
         audioContextRef.current = null
       }
     }
-  }, [stopListening, cancelSpeech])
+  }, [releaseListeningSession, cancelSpeech])
 
   return {
     isListening,

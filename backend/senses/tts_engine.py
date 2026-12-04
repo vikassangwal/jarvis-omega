@@ -13,6 +13,8 @@ import base64
 import inspect
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -407,6 +409,110 @@ class EdgeTTSEngine:
 
 
 # =============================================================================
+# SYSTEM / OFFLINE TTS ENGINE (Windows SAPI + pyttsx3 fallback)
+# =============================================================================
+
+class SystemTTSEngine:
+    """Offline OS TTS fallback using Windows System.Speech or pyttsx3."""
+
+    def __init__(self):
+        self._available = False
+
+    async def initialize(self) -> bool:
+        if sys.platform == "win32":
+            self._available = True
+            return True
+        try:
+            import pyttsx3  # noqa: F401
+            self._available = True
+            return True
+        except ImportError:
+            return False
+
+    def _synthesize_windows_sapi(self, text: str, speed: float = 1.0) -> bytes:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            rate = max(-10, min(10, round((float(speed or 1.0) - 1.0) * 8)))
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech\n"
+                "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+                f"$synth.Rate = {rate}\n"
+                "$text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('"
+                + base64.b64encode(text.encode("utf-8")).decode("ascii")
+                + "'))\n"
+                "$out = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('"
+                + base64.b64encode(tmp_path.encode("utf-8")).decode("ascii")
+                + "'))\n"
+                "$synth.SetOutputToWaveFile($out)\n"
+                "$synth.Speak($text)\n"
+                "$synth.Dispose()\n"
+            )
+            encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                capture_output=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and os.path.exists(tmp_path):
+                data = Path(tmp_path).read_bytes()
+                if len(data) > 44:
+                    return data
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return b""
+
+    def _synthesize_pyttsx3(self, text: str, speed: float = 1.0) -> bytes:
+        import pyttsx3
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty("rate", int(175 * max(0.5, min(2.0, float(speed or 1.0)))))
+            engine.save_to_file(text, tmp_path)
+            engine.runAndWait()
+            if os.path.exists(tmp_path):
+                return Path(tmp_path).read_bytes()
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return b""
+
+    async def synthesize(
+        self,
+        text: str,
+        voice: str | None = None,
+        speed: float = 1.0,
+        **_kwargs,
+    ) -> TTSResult:
+        start = time.time()
+        wav_bytes = b""
+        if sys.platform == "win32":
+            wav_bytes = await asyncio.to_thread(self._synthesize_windows_sapi, text, speed)
+        if not wav_bytes:
+            try:
+                wav_bytes = await asyncio.to_thread(self._synthesize_pyttsx3, text, speed)
+            except Exception:
+                wav_bytes = b""
+        return TTSResult(
+            audio=np.array([0.0], dtype=np.float32) if wav_bytes else np.array([], dtype=np.float32),
+            sample_rate=22050,
+            duration=time.time() - start,
+            text=text,
+            voice_id=voice or "system_offline",
+            engine=TTSEngineType.PYTTSX3,
+            format="wav",
+            raw_bytes=wav_bytes or None,
+        )
+
+
+# =============================================================================
 # COQUI TTS ENGINE (Local, Voice Cloning)
 # =============================================================================
 
@@ -671,7 +777,11 @@ class TTSEngine:
         self.engines: dict[TTSEngineType, Any] = {}
         self.primary_engine = _normalize_engine_type(self.config.get("primary_engine", "edge_tts"))
         self.fallback_engines = [
-            _normalize_engine_type(e) for e in self.config.get("fallback_engines", ["coqui_tts", "openai_tts", "elevenlabs"])
+            _normalize_engine_type(e)
+            for e in self.config.get(
+                "fallback_engines",
+                ["edge_tts", "pyttsx3", "coqui_tts", "openai_tts", "elevenlabs"],
+            )
         ]
 
         # Default voice profiles per language
@@ -725,6 +835,9 @@ class TTSEngine:
             self.engines[TTSEngineType.OPENAI_TTS] = OpenAITTSEngine(
                 api_key=self.config.get("openai", {}).get("api_key")
             )
+
+        # System / Offline TTS fallback (Windows SAPI / pyttsx3)
+        self.engines[TTSEngineType.PYTTSX3] = SystemTTSEngine()
 
     async def initialize(self) -> bool:
         """Initialize all engines."""
@@ -785,7 +898,14 @@ class TTSEngine:
             add_padding: Add silence padding
             **kwargs: Additional engine-specific parameters
         """
-        engine = engine or self.primary_engine
+        if engine:
+            try:
+                engine = _normalize_engine_type(engine)
+            except ValueError:
+                logger.warning(f"Unknown TTS engine '{engine}', falling back to {self.primary_engine.value}")
+                engine = self.primary_engine
+        else:
+            engine = self.primary_engine
 
         # Apply preset if specified
         if preset:
@@ -878,7 +998,7 @@ class TTSEngine:
                     result = await self.engines[fallback].synthesize(
                         text, voice=voice, **kwargs
                     )
-                    if len(result.audio) > 0:
+                    if getattr(result, "raw_bytes", None) or len(result.audio) > 0:
                         logger.info(f"Used fallback TTS engine: {fallback.value}")
                         return result
                 except Exception as e:
@@ -902,7 +1022,14 @@ class TTSEngine:
         engine: TTSEngineType | None = None,
     ) -> AsyncGenerator[np.ndarray, None]:
         """Stream audio chunks."""
-        engine = engine or self.primary_engine
+        if engine:
+            try:
+                engine = _normalize_engine_type(engine)
+            except ValueError:
+                logger.warning(f"Unknown TTS engine '{engine}', falling back to {self.primary_engine.value}")
+                engine = self.primary_engine
+        else:
+            engine = self.primary_engine
         voice = voice or self.get_voice_for_language(language)
 
         if engine == TTSEngineType.EDGE_TTS and engine in self.engines:

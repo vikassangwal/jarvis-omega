@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { useVegaStore } from '../../stores/vegaStore'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { getAuthHeaders } from '../../utils/api'
 
 const API_BASE =
   typeof window !== 'undefined' &&
@@ -222,6 +223,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...getAuthHeaders(),
       ...(init?.headers ?? {}),
     },
   })
@@ -546,6 +548,24 @@ export function SettingsModal({ initialTab = 'general' }: { initialTab?: Setting
                     <span>{voiceSyncStatus.message}</span>
                   </div>
                 )}
+                <SettingToggle
+                  label="Auto-Listen (Hands-Free Mode)"
+                  description="Keep microphone active after replies and auto-restart continuous voice listening once mic permission is granted"
+                  value={settings.autoListen ?? true}
+                  onChange={(val) => {
+                    updateSettings({ autoListen: val })
+                    if (val) {
+                      const store = useVegaStore.getState()
+                      if (store.mediaConsent.microphone) {
+                        window.dispatchEvent(new CustomEvent('jarvis:voice-start'))
+                      } else {
+                        store.requestMediaConsent('microphone')
+                      }
+                    } else {
+                      window.dispatchEvent(new CustomEvent('jarvis:voice-stop'))
+                    }
+                  }}
+                />
                 <SettingInput
                   label="Wake Word"
                   value={settings.wakeWord || 'hey jarvis'}

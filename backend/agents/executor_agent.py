@@ -11,12 +11,15 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
@@ -281,8 +284,10 @@ When user asks you to do something, think: what code/commands achieve this? Then
         context: AgentContext,
     ) -> Any:
         """Process execution task - analyze and execute."""
-        # For executor, we often directly execute tools based on task
-        # The LLM can also be used to generate and execute code for complex tasks
+        # Fast-path safe built-in actions (open websites, search, launch safe desktop apps)
+        direct_action = await self._try_builtin_action(task)
+        if direct_action is not None:
+            return direct_action
 
         # Check if task is a direct tool request
         if self._is_direct_tool_request(task):
@@ -297,6 +302,11 @@ When user asks you to do something, think: what code/commands achieve this? Then
         context: AgentContext,
     ) -> AsyncGenerator[str, None]:
         """Stream execution progress."""
+        direct_action = await self._try_builtin_action(task)
+        if direct_action is not None:
+            yield str(direct_action.get("response") or direct_action.get("message") or "Done.")
+            return
+
         yield f"⚡ Executor analyzing: {task[:100]}...\n\n"
 
         if self._is_direct_tool_request(task):
@@ -305,6 +315,131 @@ When user asks you to do something, think: what code/commands achieve this? Then
         else:
             async for chunk in self._llm_execute_stream(task, context):
                 yield chunk
+
+    async def _try_builtin_action(self, task: str) -> dict[str, Any] | None:
+        """Safely execute common OS/browser automation commands without fragile codegen."""
+        text = (task or "").strip()
+        lower = text.lower()
+        if not text:
+            return None
+
+        action_words = (
+            "open", "opne", "launch", "start", "khol", "kholo", "chala", "chalao",
+            "navigate", "go to", "visit", "play",
+        )
+        has_action = any(re.search(rf"\b{re.escape(w.strip())}\b", lower) for w in action_words)
+
+        known_sites: dict[str, tuple[str, str]] = {
+            "youtube": ("YouTube", "https://www.youtube.com"),
+            "gmail": ("Gmail", "https://mail.google.com"),
+            "google": ("Google", "https://www.google.com"),
+            "github": ("GitHub", "https://github.com"),
+            "chatgpt": ("ChatGPT", "https://chatgpt.com"),
+            "whatsapp": ("WhatsApp Web", "https://web.whatsapp.com"),
+            "spotify": ("Spotify", "https://open.spotify.com"),
+            "netflix": ("Netflix", "https://www.netflix.com"),
+            "wikipedia": ("Wikipedia", "https://www.wikipedia.org"),
+            "stackoverflow": ("Stack Overflow", "https://stackoverflow.com"),
+        }
+
+        safe_apps: dict[str, tuple[str, str]] = {
+            "notepad": ("Notepad", "notepad"),
+            "calculator": ("Calculator", "calc"),
+            "calc": ("Calculator", "calc"),
+            "paint": ("Paint", "mspaint"),
+            "mspaint": ("Paint", "mspaint"),
+            "explorer": ("File Explorer", "explorer"),
+            "file explorer": ("File Explorer", "explorer"),
+            "chrome": ("Google Chrome", "chrome"),
+            "edge": ("Microsoft Edge", "msedge"),
+            "msedge": ("Microsoft Edge", "msedge"),
+            "firefox": ("Firefox", "firefox"),
+            "vscode": ("VS Code", "code"),
+            "vs code": ("VS Code", "code"),
+            "powershell": ("PowerShell", "powershell"),
+            "terminal": ("Command Prompt", "cmd"),
+            "cmd": ("Command Prompt", "cmd"),
+        }
+
+        async def _launch_target(target: str) -> bool:
+            if self.tool_registry and self.tool_registry.has_tool("app_open"):
+                try:
+                    res = await self.tool_registry.execute("app_open", {"app": target})
+                    if isinstance(res, dict) and res.get("success"):
+                        return True
+                except Exception as exc:
+                    logger.warning(f"app_open failed for {target}: {exc}")
+            try:
+                if target.startswith(("http://", "https://")):
+                    return bool(await asyncio.to_thread(webbrowser.open, target))
+            except Exception as exc:
+                logger.warning(f"webbrowser.open fallback failed for {target}: {exc}")
+            return False
+
+        # 1. Explicit URL
+        url_match = re.search(r"https?://[^\s<>'\"]+", text, re.IGNORECASE)
+        if url_match and (has_action or lower.startswith("http")):
+            url = url_match.group(0)
+            ok = await _launch_target(url)
+            if ok:
+                return {"success": True, "action": "open_url", "url": url, "response": f"Opened {url} in your browser."}
+
+        if not has_action:
+            return None
+
+        # 2. YouTube search ("search youtube for ...", "youtube pe ... chala")
+        yt_search = re.search(
+            r"(?:search|play|find)\s+(?:on\s+)?youtube\s+(?:for\s+)?(.+)|youtube\s+(?:pe|par|for)\s+(.+?)\s*(?:chala(?:o)?|play|search|khol(?:o)?|$)",
+            lower,
+        )
+        if "youtube" in lower and yt_search:
+            query = (yt_search.group(1) or yt_search.group(2) or "").strip()
+            query = re.sub(r"\b(open|opne|kholo?|chala(?:o)?|please|mera)\b", "", query).strip()
+            if query:
+                url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+                if await _launch_target(url):
+                    return {
+                        "success": True,
+                        "action": "open_url",
+                        "url": url,
+                        "response": f"Opened YouTube search for '{query}'.",
+                    }
+
+        # 3. Known websites (e.g. "mera youtube opne kro", "open google", "launch github")
+        for key, (label, url) in known_sites.items():
+            if re.search(rf"\b{re.escape(key)}\b", lower):
+                if await _launch_target(url):
+                    return {
+                        "success": True,
+                        "action": "open_url",
+                        "url": url,
+                        "response": f"Opened {label} ({url}) in your browser.",
+                    }
+
+        # 4. Bare domain ("open reddit.com")
+        domain_match = re.search(r"\b([a-z0-9-]+\.(?:com|org|net|io|ai|dev|in|co))\b", lower)
+        if domain_match:
+            url = f"https://{domain_match.group(1)}"
+            if await _launch_target(url):
+                return {
+                    "success": True,
+                    "action": "open_url",
+                    "url": url,
+                    "response": f"Opened {url} in your browser.",
+                }
+
+        # 5. Allowlisted desktop apps ("open notepad", "open calculator")
+        for key, (label, exe) in safe_apps.items():
+            if re.search(rf"\b{re.escape(key)}\b", lower):
+                if await _launch_target(exe):
+                    return {
+                        "success": True,
+                        "action": "app_open",
+                        "app": exe,
+                        "response": f"Launched {label}.",
+                    }
+
+        return None
 
     def _is_direct_tool_request(self, task: str) -> bool:
         """Check if task maps directly to a tool."""

@@ -45,6 +45,7 @@ interface VoiceSettings {
   sttLanguage: string;
   wakeWord: string;
   wakeWordThreshold: number;
+  autoListen: boolean;
   clapDetection: boolean;
   clapThreshold: number;
 }
@@ -89,6 +90,7 @@ export interface AppSettings {
   theme: 'dark' | 'light' | 'system';
   proactiveSuggestions: boolean;
   wakeWord: string;
+  autoListen: boolean;
   voiceProvider: string;
   voiceId: string;
   voiceSpeed: number;
@@ -146,6 +148,7 @@ const defaultVoiceSettings: VoiceSettings = {
   sttLanguage: 'en',
   wakeWord: 'hey jarvis',
   wakeWordThreshold: 0.7,
+  autoListen: true,
   clapDetection: true,
   clapThreshold: 0.8,
 };
@@ -190,6 +193,7 @@ const defaultAppSettings: AppSettings = {
   theme: defaultUISettings.theme,
   proactiveSuggestions: true,
   wakeWord: defaultVoiceSettings.wakeWord,
+  autoListen: defaultVoiceSettings.autoListen,
   voiceProvider: defaultVoiceSettings.ttsEngine,
   voiceId: 'en-US-AriaNeural',
   voiceSpeed: defaultVoiceSettings.ttsSpeed,
@@ -226,6 +230,7 @@ export const useSettingsStore = create<SettingsState>()(
           voice: {
             ...state.voice,
             ...(partial.wakeWord !== undefined ? { wakeWord: partial.wakeWord } : {}),
+            ...(partial.autoListen !== undefined ? { autoListen: partial.autoListen } : {}),
             ...(partial.voiceProvider !== undefined ? { ttsEngine: partial.voiceProvider } : {}),
             ...(partial.voiceSpeed !== undefined ? { ttsSpeed: partial.voiceSpeed } : {}),
             ...(partial.voicePitch !== undefined ? { ttsPitch: partial.voicePitch } : {}),
@@ -245,6 +250,7 @@ export const useSettingsStore = create<SettingsState>()(
         settings: {
           ...state.settings,
           ...(settings.wakeWord !== undefined ? { wakeWord: settings.wakeWord } : {}),
+          ...(settings.autoListen !== undefined ? { autoListen: settings.autoListen } : {}),
           ...(settings.ttsEngine !== undefined ? { voiceProvider: settings.ttsEngine } : {}),
           ...(settings.ttsSpeed !== undefined ? { voiceSpeed: settings.ttsSpeed } : {}),
           ...(settings.ttsPitch !== undefined ? { voicePitch: settings.ttsPitch } : {}),
@@ -284,6 +290,7 @@ export const useSettingsStore = create<SettingsState>()(
         settings: {
           ...state.settings,
           wakeWord: defaultVoiceSettings.wakeWord,
+          autoListen: defaultVoiceSettings.autoListen,
           voiceProvider: defaultVoiceSettings.ttsEngine,
           voiceSpeed: defaultVoiceSettings.ttsSpeed,
           voicePitch: defaultVoiceSettings.ttsPitch,
