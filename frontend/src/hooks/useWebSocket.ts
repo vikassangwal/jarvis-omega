@@ -57,11 +57,16 @@ function notifyState(connected: boolean, quality: ConnectionQuality) {
 function getWebSocketUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
-  const clientId = localStorage.getItem('vega-client-id') || (() => {
-    const id = crypto.randomUUID()
-    localStorage.setItem('vega-client-id', id)
-    return id
-  })()
+  let clientId: string | null = null
+  try {
+    clientId = sessionStorage.getItem('vega-ws-tab-id')
+    if (!clientId) {
+      clientId = crypto.randomUUID()
+      sessionStorage.setItem('vega-ws-tab-id', clientId)
+    }
+  } catch {
+    clientId = crypto.randomUUID()
+  }
 
   if (isTauri || !window.location.host) {
     return `ws://127.0.0.1:8080/ws?client_id=${encodeURIComponent(clientId)}`

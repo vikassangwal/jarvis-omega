@@ -577,8 +577,17 @@ class ConnectionManager:
             self.active_connections[client_id] = websocket
             self.connection_metadata[client_id] = metadata or {}
 
-    async def disconnect(self, client_id: str, code: int = 1000, reason: str = "Normal closure") -> None:
+    async def disconnect(
+        self,
+        client_id: str,
+        code: int = 1000,
+        reason: str = "Normal closure",
+        websocket: WebSocket | None = None,
+    ) -> None:
         async with self._lock:
+            existing = self.active_connections.get(client_id)
+            if websocket is not None and existing is not None and existing is not websocket:
+                return
             if client_id in self.active_connections:
                 del self.active_connections[client_id]
             if client_id in self.connection_metadata:
@@ -709,15 +718,22 @@ class WebSocketManager:
         )
         await self.connection_manager.join_room(client_id, "hud")
 
+        active_tasks: set[asyncio.Task[Any]] = set()
         try:
             while True:
                 data = await websocket.receive_json()
-                await self._route_message(client_id, data)
+                task = asyncio.create_task(self._route_message(client_id, data))
+                active_tasks.add(task)
+                task.add_done_callback(active_tasks.discard)
         except WebSocketDisconnect as e:
-            await self.connection_manager.disconnect(client_id, code=e.code, reason=e.reason)
+            await self.connection_manager.disconnect(client_id, code=e.code, reason=e.reason, websocket=websocket)
         except Exception as e:
             logger.error(f"WebSocket error: {e}")
-            await self.connection_manager.disconnect(client_id, code=1011, reason=str(e))
+            await self.connection_manager.disconnect(client_id, code=1011, reason=str(e), websocket=websocket)
+        finally:
+            for task in list(active_tasks):
+                if not task.done():
+                    task.cancel()
 
     async def _route_message(self, client_id: str, message: dict) -> None:
         message_type = message.get("type")
