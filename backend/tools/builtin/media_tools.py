@@ -25,16 +25,86 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
+from tools.builtin.file_tools import get_workspace
 
 logger = logging.getLogger("vega.tools.media")
+
+MAX_MEDIA_INPUT_BYTES = 500 * 1024 * 1024  # 500 MB
+MAX_MEDIA_DIMENSION = 7680
+MAX_MEDIA_DURATION_SEC = 1800
+_MEDIA_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def _resolve_media_input(raw_path: str) -> Path:
+    resolved = get_workspace().resolve_path(raw_path)
+    if not resolved.exists() or not resolved.is_file():
+        raise FileNotFoundError(f"Input file not found: {raw_path}")
+    if resolved.stat().st_size > MAX_MEDIA_INPUT_BYTES:
+        raise ValueError(f"Media file exceeds maximum size limit ({MAX_MEDIA_INPUT_BYTES} bytes)")
+    return resolved
+
+
+def _resolve_media_output(raw_path: str) -> Path:
+    ws = get_workspace()
+    resolved = ws.resolve_path(raw_path)
+    ws.ensure_parent(resolved)
+    return resolved
+
+
+def _validate_int(val: Any, name: str, minimum: int, maximum: int) -> int:
+    try:
+        num = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for {name}: {val!r}") from exc
+    if num < minimum or num > maximum:
+        raise ValueError(f"{name} out of allowed range [{minimum}, {maximum}]")
+    return num
+
+
+def _validate_float(val: Any, name: str, minimum: float, maximum: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid number for {name}: {val!r}") from exc
+    if num < minimum or num > maximum:
+        raise ValueError(f"{name} out of allowed range [{minimum}, {maximum}]")
+    return num
+
+
+def _safe_concat_entry(path: Path) -> str:
+    raw = str(path)
+    if any(ch in raw for ch in ("\n", "\r", "\x00", "'", '"')):
+        raise ValueError("Unsafe characters in media concat file path")
+    return f"file '{raw}'\n"
 
 
 # =============================================================================
 # MEDIA TOOLS IMPLEMENTATION
 # =============================================================================
 
+_ALLOWED_AUDIO_CODECS = frozenset({"libmp3lame", "aac", "flac", "pcm_s16le", "libvorbis", "libopus", "copy", "mp3", "wav", "ogg", "m4a"})
+_ALLOWED_VIDEO_CODECS = frozenset({"libx264", "libx265", "libvpx-vp9", "copy", "h264", "hevc"})
+_ALLOWED_PRESETS = frozenset({"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"})
+_BITRATE_RE = re.compile(r"^\d{2,5}[kKmM]?$") if "re" in globals() else None
+
+
+def _validate_choice(value: Any, allowed: frozenset[str], name: str) -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned not in allowed:
+        raise ValueError(f"Unsupported {name}: {cleaned!r}")
+    return cleaned
+
+
+def _validate_bitrate(value: Any) -> str:
+    import re as _re
+    cleaned = str(value or "192k").strip()
+    if not _re.fullmatch(r"\d{2,5}[kKmM]?", cleaned):
+        raise ValueError(f"Invalid bitrate format: {cleaned!r}")
+    return cleaned
+
+
 class MediaProcessor:
-    """Media processing utilities."""
+    """Media processing utilities with bounded concurrency, memory/duration caps, and safe timeouts."""
 
     @staticmethod
     def _get_ffmpeg() -> str:
@@ -48,8 +118,39 @@ class MediaProcessor:
 
     @staticmethod
     async def run_ffmpeg(args: list[str], timeout: int = 300) -> tuple[int, str, str]:
-        """Run ffmpeg command."""
-        cmd = [MediaProcessor._get_ffmpeg(), "-y"] + args
+        """Run ffmpeg command under concurrency semaphore with strict timeout and cleanup."""
+        bounded_timeout = max(5, min(int(timeout), MAX_MEDIA_DURATION_SEC))
+        protocol_args = [] if "-protocol_whitelist" in args else ["-protocol_whitelist", "file,pipe"]
+        cmd = [MediaProcessor._get_ffmpeg(), "-y", "-nostdin"] + protocol_args + args
+        async with _MEDIA_SEMAPHORE:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=bounded_timeout)
+                return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+            except asyncio.TimeoutError:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=5)
+                except asyncio.TimeoutError:
+                    pass
+                return -1, "", "FFmpeg execution timed out and was terminated"
+
+    @staticmethod
+    async def get_media_info(file_path: str, timeout: int = 30) -> dict:
+        """Get media file information using ffprobe with timeout."""
+        resolved = _resolve_media_input(file_path)
+        cmd = [
+            MediaProcessor._get_ffprobe(),
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            str(resolved),
+        ]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -57,32 +158,13 @@ class MediaProcessor:
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()
-            return -1, "", "Timeout"
-
-    @staticmethod
-    async def get_media_info(file_path: str) -> dict:
-        """Get media file information using ffprobe."""
-        cmd = [
-            MediaProcessor._get_ffprobe(),
-            "-v", "quiet",
-            "-print_format", "json",
-            "-show_format",
-            "-show_streams",
-            file_path,
-        ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+            return {"error": "ffprobe timed out"}
         if proc.returncode == 0:
-            return json.loads(stdout.decode())
-        return {"error": stderr.decode()}
+            return json.loads(stdout.decode(errors="replace"))
+        return {"error": stderr.decode(errors="replace")}
 
 
 # =============================================================================
@@ -101,18 +183,17 @@ async def audio_convert(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        fmt_val = _validate_choice(format, _ALLOWED_AUDIO_CODECS, "audio codec/format")
+        br_val = _validate_bitrate(bitrate)
+        sample_rate = _validate_int(sample_rate, "sample_rate", 8000, 192000)
+        channels = _validate_int(channels, "channels", 1, 8)
         args = [
             "-i", str(input_file),
-            "-c:a", "libmp3lame" if format == "mp3" else format,
-            "-b:a", bitrate,
+            "-c:a", "libmp3lame" if fmt_val == "mp3" else fmt_val,
+            "-b:a", br_val,
             "-ar", str(sample_rate),
             "-ac", str(channels),
             str(output_file),
@@ -142,20 +223,17 @@ async def audio_extract(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        args = ["-i", str(input_file), "-vn", "-c:a", "libmp3lame" if format == "mp3" else format, "-b:a", bitrate]
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        fmt_val = _validate_choice(format, _ALLOWED_AUDIO_CODECS, "audio codec/format")
+        br_val = _validate_bitrate(bitrate)
+        args = ["-i", str(input_file), "-vn", "-c:a", "libmp3lame" if fmt_val == "mp3" else fmt_val, "-b:a", br_val]
 
-        if start_time:
-            args.extend(["-ss", str(start_time)])
-        if duration:
-            args.extend(["-t", str(duration)])
+        if start_time is not None:
+            args.extend(["-ss", str(_validate_float(start_time, "start_time", 0.0, 86400.0))])
+        if duration is not None:
+            args.extend(["-t", str(_validate_float(duration, "duration", 0.01, MAX_MEDIA_DURATION_SEC))])
 
         args.append(str(output_file))
 
@@ -179,20 +257,17 @@ async def audio_trim(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        args = ["-i", str(input_file), "-ss", str(start_time), "-c", "copy"]
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        start_val = _validate_float(start_time, "start_time", 0.0, 86400.0)
+        args = ["-i", str(input_file), "-ss", str(start_val), "-c", "copy"]
 
-        if duration:
-            args.extend(["-t", str(duration)])
-        elif end_time:
-            args.extend(["-t", str(end_time - start_time)])
+        if duration is not None:
+            args.extend(["-t", str(_validate_float(duration, "duration", 0.01, MAX_MEDIA_DURATION_SEC))])
+        elif end_time is not None:
+            end_val = _validate_float(end_time, "end_time", 0.01, 86400.0)
+            args.extend(["-t", str(max(0.01, end_val - start_val))])
 
         args.append(str(output_file))
 
@@ -206,7 +281,7 @@ async def audio_trim(params: dict) -> dict:
 
 
 async def audio_merge(params: dict) -> dict:
-    """Merge multiple audio files."""
+    """Merge multiple audio files using workspace-contained paths and safe concat manifests."""
     inputs = params.get("inputs", [])
     output_path = params.get("output", "")
     format = params.get("format", "mp3")
@@ -214,25 +289,23 @@ async def audio_merge(params: dict) -> dict:
     if not inputs or not output_path:
         return {"success": False, "error": "Inputs and output required"}
 
-    for inp in inputs:
-        if not Path(inp).exists():
-            return {"success": False, "error": f"Input file not found: {inp}"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        # Create concat file
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            for inp in inputs:
-                f.write(f"file '{Path(inp).absolute()}'\n")
+        resolved_inputs = [_resolve_media_input(inp) for inp in inputs]
+        output_file = _resolve_media_output(output_path)
+
+        ws_tmp = get_workspace().resolve_path(".tmp/media_concat")
+        ws_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", dir=str(ws_tmp), delete=False, encoding="utf-8") as f:
+            for resolved_inp in resolved_inputs:
+                f.write(_safe_concat_entry(resolved_inp))
             concat_file = f.name
 
         try:
             args = [
+                "-protocol_whitelist", "file,pipe",
                 "-f", "concat", "-safe", "0",
                 "-i", concat_file,
-                "-c:a", "libmp3lame" if format == "mp3" else format,
+                "-c:a", "libmp3lame" if format == "mp3" else str(format),
                 str(output_file),
             ]
             code, stdout, stderr = await MediaProcessor.run_ffmpeg(args)
@@ -241,7 +314,8 @@ async def audio_merge(params: dict) -> dict:
                 return {"success": True, "output": str(output_file), "size": output_file.stat().st_size}
             return {"success": False, "error": stderr}
         finally:
-            os.unlink(concat_file)
+            if os.path.exists(concat_file):
+                os.unlink(concat_file)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -253,12 +327,12 @@ async def audio_info(params: dict) -> dict:
     if not input_path:
         return {"success": False, "error": "Input path required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "File not found"}
-
-    info = await MediaProcessor.get_media_info(str(input_file))
-    return {"success": True, "info": info}
+    try:
+        input_file = _resolve_media_input(input_path)
+        info = await MediaProcessor.get_media_info(str(input_file))
+        return {"success": True, "info": info}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 async def audio_normalize(params: dict) -> dict:
@@ -270,19 +344,13 @@ async def audio_normalize(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        # Two-pass normalization
-        # First pass: measure
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        level_val = _validate_float(target_level, "target_level", -70.0, -5.0)
         args1 = [
             "-i", str(input_file),
-            "-af", f"loudnorm=I={target_level}:TP=-1.5:LRA=11:print_format=json",
+            "-af", f"loudnorm=I={level_val}:TP=-1.5:LRA=11:print_format=json",
             "-f", "null", "-",
         ]
         code, stdout, stderr = await MediaProcessor.run_ffmpeg(args1)
@@ -290,18 +358,16 @@ async def audio_normalize(params: dict) -> dict:
         if code != 0:
             return {"success": False, "error": stderr}
 
-        # Parse measured values
         import re
-        json_match = re.search(r'\{.*\}', stderr)
+        json_match = re.search(r'\{.*\}', stderr, re.DOTALL)
         if not json_match:
             return {"success": False, "error": "Could not parse loudnorm output"}
 
         measured = json.loads(json_match.group())
 
-        # Second pass: normalize
         args2 = [
             "-i", str(input_file),
-            "-af", f"loudnorm=I={target_level}:TP=-1.5:LRA=11:measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:offset={measured['target_offset']}:linear=true:print_format=summary",
+            "-af", f"loudnorm=I={level_val}:TP=-1.5:LRA=11:measured_I={float(measured['input_i'])}:measured_TP={float(measured['input_tp'])}:measured_LRA={float(measured['input_lra'])}:measured_thresh={float(measured['input_thresh'])}:offset={float(measured['target_offset'])}:linear=true:print_format=summary",
             "-c:a", "libmp3lame",
             str(output_file),
         ]
@@ -331,20 +397,19 @@ async def video_convert(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        vc_val = _validate_choice(video_codec, _ALLOWED_VIDEO_CODECS, "video_codec")
+        ac_val = _validate_choice(audio_codec, _ALLOWED_AUDIO_CODECS, "audio_codec")
+        preset_val = _validate_choice(preset, _ALLOWED_PRESETS, "preset")
+        crf_val = _validate_int(crf, "crf", 0, 51)
         args = [
             "-i", str(input_file),
-            "-c:v", video_codec,
-            "-crf", str(crf),
-            "-preset", preset,
-            "-c:a", audio_codec,
+            "-c:v", vc_val,
+            "-crf", str(crf_val),
+            "-preset", preset_val,
+            "-c:a", ac_val,
             str(output_file),
         ]
         code, stdout, stderr = await MediaProcessor.run_ffmpeg(args)
@@ -367,20 +432,17 @@ async def video_trim(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        args = ["-i", str(input_file), "-ss", str(start_time), "-c", "copy"]
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        start_val = _validate_float(start_time, "start_time", 0.0, 86400.0)
+        args = ["-i", str(input_file), "-ss", str(start_val), "-c", "copy"]
 
-        if duration:
-            args.extend(["-t", str(duration)])
-        elif end_time:
-            args.extend(["-t", str(end_time - start_time)])
+        if duration is not None:
+            args.extend(["-t", str(_validate_float(duration, "duration", 0.01, MAX_MEDIA_DURATION_SEC))])
+        elif end_time is not None:
+            end_val = _validate_float(end_time, "end_time", 0.01, 86400.0)
+            args.extend(["-t", str(max(0.01, end_val - start_val))])
 
         args.append(str(output_file))
 
@@ -406,32 +468,34 @@ async def video_extract_frames(params: dict) -> dict:
     if not input_path or not output_dir:
         return {"success": False, "error": "Input and output directory required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
     try:
-        args = ["-i", str(input_file), "-vf", f"fps={fps}"]
-
+        input_file = _resolve_media_input(input_path)
+        output_path = get_workspace().resolve_path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+        fps_val = _validate_float(fps, "fps", 0.01, 120.0)
+        fmt_safe = "png" if str(format).lower() == "png" else "jpg"
+        vf = f"fps={fps_val}"
         if scale:
-            args[-1] += f",scale={scale}"
+            import re
+            if not re.fullmatch(r"-?\d{1,4}:-?\d{1,4}", str(scale)):
+                return {"success": False, "error": "Invalid scale parameter"}
+            vf += f",scale={scale}"
 
-        if start_time:
-            args.insert(1, str(start_time))
+        args = ["-i", str(input_file), "-vf", vf]
+
+        if start_time is not None:
+            args.insert(1, str(_validate_float(start_time, "start_time", 0.0, 86400.0)))
             args.insert(1, "-ss")
 
-        if duration:
-            args.extend(["-t", str(duration)])
+        if duration is not None:
+            args.extend(["-t", str(_validate_float(duration, "duration", 0.01, MAX_MEDIA_DURATION_SEC))])
 
-        args.extend(["-f", "image2", str(output_path / f"frame_%06d.{format}")])
+        args.extend(["-f", "image2", str(output_path / f"frame_%06d.{fmt_safe}")])
 
         code, stdout, stderr = await MediaProcessor.run_ffmpeg(args)
 
         if code == 0:
-            frames = list(output_path.glob(f"frame_*.{format}"))
+            frames = list(output_path.glob(f"frame_*.{fmt_safe}"))
             return {"success": True, "frames": len(frames), "output_dir": str(output_path)}
         return {"success": False, "error": stderr}
     except Exception as e:
@@ -439,7 +503,7 @@ async def video_extract_frames(params: dict) -> dict:
 
 
 async def video_merge(params: dict) -> dict:
-    """Merge multiple video files."""
+    """Merge multiple video files using workspace-contained paths and safe concat manifests."""
     inputs = params.get("inputs", [])
     output_path = params.get("output", "")
     format = params.get("format", "mp4")
@@ -447,21 +511,20 @@ async def video_merge(params: dict) -> dict:
     if not inputs or not output_path:
         return {"success": False, "error": "Inputs and output required"}
 
-    for inp in inputs:
-        if not Path(inp).exists():
-            return {"success": False, "error": f"Input file not found: {inp}"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            for inp in inputs:
-                f.write(f"file '{Path(inp).absolute()}'\n")
+        resolved_inputs = [_resolve_media_input(inp) for inp in inputs]
+        output_file = _resolve_media_output(output_path)
+
+        ws_tmp = get_workspace().resolve_path(".tmp/media_concat")
+        ws_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", dir=str(ws_tmp), delete=False, encoding="utf-8") as f:
+            for resolved_inp in resolved_inputs:
+                f.write(_safe_concat_entry(resolved_inp))
             concat_file = f.name
 
         try:
             args = [
+                "-protocol_whitelist", "file,pipe",
                 "-f", "concat", "-safe", "0",
                 "-i", concat_file,
                 "-c", "copy",
@@ -473,7 +536,8 @@ async def video_merge(params: dict) -> dict:
                 return {"success": True, "output": str(output_file), "size": output_file.stat().st_size}
             return {"success": False, "error": stderr}
         finally:
-            os.unlink(concat_file)
+            if os.path.exists(concat_file):
+                os.unlink(concat_file)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -485,12 +549,12 @@ async def video_info(params: dict) -> dict:
     if not input_path:
         return {"success": False, "error": "Input path required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "File not found"}
-
-    info = await MediaProcessor.get_media_info(str(input_file))
-    return {"success": True, "info": info}
+    try:
+        input_file = _resolve_media_input(input_path)
+        info = await MediaProcessor.get_media_info(str(input_file))
+        return {"success": True, "info": info}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 async def video_resize(params: dict) -> dict:
@@ -507,20 +571,17 @@ async def video_resize(params: dict) -> dict:
     if not width and not height:
         return {"success": False, "error": "Width or height required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        w_val = _validate_int(width, "width", 1, MAX_MEDIA_DIMENSION) if width else -1
+        h_val = _validate_int(height, "height", 1, MAX_MEDIA_DIMENSION) if height else -1
         if width and height:
-            scale_filter = f"scale={width}:{height}"
+            scale_filter = f"scale={w_val}:{h_val}"
         elif width:
-            scale_filter = f"scale={width}:-1" if keep_aspect else f"scale={width}:{height}"
+            scale_filter = f"scale={w_val}:-1"
         else:
-            scale_filter = f"scale=-1:{height}"
+            scale_filter = f"scale=-1:{h_val}"
 
         args = [
             "-i", str(input_file),
@@ -551,18 +612,14 @@ async def image_convert(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        q_val = _validate_int(quality, "quality", 1, 100)
         args = ["-i", str(input_file)]
 
-        if format.lower() in ["jpg", "jpeg"]:
-            args.extend(["-q:v", str(quality)])
+        if str(format).lower() in ["jpg", "jpeg"]:
+            args.extend(["-q:v", str(q_val)])
 
         args.append(str(output_file))
 
@@ -590,28 +647,27 @@ async def image_resize(params: dict) -> dict:
     if not width and not height:
         return {"success": False, "error": "Width or height required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        if width and height:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        q_val = _validate_int(quality, "quality", 1, 100)
+        w_val = _validate_int(width, "width", 1, MAX_MEDIA_DIMENSION) if width else None
+        h_val = _validate_int(height, "height", 1, MAX_MEDIA_DIMENSION) if height else None
+
+        if w_val and h_val:
             if keep_aspect:
-                scale_filter = f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease"
+                scale_filter = f"scale='min({w_val},iw)':'min({h_val},ih)':force_original_aspect_ratio=decrease"
             else:
-                scale_filter = f"scale={width}:{height}"
-        elif width:
-            scale_filter = f"scale={width}:-1"
+                scale_filter = f"scale={w_val}:{h_val}"
+        elif w_val:
+            scale_filter = f"scale={w_val}:-1"
         else:
-            scale_filter = f"scale=-1:{height}"
+            scale_filter = f"scale=-1:{h_val}"
 
         args = [
             "-i", str(input_file),
             "-vf", scale_filter,
-            "-q:v", str(quality),
+            "-q:v", str(q_val),
             str(output_file),
         ]
         code, stdout, stderr = await MediaProcessor.run_ffmpeg(args)
@@ -638,17 +694,16 @@ async def image_crop(params: dict) -> dict:
     if not width or not height:
         return {"success": False, "error": "Width and height required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        x_val = _validate_int(x, "x", 0, MAX_MEDIA_DIMENSION)
+        y_val = _validate_int(y, "y", 0, MAX_MEDIA_DIMENSION)
+        w_val = _validate_int(width, "width", 1, MAX_MEDIA_DIMENSION)
+        h_val = _validate_int(height, "height", 1, MAX_MEDIA_DIMENSION)
         args = [
             "-i", str(input_file),
-            "-vf", f"crop={width}:{height}:{x}:{y}",
+            "-vf", f"crop={w_val}:{h_val}:{x_val}:{y_val}",
             str(output_file),
         ]
         code, stdout, stderr = await MediaProcessor.run_ffmpeg(args)
@@ -670,30 +725,27 @@ async def image_filter(params: dict) -> dict:
     if not input_path or not output_path:
         return {"success": False, "error": "Input and output paths required"}
 
-    input_file = Path(input_path)
-    if not input_file.exists():
-        return {"success": False, "error": "Input file not found"}
-
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
-    filters = {
-        "grayscale": "format=gray",
-        "sepia": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
-        "invert": "negate",
-        "blur": f"boxblur={int(intensity*5)}",
-        "sharpen": f"unsharp=5:5:{intensity}:5:5:0",
-        "brightness": f"eq=brightness={intensity-1}",
-        "contrast": f"eq=contrast={intensity}",
-        "saturate": f"eq=saturation={intensity}",
-        "vignette": f"vignette=a={intensity}",
-    }
-
-    filter_str = filters.get(filter_name)
-    if not filter_str:
-        return {"success": False, "error": f"Unknown filter: {filter_name}"}
-
     try:
+        input_file = _resolve_media_input(input_path)
+        output_file = _resolve_media_output(output_path)
+        val = _validate_float(intensity, "intensity", 0.0, 10.0)
+
+        filters = {
+            "grayscale": "format=gray",
+            "sepia": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+            "invert": "negate",
+            "blur": f"boxblur={int(val*5)}",
+            "sharpen": f"unsharp=5:5:{val}:5:5:0",
+            "brightness": f"eq=brightness={val-1}",
+            "contrast": f"eq=contrast={val}",
+            "saturate": f"eq=saturation={val}",
+            "vignette": f"vignette=a={val}",
+        }
+
+        filter_str = filters.get(filter_name)
+        if not filter_str:
+            return {"success": False, "error": f"Unknown filter: {filter_name}"}
+
         args = [
             "-i", str(input_file),
             "-vf", filter_str,

@@ -93,42 +93,106 @@ pub async fn get_system_metrics(state: State<'_, AppState>) -> Result<SystemMetr
     Ok(metrics)
 }
 
-#[tauri::command]
-pub async fn execute_shell_command(command: String, args: Vec<String>) -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let output = std::process::Command::new("cmd")
-            .args(["/C", &command])
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+fn jarvis_workspace_root() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "Unable to determine user home directory".to_string())?;
+    let ws = home.join(".vega").join("workspace");
+    if !ws.exists() {
+        std::fs::create_dir_all(&ws).map_err(|e| format!("Workspace init failed: {}", e))?;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    }
+    std::fs::canonicalize(&ws).map_err(|e| format!("Workspace canonicalize failed: {}", e))
 }
 
-#[tauri::command]
-pub async fn open_external_url(url: String) -> Result<(), String> {
-    let parsed = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {}", e))?;
+pub fn canonicalize_workspace_path(raw: &str, must_exist: bool) -> Result<std::path::PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("Invalid empty or malformed filesystem path".to_string());
+    }
+    let root = jarvis_workspace_root()?;
+    let rel_or_abs = std::path::Path::new(raw);
+    for comp in rel_or_abs.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Directory traversal ('..') is forbidden".to_string());
+        }
+    }
+    let candidate = if rel_or_abs.is_absolute() {
+        rel_or_abs.to_path_buf()
+    } else {
+        root.join(rel_or_abs)
+    };
+    if must_exist || candidate.exists() {
+        let canon = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("Path not accessible: {}", e))?;
+        if !canon.starts_with(&root) {
+            return Err("Path escapes authorized workspace".to_string());
+        }
+        return Ok(canon);
+    }
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "Target must have a parent directory".to_string())?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Parent init failed: {}", e))?;
+    }
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("Parent canonicalize failed: {}", e))?;
+    if !canon_parent.starts_with(&root) {
+        return Err("Target directory escapes authorized workspace".to_string());
+    }
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| "Invalid filename".to_string())?;
+    Ok(canon_parent.join(file_name))
+}
+
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '`' | '&' | '|' | ';')) {
+        return Err("URL contains forbidden control or shell characters".to_string());
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid URL: {}", e))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => return Err(format!("Disallowed URL scheme: {}", other)),
     }
-    let validated_url = parsed.to_string();
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in URL are forbidden".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must include a hostname".to_string())?
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "metadata" | "metadata.google.internal" | "169.254.169.254"
+    ) || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localhost")
+    {
+        return Err(format!("Restricted internal/metadata host blocked: {}", host));
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let is_restricted = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast(),
+        };
+        if is_restricted {
+            return Err(format!("Restricted IP destination blocked: {}", ip));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let validated_url = validate_external_url(&url)?;
 
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &validated_url])
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &validated_url])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -151,24 +215,27 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn show_in_folder(path: String) -> Result<(), String> {
+    let resolved = canonicalize_workspace_path(&path, true)?;
+    let safe_path = resolved.to_string_lossy().to_string();
+
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("explorer")
-            .args(["/select,", &path])
+            .args(["/select,", &safe_path])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open")
-            .args(["-R", &path])
+            .args(["-R", &safe_path])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open")
-            .arg(&path)
+            .arg(&safe_path)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -328,7 +395,13 @@ pub async fn system_get_processes(state: State<'_, AppState>) -> Result<Vec<Proc
 }
 
 #[tauri::command]
-pub async fn system_kill_process(pid: u32) -> Result<(), String> {
+pub async fn system_kill_process(pid: u32, confirmed: Option<bool>) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("Explicit user confirmation (confirmed: true) required to terminate a process".to_string());
+    }
+    if pid <= 4 || pid == std::process::id() {
+        return Err(format!("Protected system or self PID {} cannot be terminated", pid));
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("taskkill")
@@ -347,7 +420,10 @@ pub async fn system_kill_process(pid: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn system_restart() -> Result<(), String> {
+pub async fn system_restart(confirmed: Option<bool>) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("Explicit user confirmation (confirmed: true) required to restart system".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("shutdown")
@@ -373,7 +449,10 @@ pub async fn system_restart() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn system_shutdown() -> Result<(), String> {
+pub async fn system_shutdown(confirmed: Option<bool>) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("Explicit user confirmation (confirmed: true) required to shut down system".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("shutdown")
@@ -399,7 +478,10 @@ pub async fn system_shutdown() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn system_sleep() -> Result<(), String> {
+pub async fn system_sleep(confirmed: Option<bool>) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("Explicit user confirmation (confirmed: true) required to sleep system".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("rundll32.exe")
@@ -425,7 +507,10 @@ pub async fn system_sleep() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn system_lock() -> Result<(), String> {
+pub async fn system_lock(confirmed: Option<bool>) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("Explicit user confirmation (confirmed: true) required to lock workstation".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("rundll32.exe")
@@ -476,23 +561,27 @@ pub async fn system_get_info() -> Result<HostSystemInfo, String> {
 
 #[tauri::command]
 pub async fn file_read(path: String) -> Result<String, String> {
-    tokio::fs::read_to_string(&path).await.map_err(|e| e.to_string())
+    let resolved = canonicalize_workspace_path(&path, true)?;
+    tokio::fs::read_to_string(&resolved).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_write(path: String, content: String) -> Result<(), String> {
-    tokio::fs::write(&path, content).await.map_err(|e| e.to_string())
+    let resolved = canonicalize_workspace_path(&path, false)?;
+    tokio::fs::write(&resolved, content).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_delete(path: String) -> Result<(), String> {
-    tokio::fs::remove_file(&path).await.map_err(|e| e.to_string())
+    let resolved = canonicalize_workspace_path(&path, true)?;
+    tokio::fs::remove_file(&resolved).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn file_list(path: String) -> Result<Vec<FileEntry>, String> {
+    let resolved = canonicalize_workspace_path(&path, true)?;
     let mut entries = Vec::new();
-    let mut dir = tokio::fs::read_dir(&path).await.map_err(|e| e.to_string())?;
+    let mut dir = tokio::fs::read_dir(&resolved).await.map_err(|e| e.to_string())?;
     while let Some(entry) = dir.next_entry().await.map_err(|e| e.to_string())? {
         let entry_path = entry.path();
         let metadata = entry.metadata().await.map_err(|e| e.to_string())?;
@@ -509,6 +598,7 @@ pub async fn file_list(path: String) -> Result<Vec<FileEntry>, String> {
 
 #[tauri::command]
 pub async fn file_search(path: String, query: String) -> Result<Vec<FileEntry>, String> {
+    let resolved = canonicalize_workspace_path(&path, true)?;
     let mut results = Vec::new();
     fn search_dir(dir: &std::path::Path, query: &str, results: &mut Vec<FileEntry>) -> Result<(), String> {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -526,13 +616,33 @@ pub async fn file_search(path: String, query: String) -> Result<Vec<FileEntry>, 
                         });
                     }
                 }
-                if entry_path.is_dir() {
+                if entry_path.is_dir() && !entry_path.is_symlink() {
                     let _ = search_dir(&entry_path, query, results);
                 }
             }
         }
         Ok(())
     }
-    let _ = search_dir(std::path::Path::new(&path), &query, &mut results);
+    let _ = search_dir(&resolved, &query, &mut results);
     Ok(results)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_unsafe_external_urls() {
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_external_url("http://127.0.0.1:8080/admin").is_err());
+        assert!(validate_external_url("https://example.com&calc.exe").is_err());
+        assert!(validate_external_url("https://docs.rs/tauri").is_ok());
+    }
+
+    #[test]
+    fn blocks_parent_traversal_paths() {
+        assert!(canonicalize_workspace_path("../../etc/passwd", false).is_err());
+        assert!(canonicalize_workspace_path("bad\0file.txt", false).is_err());
+    }
 }

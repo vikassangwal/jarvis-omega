@@ -283,31 +283,49 @@ class PluginRegistry:
         return PluginInfo(manifest=manifest, path=plugin_path, loaded=False)
 
     async def _download_plugin(self, entry: PluginIndexEntry, target_dir: str) -> Path:
-        """Download plugin from URL"""
+        """Download plugin archive with SSRF validation, size cap, checksum verification, and safe unzip."""
         import aiohttp
+        import io
+        import zipfile
+        from security.network_guard import validate_outbound_url
 
-        target_path = Path(target_dir) / entry.name
+        validate_outbound_url(entry.download_url, allow_local=False, resolve_dns=True)
+
+        root_dir = Path(target_dir).resolve()
+        safe_name = Path(str(entry.name)).name
+        if not safe_name or safe_name in (".", "..") or safe_name != entry.name:
+            raise ValueError(f"Unsafe plugin name: {entry.name!r}")
+        target_path = (root_dir / safe_name).resolve()
+        if not target_path.is_relative_to(root_dir):
+            raise ValueError(f"Plugin target path escapes plugins directory: {entry.name!r}")
         target_path.mkdir(parents=True, exist_ok=True)
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(entry.download_url) as response:
+        max_plugin_bytes = 50 * 1024 * 1024  # 50 MB
+        timeout = aiohttp.ClientTimeout(total=60)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(entry.download_url, allow_redirects=False) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    raise RuntimeError(f"Plugin download redirects are disallowed for security: {response.status}")
                 if response.status != 200:
                     raise RuntimeError(f"Failed to download plugin: {response.status}")
 
-                content = await response.read()
+                chunks = []
+                total = 0
+                async for chunk in response.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > max_plugin_bytes:
+                        raise RuntimeError("Plugin archive exceeds 50MB security size cap")
+                    chunks.append(chunk)
+                content = b"".join(chunks)
 
                 # Verify checksum
                 actual_checksum = hashlib.sha256(content).hexdigest()
-                if actual_checksum != entry.checksum:
+                if not entry.checksum or actual_checksum != entry.checksum:
                     raise RuntimeError("Checksum verification failed")
 
                 # Save to cache
-                cache_file = self.cache_dir / f"{entry.name}-{entry.version}.zip"
+                cache_file = self.cache_dir / f"{safe_name}-{entry.version}.zip"
                 cache_file.write_bytes(content)
-
-                # Extract safely (prevent Zip Slip)
-                import zipfile
-                import io
 
                 with zipfile.ZipFile(io.BytesIO(content)) as zf:
                     self._safe_extract_zip(zf, target_path)
@@ -316,9 +334,19 @@ class PluginRegistry:
 
     @staticmethod
     def _safe_extract_zip(zf, target_path: Path) -> None:
-        """Safely extract zip archive preventing path traversal (Zip Slip)."""
+        """Safely extract zip archive preventing Zip Slip, symlinks, and decompression bombs."""
         root = target_path.resolve()
-        for member in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > 1000:
+            raise ValueError("Zip archive exceeds maximum 1000 member limit")
+        total_uncompressed = 0
+        max_uncompressed = 100 * 1024 * 1024
+        for member in infos:
+            if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"Unsafe zip symlink member detected: {member.filename}")
+            total_uncompressed += max(0, member.file_size)
+            if total_uncompressed > max_uncompressed:
+                raise ValueError("Zip archive uncompressed size exceeds 100MB cap")
             dest = (root / member.filename).resolve()
             if not dest.is_relative_to(root):
                 raise ValueError(f"Unsafe zip member path detected: {member.filename}")

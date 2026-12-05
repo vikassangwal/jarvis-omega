@@ -341,26 +341,57 @@ def classify_sensitive_action(
     return None
 
 
-def has_explicit_approval(payload: dict[str, Any] | None) -> bool:
+def has_explicit_approval(
+    payload: dict[str, Any] | None,
+    *,
+    action: str = "",
+    user_id: str | None = None,
+    session_id: str | None = None,
+    consume: bool = False,
+) -> bool:
     """
-    Return True only when an explicit approval flag (`approved is True`) or
-    non-empty `approval_token` (without `approved is False`) is supplied.
-    Bypass-style flags such as `bypass_hitl`, `skip_hitl`, or `force` are ignored.
+    Validate explicit HITL approval strictly via cryptographic single-use
+    SecurityGovernanceEngine approval tokens. Never trusts boolean `approved=True`
+    or self-asserted strings / bypass flags.
     """
     if not isinstance(payload, dict):
         return False
     if payload.get("approved") is False:
         return False
-    if payload.get("approved") is True:
-        return True
     token = payload.get("approval_token")
-    return isinstance(token, str) and bool(token.strip())
+    if not isinstance(token, str) or not token.strip():
+        return False
+    try:
+        from security.security_governance import get_security_governance
+
+        gov = get_security_governance()
+        cleaned_params = {k: v for k, v in payload.items() if k not in ("approval_token", "approved")}
+        if consume:
+            ok, _ = gov.verify_and_consume_approval_token(
+                token.strip(),
+                action=action or str(payload.get("action") or "specialist_action"),
+                params=cleaned_params,
+                user_id=user_id,
+                session_id=session_id,
+            )
+            return ok
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return False
+        minted = gov.get_approval_token(parts[0], user_id=user_id)
+        return isinstance(minted, str) and minted == token.strip()
+    except Exception:
+        return False
 
 
 def requires_hitl_confirmation(
     action_name: str,
     payload: dict[str, Any] | None = None,
     boundary: AgentPermissionBoundary | None = None,
+    *,
+    user_id: str | None = None,
+    session_id: str | None = None,
+    consume: bool = False,
 ) -> bool:
     """
     Validate whether an action requires HITL confirmation prior to execution.
@@ -370,7 +401,13 @@ def requires_hitl_confirmation(
     category = classify_sensitive_action(action_name, payload, boundary)
     if category is None:
         return False
-    return not has_explicit_approval(payload)
+    return not has_explicit_approval(
+        payload,
+        action=action_name,
+        user_id=user_id,
+        session_id=session_id,
+        consume=consume,
+    )
 
 
 # =============================================================================
@@ -624,7 +661,14 @@ class SpecialistBaseAgent(BaseAgent):
                 started_monotonic=started,
             )
 
-        hitl_needed = requires_hitl_confirmation(validated.action, validated.payload, self.boundary)
+        hitl_needed = requires_hitl_confirmation(
+            validated.action,
+            validated.payload,
+            self.boundary,
+            user_id=validated.user_id,
+            session_id=validated.session_id,
+            consume=True,
+        )
         matched_category = classify_sensitive_action(validated.action, validated.payload, self.boundary)
         sensitivity_label = matched_category or "standard"
 
@@ -636,7 +680,7 @@ class SpecialistBaseAgent(BaseAgent):
                 result=None,
                 message=(
                     f"Action '{validated.action}' classified as sensitive '{sensitivity_label}' "
-                    "and requires explicit HITL approval (approved=True)."
+                    "and requires explicit single-use cryptographic approval_token."
                 ),
                 error=None,
                 sensitivity=sensitivity_label,
@@ -716,10 +760,14 @@ class SpecialistBaseAgent(BaseAgent):
     ) -> Any:
         """Default specialist execution using tool_registry, llm_client, or deterministic response."""
         if task_input.tool_name and self.tool_registry:
+            raw_token = task_input.payload.get("approval_token") if isinstance(task_input.payload, dict) else None
             return await self.tool_registry.execute(
                 task_input.tool_name,
                 task_input.payload,
                 requestor=self.agent_id,
+                approval_token=str(raw_token) if raw_token else None,
+                user_id=task_input.user_id,
+                session_id=task_input.session_id,
             )
         if self.llm_client:
             messages = self._build_messages(task_input.task, context)

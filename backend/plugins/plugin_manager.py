@@ -111,6 +111,11 @@ class PluginManager:
         start_time = time.time()
 
         try:
+            # Verify manifest integrity before loading
+            ok_integrity, integrity_reason = info.manifest.verify_integrity(info.path)
+            if not ok_integrity and (info.manifest.checksum or info.manifest.signature):
+                raise RuntimeError(f"Plugin integrity check failed: {integrity_reason}")
+
             # Check dependencies
             await self._check_dependencies(info)
 

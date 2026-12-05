@@ -70,7 +70,7 @@ jobs:
             exit 1
           }
           cd ..
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
@@ -231,7 +231,7 @@ jobs:
       - name: Build Linux
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
@@ -295,7 +295,7 @@ jobs:
       - name: Build macOS (optimized)
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1

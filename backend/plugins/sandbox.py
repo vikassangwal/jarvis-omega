@@ -10,7 +10,11 @@ import builtins as py_builtins
 import concurrent.futures
 import importlib.machinery
 import importlib.util
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import threading
 import tracemalloc
 from contextlib import contextmanager
@@ -43,7 +47,6 @@ ALLOWED_BUILTINS: Set[str] = {
     "uuid",
     "base64",
     "urllib.parse",
-    "inspect",
     "textwrap",
     "string",
     "numbers",
@@ -126,7 +129,7 @@ class PluginSandbox:
         if PluginPermission.FILE_READ in perms:
             self._allowed_imports.update({"pathlib", "os.path"})
         if PluginPermission.FILE_WRITE in perms:
-            self._allowed_imports.update({"pathlib", "os", "os.path", "shutil"})
+            self._allowed_imports.update({"pathlib", "os.path", "shutil"})
         if PluginPermission.PROCESS_EXECUTE in perms:
             self._allowed_imports.add("subprocess")
         if PluginPermission.NETWORK_ACCESS in perms:
@@ -139,8 +142,6 @@ class PluginSandbox:
             self._allowed_imports.add("docker")
         if PluginPermission.LLM_ACCESS in perms:
             self._allowed_imports.update({"openai", "anthropic", "ollama"})
-        if PluginPermission.PLUGIN_MANAGE in perms:
-            self._allowed_imports.update({"importlib", "pkgutil"})
 
         # Only unblock modules that were explicitly granted
         self._blocked_imports -= self._allowed_imports
@@ -211,9 +212,10 @@ class PluginSandbox:
                 for sub in fromlist:
                     if sub != "*" and isinstance(sub, str):
                         candidate = f"{name}.{sub}"
-                        if candidate in sandbox_ref._blocked_imports or (
-                            name not in sandbox_ref._allowed_imports
-                            and not sandbox_ref.validate_import(candidate)
+                        if (
+                            sub in sandbox_ref._blocked_imports
+                            or candidate in sandbox_ref._blocked_imports
+                            or (name not in sandbox_ref._allowed_imports and not sandbox_ref.validate_import(candidate))
                         ):
                             raise ImportError(f"Import blocked by sandbox: {candidate}")
             return py_builtins.__import__(name, globals, locals, fromlist, level)
@@ -303,10 +305,22 @@ class PluginSandbox:
         self,
         code: str,
         context: Optional[dict[str, Any]] = None,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float = 15.0,
         max_memory_mb: Optional[int] = None,
+        isolated_process: bool = True,
     ) -> dict[str, Any]:
-        """Execute untrusted Python source code in isolated restricted globals with limits."""
+        """
+        Execute untrusted Python source code in an isolated subprocess (default) with
+        scrubbed environment, OS CPU/RAM limits, network block, and restricted imports.
+        """
+        if isolated_process:
+            return self.execute_in_subprocess(
+                code=code,
+                context=context,
+                timeout_seconds=timeout_seconds,
+                max_memory_mb=max_memory_mb or 128,
+            )
+
         sandbox_globals = self.create_restricted_globals()
         if context:
             for key, value in context.items():
@@ -324,6 +338,156 @@ class PluginSandbox:
             timeout_seconds=timeout_seconds,
             max_memory_mb=max_memory_mb,
         )
+
+    def execute_in_subprocess(
+        self,
+        code: str,
+        context: Optional[dict[str, Any]] = None,
+        timeout_seconds: float = 15.0,
+        max_memory_mb: int = 128,
+    ) -> dict[str, Any]:
+        """Run untrusted plugin code in a separate scrubbed OS subprocess with resource limits."""
+        safe_context = {}
+        if context:
+            for k, v in context.items():
+                if k == "__builtins__":
+                    continue
+                try:
+                    json.dumps(v)
+                    safe_context[k] = v
+                except TypeError:
+                    safe_context[k] = repr(v)
+
+        perms = [p.value for p in self.manifest.permissions]
+        allow_network = PluginPermission.NETWORK_ACCESS.value in perms
+        allow_fs_read = PluginPermission.FILE_READ.value in perms
+        allow_fs_write = PluginPermission.FILE_WRITE.value in perms
+
+        backend_root = str(Path(__file__).resolve().parent.parent)
+        plugin_root = str(self.plugin_path.resolve())
+
+        worker_source = """
+import json, os, sys
+req = json.loads(sys.stdin.read())
+sys.path.insert(0, req["backend_root"])
+try:
+    import resource
+    cpu_lim = max(1, int(req["timeout_seconds"]) + 1)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+    mem_bytes = max(16, int(req["max_memory_mb"])) * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+except Exception:
+    pass
+
+from plugins.manifest import PluginManifest, PluginPermission
+from plugins.sandbox import PluginSandbox
+
+manifest = PluginManifest(
+    name=req["plugin_name"],
+    version="1.0.0",
+    description="Isolated subprocess plugin",
+    author="sandbox",
+    permissions=[PluginPermission(p) for p in req["permissions"]],
+)
+sandbox = PluginSandbox(manifest, plugin_path=req["plugin_root"])
+
+if not req["allow_network"]:
+    import socket
+    def _blocked_net(*_a, **_kw):
+        raise PermissionError("Network access blocked inside plugin sandbox")
+    socket.socket = _blocked_net
+    socket.create_connection = _blocked_net
+
+import tracemalloc
+tracemalloc.start()
+ns = sandbox.create_restricted_globals()
+for k, v in (req.get("context") or {}).items():
+    if k != "__builtins__":
+        ns[k] = v
+
+try:
+    with sandbox.sandboxed_import():
+        compiled = compile(req["code"], f"<plugin:{req['plugin_name']}>", "exec")
+        exec(compiled, ns)
+    _, peak = tracemalloc.get_traced_memory()
+    if peak > int(req["max_memory_mb"]) * 1024 * 1024:
+        raise MemoryError(f"Plugin exceeded memory limit ({req['max_memory_mb']} MB)")
+    serializable = {}
+    for k, v in ns.items():
+        if k.startswith("__"):
+            continue
+        try:
+            json.dumps(v)
+            serializable[k] = v
+        except TypeError:
+            serializable[k] = repr(v)
+    print(json.dumps({"ok": True, "result": serializable}))
+except Exception as exc:
+    print(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}))
+    sys.exit(1)
+"""
+        scrubbed_env = {
+            k: os.environ[k]
+            for k in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "LANG", "LC_ALL")
+            if k in os.environ
+        }
+        scrubbed_env["PYTHONNOUSERSITE"] = "1"
+        scrubbed_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        scrubbed_env["JARVIS_SANDBOX_FS_READ"] = "1" if allow_fs_read else "0"
+        scrubbed_env["JARVIS_SANDBOX_FS_WRITE"] = "1" if allow_fs_write else "0"
+
+        payload = json.dumps({
+            "code": code,
+            "context": safe_context,
+            "plugin_name": self.manifest.name,
+            "permissions": perms,
+            "allow_network": allow_network,
+            "timeout_seconds": timeout_seconds,
+            "max_memory_mb": max_memory_mb,
+            "backend_root": backend_root,
+            "plugin_root": plugin_root,
+        })
+
+        with tempfile.TemporaryDirectory(prefix="jarvis_plugin_sandbox_") as isolated_cwd:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-s", "-c", worker_source],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=scrubbed_env,
+                cwd=isolated_cwd,
+            )
+            try:
+                stdout, stderr = proc.communicate(input=payload, timeout=timeout_seconds)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise TimeoutError(
+                    f"Plugin '{self.manifest.name}' execution timed out after {timeout_seconds}s"
+                ) from exc
+
+        out_line = (stdout or "").strip().splitlines()[-1] if (stdout or "").strip() else ""
+        if out_line:
+            try:
+                parsed = json.loads(out_line)
+                if parsed.get("ok"):
+                    return parsed.get("result", {})
+                err_type = parsed.get("error_type", "RuntimeError")
+                err_msg = parsed.get("error", "Plugin execution failed")
+                if err_type == "ImportError":
+                    raise ImportError(err_msg)
+                if err_type == "MemoryError":
+                    raise MemoryError(err_msg)
+                if err_type == "PermissionError":
+                    raise PermissionError(err_msg)
+                raise RuntimeError(f"{err_type}: {err_msg}")
+            except json.JSONDecodeError:
+                pass
+        raise RuntimeError(f"Plugin sandbox subprocess failed (code={proc.returncode}): {(stderr or stdout)[:300]}")
 
 
 class SandboxImportHook:

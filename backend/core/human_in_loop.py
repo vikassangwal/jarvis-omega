@@ -144,8 +144,12 @@ class HumanInLoop:
             interrupt.status = InterruptStatus.TIMEOUT
             interrupt.resolved_at = time.time()
             self._response_handlers.pop(interrupt.id, None)
+            thread_id = interrupt.context.get("thread_id")
             if thread_id and interrupt.id in self._pending_by_thread[thread_id]:
                 self._pending_by_thread[thread_id].remove(interrupt.id)
+            # Approvals and confirmations MUST fail closed on timeout (never trust truthy default)
+            if interrupt.type in (InterruptType.APPROVAL, InterruptType.CONFIRMATION):
+                return False
             return interrupt.default
 
     def respond(self, interrupt_id: str, response: Any) -> bool:
@@ -174,9 +178,9 @@ class HumanInLoop:
         return True
 
     def reject(self, interrupt_id: str, reason: str = "") -> bool:
-        """Reject an interrupt"""
+        """Reject a pending interrupt"""
         interrupt = self._interrupts.get(interrupt_id)
-        if not interrupt:
+        if not interrupt or interrupt.status != InterruptStatus.PENDING:
             return False
 
         interrupt.status = InterruptStatus.REJECTED
@@ -194,9 +198,9 @@ class HumanInLoop:
         return True
 
     def modify(self, interrupt_id: str, modified_response: Any) -> bool:
-        """Modify interrupt response"""
+        """Modify a pending interrupt response"""
         interrupt = self._interrupts.get(interrupt_id)
-        if not interrupt:
+        if not interrupt or interrupt.status != InterruptStatus.PENDING:
             return False
 
         interrupt.status = InterruptStatus.MODIFIED
@@ -261,11 +265,16 @@ class HumanInLoop:
 
         return approval
 
-    def approve(self, approval_id: str, approver: str) -> bool:
-        """Record approval"""
+    def approve(self, approval_id: str, approver: str, approved: bool = True) -> bool:
+        """Record strict boolean approval or denial decision."""
+        if type(approved) is not bool:
+            raise ValueError("Approval decision must be a strict boolean")
         approval = self._approvals.get(approval_id)
-        if not approval:
+        if not approval or approval.status != InterruptStatus.PENDING:
             return False
+
+        if not approved:
+            return self.reject_approval(approval_id, approver, reason="Denied by user")
 
         if approver not in approval.approvers:
             approval.approvers.append(approver)
@@ -283,9 +292,9 @@ class HumanInLoop:
         return True
 
     def reject_approval(self, approval_id: str, approver: str, reason: str = "") -> bool:
-        """Record rejection"""
+        """Record rejection only if the approval is currently pending."""
         approval = self._approvals.get(approval_id)
-        if not approval:
+        if not approval or approval.status != InterruptStatus.PENDING:
             return False
 
         approval.status = InterruptStatus.REJECTED

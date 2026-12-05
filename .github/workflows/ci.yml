@@ -12,7 +12,7 @@ env:
   RUST_VERSION: 'stable'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # =============================================================================
@@ -37,11 +37,11 @@ jobs:
         working-directory: frontend
 
       - name: Run ESLint
-        run: npm run lint || true
+        run: npm run lint
         working-directory: frontend
 
       - name: Run TypeScript check
-        run: npx tsc --noEmit || true
+        run: npx tsc --noEmit
         working-directory: frontend
 
       - name: Setup Rust
@@ -55,11 +55,11 @@ jobs:
           workspaces: "src-tauri -> target"
 
       - name: Run cargo fmt
-        run: cargo fmt --all -- --check || true
+        run: cargo fmt --all -- --check
         working-directory: src-tauri
 
       - name: Run cargo clippy
-        run: cargo clippy --all-targets --all-features || true
+        run: cargo clippy --all-targets --all-features -- -D warnings
         working-directory: src-tauri
 
   # =============================================================================
@@ -84,7 +84,7 @@ jobs:
         working-directory: frontend
 
       - name: Run frontend tests
-        run: npm run test -- --run || true
+        run: npm run test -- --run
         working-directory: frontend
 
       - name: Setup Rust
@@ -96,7 +96,7 @@ jobs:
           workspaces: "src-tauri -> target"
 
       - name: Run Rust tests
-        run: cargo test --workspace --all-features || true
+        run: cargo test --workspace --all-features
         working-directory: src-tauri
 
       - name: Setup Python
@@ -113,6 +113,8 @@ jobs:
         working-directory: backend
 
       - name: Run Python tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/backend
         run: python -m pytest -v --tb=short
         working-directory: backend
 
@@ -163,7 +165,7 @@ jobs:
             exit 1
           }
           cd ..
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles nsis --no-sign
 
       - name: List built executables
         run: |
@@ -187,17 +189,6 @@ jobs:
           name: windows-build-log
           path: build.log
           if-no-files-found: ignore
-
-      - name: Push debug log on failure
-        if: failure()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -B build-debug
-          Copy-Item build.log -Destination build_error.txt -Force
-          git add build_error.txt
-          git commit -m "debug: compiler error log"
-          git push origin build-debug --force
 
   # =============================================================================
   # BUILD LINUX (AppImage, deb, rpm)
@@ -253,7 +244,7 @@ jobs:
       - name: Build Tauri (Linux)
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles deb,appimage --no-sign
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -306,7 +297,7 @@ jobs:
       - name: Build Tauri (macOS)
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml
-          npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign || true
+          npx --prefix frontend tauri build --ignore-version-mismatches --bundles dmg --no-sign
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -524,49 +515,67 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Python Static Security Scan (Bandit) & Dependency CVE Audit
+        run: |
+          python -m pip install --upgrade pip bandit pip-audit
+          bandit -r backend -x backend/tests -ll -ii
+          pip-audit -r backend/requirements-lightweight.txt --strict
+
+      - name: Run Frontend Dependency Security Audit
+        working-directory: frontend
+        run: npm audit --audit-level=high --omit=dev
+
+      - name: Run Secret Scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
-        continue-on-error: true
+        uses: aquasecurity/trivy-action@0.28.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
+          severity: 'HIGH,CRITICAL'
+          exit-code: '1'
           format: 'sarif'
           output: 'trivy-results.sarif'
 
       - name: Upload Trivy results to GitHub Security
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        continue-on-error: true
+        if: always() && hashFiles('trivy-results.sarif') != ''
         with:
           sarif_file: 'trivy-results.sarif'
 
       - name: Run GitHub CodeQL
         uses: github/codeql-action/init@v3
-        continue-on-error: true
         with:
           languages: javascript-typescript, python
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
-        continue-on-error: true
 
   # =============================================================================
   # RELEASE
   # =============================================================================
   release:
     name: Create Release
-    needs: [build-windows, build-linux, build-macos, build-android, build-ios, build-docker]
+    needs: [build-windows, build-linux, build-macos, build-android, build-ios, build-docker, security]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    continue-on-error: true
     permissions:
       contents: write
       packages: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           path: artifacts
           merge-multiple: true
@@ -581,14 +590,12 @@ jobs:
           mv artifacts/jarvis-omega-ios/* release/ios/ 2>/dev/null || true
 
       - name: Create checksums
-        continue-on-error: true
         run: |
           cd release
-          find . -type f -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.dmg" -o -name "*.apk" -o -name "*.aab" -o -name "*.ipa" | xargs sha256sum > SHA256SUMS.txt || true
+          find . -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.dmg" -o -name "*.apk" -o -name "*.aab" -o -name "*.ipa" \) -print0 | xargs -0 -r sha256sum > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
-        continue-on-error: true
         with:
           files: |
             release/windows/*

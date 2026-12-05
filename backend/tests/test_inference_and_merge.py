@@ -387,7 +387,7 @@ class TestProtocolsAndRouting(unittest.IsolatedAsyncioTestCase):
                     "id": "my-custom",
                     "name": "Internal Inference",
                     "protocol": "custom_http",
-                    "base_url": "https://inference.internal.local/v2/run",
+                    "base_url": "https://inference.example.com/v2/run",
                     "http_method": "POST",
                     "api_key": "tok-custom-8888",
                     "default_model": "internal-llm-v2",
@@ -425,7 +425,7 @@ class TestProtocolsAndRouting(unittest.IsolatedAsyncioTestCase):
 
                 call_args = mock_http.request.call_args
                 self.assertEqual(call_args.args[0], "POST")
-                self.assertEqual(call_args.args[1], "https://inference.internal.local/v2/run")
+                self.assertEqual(call_args.args[1], "https://inference.example.com/v2/run")
                 self.assertEqual(call_args.kwargs["headers"]["X-Custom-Auth"], "Token tok-custom-8888")
                 self.assertEqual(call_args.kwargs["headers"]["X-Target-Model"], "internal-llm-v2")
                 sent = call_args.kwargs["json"]

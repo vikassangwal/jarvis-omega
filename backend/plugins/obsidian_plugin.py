@@ -340,21 +340,30 @@ class ObsidianClient:
     # FILE OPERATIONS
     # -------------------------------------------------------------------------
 
+    def _resolve_vault_path(self, rel_path: str) -> Path:
+        """Canonicalize a relative path strictly inside the Obsidian vault root."""
+        if not self._vault_path:
+            raise ValueError("Obsidian vault path is not configured")
+        vault_root = Path(self._vault_path).resolve()
+        candidate = (vault_root / str(rel_path or "")).resolve()
+        if not candidate.is_relative_to(vault_root) or candidate == vault_root:
+            raise PermissionError(f"Obsidian path escapes vault root: {rel_path!r}")
+        return candidate
+
     def create_file(self, path: str, content: str, frontmatter: dict | None = None) -> bool:
-        """Create new file."""
+        """Create new file strictly inside vault."""
         if not self._vault_path:
             return False
 
-        file_path = self._vault_path / path
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if frontmatter:
-            import yaml
-            content = "---\n" + yaml.dump(frontmatter) + "---\n\n" + content
-
         try:
+            file_path = self._resolve_vault_path(path)
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+
+            if frontmatter:
+                import yaml
+                content = "---\n" + yaml.dump(frontmatter) + "---\n\n" + content
+
             file_path.write_text(content, encoding="utf-8")
-            # Re-index
             asyncio.create_task(self._build_file_index())
             return True
         except Exception as e:
@@ -366,14 +375,13 @@ class ObsidianClient:
         return self.create_file(path, content, frontmatter)
 
     def delete_file(self, path: str) -> bool:
-        """Delete file."""
+        """Delete file strictly inside vault."""
         if not self._vault_path:
             return False
 
-        file_path = self._vault_path / path
         try:
+            file_path = self._resolve_vault_path(path)
             file_path.unlink()
-            # Re-index
             asyncio.create_task(self._build_file_index())
             return True
         except Exception as e:
@@ -381,17 +389,15 @@ class ObsidianClient:
             return False
 
     def move_file(self, source: str, destination: str) -> bool:
-        """Move/rename file."""
+        """Move/rename file strictly inside vault."""
         if not self._vault_path:
             return False
 
-        src_path = self._vault_path / source
-        dst_path = self._vault_path / destination
-
         try:
+            src_path = self._resolve_vault_path(source)
+            dst_path = self._resolve_vault_path(destination)
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             src_path.rename(dst_path)
-            # Re-index
             asyncio.create_task(self._build_file_index())
             return True
         except Exception as e:

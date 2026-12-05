@@ -347,11 +347,28 @@ def test_requires_hitl_confirmation_for_all_5_categories_is_non_bypassable(
     ):
         assert requires_hitl_confirmation(action_name, bypass_payload, permissive_boundary) is True
 
-    # Explicit approval flag or non-empty token satisfies confirmation
-    assert requires_hitl_confirmation(action_name, {**payload, "approved": True}, permissive_boundary) is False
+    # Plaintext approved=True or forged tokens MUST NOT satisfy HITL confirmation
+    assert requires_hitl_confirmation(action_name, {**payload, "approved": True}, permissive_boundary) is True
+    assert requires_hitl_confirmation(
+        action_name, {**payload, "approval_token": "hitl-forged-001"}, permissive_boundary
+    ) is True
+
+    # Real cryptographic SecurityGovernanceEngine token satisfies confirmation
+    from security.security_governance import PermissionCategory, get_security_governance
+    gov = get_security_governance()
+    assessment = gov.assess_action(action=action_name, params=payload, category=PermissionCategory.SYSTEM_SETTINGS, user_id="spec-u1", session_id="spec-s1", requires_approval_hint=True)
+    rec = gov.create_approval_request(assessment, action=action_name, params=payload, user_id="spec-u1", session_id="spec-s1")
+    gov.resolve_approval(rec.approval_id, True, user_id="spec-u1")
+    real_token = gov.get_approval_token(rec.approval_id, user_id="spec-u1")
+    assert real_token
     assert (
         requires_hitl_confirmation(
-            action_name, {**payload, "approval_token": "hitl-approved-001"}, permissive_boundary
+            action_name,
+            {**payload, "approval_token": real_token},
+            permissive_boundary,
+            user_id="spec-u1",
+            session_id="spec-s1",
+            consume=True,
         )
         is False
     )
@@ -397,12 +414,20 @@ async def test_hitl_gate_blocks_all_5_categories_until_approved(
     assert hil_req is not None
     assert hil_req.status == InterruptStatus.PENDING
 
-    # 2. Explicitly approved execution MUST succeed
+    # 2. Mint genuine cryptographic single-use approval token and execute cleanly
+    from security.security_governance import PermissionCategory, get_security_governance
+    gov = get_security_governance()
+    assessment = gov.assess_action(action=action_name, params=payload, category=PermissionCategory.SYSTEM_SETTINGS, user_id="operator-1", session_id="default", requires_approval_hint=True)
+    rec = gov.create_approval_request(assessment, action=action_name, params=payload, user_id="operator-1", session_id="default")
+    gov.resolve_approval(rec.approval_id, True, user_id="operator-1")
+    real_token = gov.get_approval_token(rec.approval_id, user_id="operator-1")
+    assert real_token
+
     approved = await agent.execute_task(
         {
             "user_id": "operator-1",
             "action": action_name,
-            "payload": {**payload, "approved": True},
+            "payload": {**payload, "approval_token": real_token},
         }
     )
     assert approved.status == "completed"
@@ -420,10 +445,17 @@ async def test_hitl_gate_blocks_all_5_categories_until_approved(
 async def test_audit_log_captures_executions_and_supports_filtering():
     pa = PersonalAssistantSpecialistAgent()
 
+    from security.security_governance import PermissionCategory, get_security_governance
+    gov = get_security_governance()
+    assessment = gov.assess_action(action="send_email", params={"to": "x@y.com"}, category=PermissionCategory.EMAIL, user_id="u2", session_id="default", requires_approval_hint=True)
+    rec = gov.create_approval_request(assessment, action="send_email", params={"to": "x@y.com"}, user_id="u2", session_id="default")
+    gov.resolve_approval(rec.approval_id, True, user_id="u2")
+    u2_token = gov.get_approval_token(rec.approval_id, user_id="u2")
+
     await pa.execute_task({"user_id": "u1", "action": "summarize_inbox"})
     await pa.execute_task({"user_id": "u1", "action": "send_email", "payload": {"to": "x@y.com"}})
     await pa.execute_task(
-        {"user_id": "u2", "action": "send_email", "payload": {"to": "x@y.com", "approved": True}}
+        {"user_id": "u2", "action": "send_email", "payload": {"to": "x@y.com", "approval_token": u2_token}}
     )
 
     all_entries = get_audit_log()

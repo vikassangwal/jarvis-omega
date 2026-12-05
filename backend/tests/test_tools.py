@@ -25,13 +25,26 @@ def tool_registry():
 
 @pytest.fixture
 def isolated_workspace(tmp_path):
-    """Redirect built-in file tools to a temporary workspace and restore afterward."""
+    """Redirect built-in file tools and security policy to a temporary workspace."""
+    from security.security_governance import (
+        PermissionCategory,
+        PermissionDecision,
+        reset_security_governance,
+    )
+
     previous = file_tools.get_workspace().workspace_root
     file_tools.set_workspace_root(tmp_path)
+    gov = reset_security_governance(tmp_path / "security_policy.json")
+    gov.set_permission(
+        PermissionCategory.FILESYSTEM,
+        PermissionDecision.ALLOW_SCOPED,
+        allowed_scopes=[str(tmp_path)],
+    )
     try:
         yield tmp_path
     finally:
         file_tools.set_workspace_root(previous)
+        reset_security_governance()
 
 
 def test_tool_registry_initialization(tool_registry):
@@ -186,11 +199,25 @@ async def test_file_operations(tool_registry, isolated_workspace):
     test_path = "jarvis_test_file.txt"
     test_content = "Test file content"
 
-    # Write
-    write_res = await tool_registry.execute_result("file_write", {
+    # Write (using approved single-use token or scoped write permission)
+    from security.security_governance import get_security_governance
+    gov = get_security_governance()
+
+    write_first = await tool_registry.execute_result("file_write", {
         "path": test_path,
         "content": test_content,
     })
+    if not write_first.success and write_first.metadata.get("approval_required"):
+        aid = write_first.metadata["approval_request"]["approval_id"]
+        gov.resolve_approval(aid, True, user_id="dev_local")
+        tok = gov.get_approval_token(aid, user_id="dev_local")
+        write_res = await tool_registry.execute_result(
+            "file_write",
+            {"path": test_path, "content": test_content},
+            approval_token=tok,
+        )
+    else:
+        write_res = write_first
     assert write_res.success is True
     assert write_res.result["success"] is True
 
@@ -212,10 +239,17 @@ async def test_file_operations(tool_registry, isolated_workspace):
     assert list_res.result["count"] == 1
     assert list_res.result["files"][0]["name"] == test_path
 
-    # Delete
-    del_res = await tool_registry.execute_result("file_delete", {
-        "path": test_path,
-    })
+    # Delete requires approval (Level 3 destructive): fail-closed first, then execute with single-use token
+    del_blocked = await tool_registry.execute_result("file_delete", {"path": test_path})
+    assert del_blocked.success is False
+    del_aid = del_blocked.metadata["approval_request"]["approval_id"]
+    gov.resolve_approval(del_aid, True, user_id="dev_local")
+    del_tok = gov.get_approval_token(del_aid, user_id="dev_local")
+    del_res = await tool_registry.execute_result(
+        "file_delete",
+        {"path": test_path},
+        approval_token=del_tok,
+    )
     assert del_res.success is True
     assert del_res.result["success"] is True
 

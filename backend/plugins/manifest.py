@@ -147,10 +147,10 @@ class PluginManifest:
     checksum: str = ""
     signature: str = ""
 
-    # Runtime
+    # Runtime (fail closed by default: auto_load requires explicit opt-in)
     sandboxed: bool = True
-    auto_load: bool = True
-    hot_reload: bool = True
+    auto_load: bool = False
+    hot_reload: bool = False
 
     def __post_init__(self):
         # Normalize string dependencies passed by legacy plugins

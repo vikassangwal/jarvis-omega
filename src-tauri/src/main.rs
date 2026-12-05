@@ -72,7 +72,6 @@ async fn main() {
             greet,
             get_system_info,
             get_system_metrics,
-            execute_shell_command,
             open_external_url,
             show_in_folder,
             ollama_generate,
@@ -114,7 +113,11 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn test_app_sanity() {
-        assert!(true);
+    fn test_command_surface_no_arbitrary_shell() {
+        let src = include_str!("main.rs");
+        assert!(
+            !src.contains("tauri::generate_handler![\n            greet,\n            get_system_info,\n            get_system_metrics,\n            execute_shell_command"),
+            "Arbitrary shell command must never be exposed in Tauri IPC"
+        );
     }
 }

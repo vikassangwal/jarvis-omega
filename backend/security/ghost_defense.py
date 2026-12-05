@@ -562,32 +562,11 @@ class GhostDefense:
         """Load default secret trigger codes."""
         # These would be configured by user during setup
         # Format: "secret_code" -> [actions]
-        self._trigger_codes = {
-            # Example triggers (user would customize)
-            "GHOST-LOCKDOWN": [
-                DefenseAction.LOCK_DEVICE,
-                DefenseAction.CAPTURE_PHOTO,
-                DefenseAction.GET_LOCATION,
-            ],
-            "GHOST-WIPE": [
-                DefenseAction.WIPE_DATA,
-                DefenseAction.CAPTURE_PHOTO,
-                DefenseAction.GET_LOCATION,
-            ],
-            "GHOST-STEALTH": [
-                DefenseAction.STEALTH_MODE,
-                DefenseAction.CAPTURE_PHOTO,
-                DefenseAction.GET_LOCATION,
-            ],
-            "GHOST-FULL": [
-                DefenseAction.CAPTURE_PHOTO,
-                DefenseAction.CAPTURE_SCREENSHOT,
-                DefenseAction.GET_LOCATION,
-                DefenseAction.LOCK_DEVICE,
-                DefenseAction.WIPE_DATA,
-                DefenseAction.LOCK_BIOS,
-            ],
-        }
+        if self.config.get("enable_default_triggers", False):
+            self._trigger_codes = {}
+        else:
+            # Never arm destructive remote-wipe codes by default without explicit user configuration
+            self._trigger_codes = {}
 
     def register_trigger(self, code: str, actions: list[DefenseAction]) -> None:
         """Register a custom trigger code."""
@@ -714,14 +693,19 @@ class GhostDefense:
                 )
 
             elif action == DefenseAction.WIPE_DATA:
-                # Wipe user data directories
-                wipe_paths = self.config.get("wipe_paths", [
-                    str(Path.home() / ".jarvis-omega"),
-                    str(Path.home() / "Documents"),
-                    str(Path.home() / "Desktop"),
-                    str(Path.home() / "Downloads"),
-                ])
-                report = await self.wiper.wipe_partition(wipe_paths[0])  # Simplified
+                # Never wipe arbitrary home folders unless explicitly configured and authorized
+                wipe_root = Path.home() / ".jarvis-omega"
+                wipe_paths = self.config.get("wipe_paths", [str(wipe_root)])
+                resolved_target = Path(wipe_paths[0]).resolve()
+                if not resolved_target.is_relative_to(wipe_root.resolve()):
+                    return DefenseResult(
+                        action=action,
+                        status=DefenseStatus.FAILED,
+                        timestamp=start_time,
+                        data={},
+                        error="Refusing to wipe directory outside .jarvis-omega partition",
+                    )
+                report = await self.wiper.wipe_partition(str(resolved_target))
                 return DefenseResult(
                     action=action,
                     status=DefenseStatus.COMPLETED,

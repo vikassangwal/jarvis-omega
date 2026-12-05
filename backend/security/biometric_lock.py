@@ -737,11 +737,13 @@ class BiometricLock:
                     data = json.loads(decrypted.decode("utf-8"))
                 elif isinstance(raw, dict) and raw.get("signed"):
                     payload_json = raw["payload"]
-                    if self._hmac_key:
-                        expected = hmac.new(self._hmac_key, payload_json.encode("utf-8"), hashlib.sha256).hexdigest()
-                        if not hmac.compare_digest(expected, raw.get("hmac", "")):
-                            logger.error(f"HMAC verification failed for template {template_file}")
-                            continue
+                    if not self._hmac_key:
+                        logger.error(f"Signed template {template_file} rejected without hmac_key")
+                        continue
+                    expected = hmac.new(self._hmac_key, payload_json.encode("utf-8"), hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(expected, raw.get("hmac", "")):
+                        logger.error(f"HMAC verification failed for template {template_file}")
+                        continue
                     data = json.loads(payload_json)
                 else:
                     data = raw

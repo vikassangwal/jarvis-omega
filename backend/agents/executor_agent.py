@@ -230,13 +230,13 @@ When user asks you to do something, think: what code/commands achieve this? Then
             await self._e2b_session.close()
 
     async def _init_browser(self) -> None:
-        """Initialize browser automation."""
+        """Initialize browser automation with sandboxing enabled."""
         try:
             from playwright.async_api import async_playwright
             self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-setuid-sandbox"],
+                args=["--disable-dev-shm-usage"],
             )
             self._page = await self._browser.new_page()
             logger.info("Browser automation ready")
@@ -580,17 +580,21 @@ Return ONLY a JSON object with:
             async for chunk in self._execute_shell_stream(code, context):
                 yield chunk
 
+    def _sandbox_subprocess_env(self) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", ""),
+            "PATHEXT": os.environ.get("PATHEXT", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            "TEMP": str(self._working_dir),
+            "TMP": str(self._working_dir),
+            "HOME": str(self._working_dir),
+            "PYTHONNOUSERSITE": "1",
+        }
+
     # Python execution
     async def _execute_python(self, code: str, context: AgentContext) -> ExecutionResult:
-        start = time.time()
-
-        # Use sandbox if available
-        if hasattr(self, '_e2b_session') and self._e2b_session:
-            return await self._execute_python_e2b(code)
-        elif hasattr(self, '_docker_client') and self._docker_client:
-            return await self._execute_python_docker(code)
-        else:
-            return await self._execute_python_local(code)
+        # Execute via isolated local subprocess with scrubbed env and timeout kill
+        return await self._execute_python_local(code)
 
     async def _execute_python_local(self, code: str) -> ExecutionResult:
         start = time.time()
@@ -600,12 +604,14 @@ Return ONLY a JSON object with:
             f.write(code)
             script_path = f.name
 
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, script_path,
+                sys.executable, "-I", "-s", script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._working_dir,
+                env=self._sandbox_subprocess_env(),
             )
 
             stdout, stderr = await asyncio.wait_for(
@@ -615,13 +621,19 @@ Return ONLY a JSON object with:
 
             return ExecutionResult(
                 success=proc.returncode == 0,
-                stdout=stdout.decode(),
-                stderr=stderr.decode(),
+                stdout=stdout.decode(errors="replace"),
+                stderr=stderr.decode(errors="replace"),
                 return_code=proc.returncode,
                 execution_time=time.time() - start,
             )
 
         except asyncio.TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    await proc.communicate()
+                except Exception:
+                    pass
             return ExecutionResult(
                 success=False,
                 error=f"Timeout after {self.sandbox_config.timeout}s",
@@ -739,18 +751,20 @@ Return ONLY a JSON object with:
     async def _execute_shell(self, command: str, context: AgentContext) -> ExecutionResult:
         start = time.time()
 
+        proc = None
         try:
             # Parse command safely
             if isinstance(command, str):
                 args = shlex.split(command)
             else:
-                args = command
+                args = list(command)
 
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._working_dir,
+                env=self._sandbox_subprocess_env(),
             )
 
             stdout, stderr = await asyncio.wait_for(
@@ -760,13 +774,19 @@ Return ONLY a JSON object with:
 
             return ExecutionResult(
                 success=proc.returncode == 0,
-                stdout=stdout.decode(),
-                stderr=stderr.decode(),
+                stdout=stdout.decode(errors="replace"),
+                stderr=stderr.decode(errors="replace"),
                 return_code=proc.returncode,
                 execution_time=time.time() - start,
             )
 
         except asyncio.TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    await proc.communicate()
+                except Exception:
+                    pass
             return ExecutionResult(success=False, error="Timeout", execution_time=time.time() - start)
         except Exception as e:
             return ExecutionResult(success=False, error=str(e), execution_time=time.time() - start)
@@ -821,7 +841,10 @@ Return ONLY a JSON object with:
 
     async def _tool_execute_sql(self, params: dict) -> dict:
         query = params.get("query", "")
-        db_path = params.get("database", str(self._working_dir / "vega.db"))
+        raw_db = params.get("database")
+        from tools.builtin.file_tools import get_workspace
+        ws = get_workspace()
+        db_path = str(ws.resolve_path(raw_db)) if raw_db else str(ws.workspace_root / "vega.db")
 
         import sqlite3
         try:

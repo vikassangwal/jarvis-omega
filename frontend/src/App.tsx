@@ -11,12 +11,14 @@ import {
   Mic,
   Monitor,
   Settings as SettingsIcon,
+  Shield,
 } from 'lucide-react'
 import { HolographicHUD } from './components/HUD/HolographicHUD'
 import { VoiceButton } from './components/Controls/VoiceButton'
 import { CommandPalette } from './components/Controls/CommandPalette'
 import { SettingsModal } from './components/Controls/SettingsModal'
 import { MediaConsentModal } from './components/Controls/MediaConsentModal'
+import { SmartApprovalModal } from './components/Controls/SmartApprovalModal'
 import { useWebSocket } from './hooks/useWebSocket'
 import { useVoice } from './hooks/useVoice'
 import { useVegaStore, type WorkspaceTab } from './stores/vegaStore'
@@ -28,6 +30,7 @@ import {
   DeviceControlPanel,
   MemoryPanel,
   NotificationPanel,
+  SecurityControlCenter,
   SystemPanel,
   TaskPanel,
   VisionPanel,
@@ -45,6 +48,7 @@ const WORKSPACE_TABS: ReadonlyArray<{
   { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'agents', label: 'Agents & Traces', icon: Bot },
   { id: 'devices', label: 'Devices & Home', icon: Home },
+  { id: 'security', label: 'Security & Privacy', icon: Shield },
 ]
 
 class ErrorBoundary extends React.Component<
@@ -427,7 +431,7 @@ function App() {
           {WORKSPACE_TABS.map((tab) => {
             const Icon = tab.icon
             const isActive = activeWorkspaceTab === tab.id
-            const showApprovalCount = tab.id === 'agents' && approvalQueue.length > 0
+            const showApprovalCount = (tab.id === 'agents' || tab.id === 'security') && approvalQueue.length > 0
             return (
               <button
                 key={tab.id}
@@ -500,6 +504,12 @@ function App() {
               <DeviceControlPanel />
             </main>
           )}
+
+          {activeWorkspaceTab === 'security' && (
+            <main className="flex-1 flex flex-col min-w-0 min-h-[460px] lg:min-h-0 max-w-7xl w-full mx-auto">
+              <SecurityControlCenter />
+            </main>
+          )}
         </div>
 
         {/* Bottom Voice Dock */}
@@ -545,6 +555,7 @@ function App() {
         <CommandPalette />
         <SettingsModal initialTab={settingsTab} />
         <MediaConsentModal />
+        <SmartApprovalModal />
       </div>
     </ErrorBoundary>
   )

@@ -411,8 +411,65 @@ class ProceduralMemory:
         return result
 
     def _check_precondition(self, precondition: str, context: dict) -> bool:
+        """Safely evaluate simple boolean/comparison expressions without eval() RCE."""
+        import ast
+        import operator
+
+        ops = {
+            ast.Eq: operator.eq,
+            ast.NotEq: operator.ne,
+            ast.Lt: operator.lt,
+            ast.LtE: operator.le,
+            ast.Gt: operator.gt,
+            ast.GtE: operator.ge,
+            ast.In: lambda a, b: a in b,
+            ast.NotIn: lambda a, b: a not in b,
+            ast.Is: operator.is_,
+            ast.IsNot: operator.is_not,
+        }
+
+        def _eval_node(node: ast.AST) -> Any:
+            if isinstance(node, ast.Expression):
+                return _eval_node(node.body)
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.Name):
+                if node.id == "True":
+                    return True
+                if node.id == "False":
+                    return False
+                if node.id == "None":
+                    return None
+                if node.id in context:
+                    return context[node.id]
+                raise KeyError(node.id)
+            if isinstance(node, (ast.List, ast.Tuple)):
+                return [_eval_node(elt) for elt in node.elts]
+            if isinstance(node, ast.Set):
+                return {_eval_node(elt) for elt in node.elts}
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return not bool(_eval_node(node.operand))
+            if isinstance(node, ast.BoolOp):
+                if isinstance(node.op, ast.And):
+                    return all(bool(_eval_node(v)) for v in node.values)
+                if isinstance(node.op, ast.Or):
+                    return any(bool(_eval_node(v)) for v in node.values)
+            if isinstance(node, ast.Compare):
+                left = _eval_node(node.left)
+                for op_node, comparator in zip(node.ops, node.comparators):
+                    fn = ops.get(type(op_node))
+                    if fn is None:
+                        raise ValueError("Unsupported comparison operator")
+                    right = _eval_node(comparator)
+                    if not fn(left, right):
+                        return False
+                    left = right
+                return True
+            raise ValueError(f"Disallowed expression node: {type(node).__name__}")
+
         try:
-            return bool(eval(precondition, {"__builtins__": {}}, context))
+            tree = ast.parse(precondition, mode="eval")
+            return bool(_eval_node(tree))
         except Exception:
             return False
 

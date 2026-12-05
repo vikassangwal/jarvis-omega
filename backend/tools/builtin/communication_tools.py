@@ -97,12 +97,20 @@ class EmailClient:
             return {"success": False, "error": "SMTP not configured"}
 
         try:
+            def _clean_header(val: str) -> str:
+                return str(val or "").replace("\r", " ").replace("\n", " ").strip()
+
+            max_email_recipients = 25
+            all_recipients = [_clean_header(r) for r in (list(to) + list(cc or []) + list(bcc or [])) if _clean_header(r)]
+            if len(all_recipients) > max_email_recipients:
+                return {"success": False, "error": f"Too many recipients ({len(all_recipients)} > {max_email_recipients})"}
+
             msg = MIMEMultipart("alternative")
-            msg["Subject"] = subject
-            msg["From"] = f"{from_name} <{self._smtp_config['username']}>" if from_name else self._smtp_config["username"]
-            msg["To"] = ", ".join(to)
+            msg["Subject"] = _clean_header(subject)
+            msg["From"] = f"{_clean_header(from_name)} <{self._smtp_config['username']}>" if from_name else self._smtp_config["username"]
+            msg["To"] = ", ".join(_clean_header(x) for x in to)
             if cc:
-                msg["Cc"] = ", ".join(cc)
+                msg["Cc"] = ", ".join(_clean_header(x) for x in cc)
 
             # Plain text part
             msg.attach(MIMEText(body, "plain", "utf-8"))
@@ -113,12 +121,12 @@ class EmailClient:
 
             # Attachments
             if attachments:
+                import os as _os
                 for att in attachments:
-                    part = MIMEApplication(att["content"], Name=att["filename"])
-                    part["Content-Disposition"] = f'attachment; filename="{att["filename"]}"'
+                    safe_name = _os.path.basename(_clean_header(str(att.get("filename", "attachment")))).replace('"', "_")
+                    part = MIMEApplication(att["content"], Name=safe_name)
+                    part["Content-Disposition"] = f'attachment; filename="{safe_name}"'
                     msg.attach(part)
-
-            all_recipients = to + (cc or []) + (bcc or [])
 
             if self._smtp_config["use_ssl"]:
                 context = ssl.create_default_context()
@@ -126,11 +134,13 @@ class EmailClient:
                     self._smtp_config["host"],
                     self._smtp_config["port"],
                     context=context,
+                    timeout=30,
                 )
             else:
                 server = smtplib.SMTP(
                     self._smtp_config["host"],
                     self._smtp_config["port"],
+                    timeout=30,
                 )
                 if self._smtp_config["use_tls"]:
                     server.starttls(context=ssl.create_default_context())
@@ -146,8 +156,10 @@ class EmailClient:
             return {"success": True, "recipients": all_recipients}
 
         except Exception as e:
-            logger.error(f"Email send failed: {e}")
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            safe_err = redact_secrets(str(e))
+            logger.error(f"Email send failed: {safe_err}")
+            return {"success": False, "error": safe_err}
 
 
 _email_client = EmailClient()
@@ -297,7 +309,8 @@ class SMSClient:
             )
             return {"success": True, "sid": msg.sid, "status": msg.status}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
     async def _send_plivo(self, to: str, message: str) -> dict:
         config = self._providers.get("plivo")
@@ -314,7 +327,8 @@ class SMSClient:
             )
             return {"success": True, "uuid": response.message_uuid}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
     async def _send_email_gateway(self, to: str, message: str) -> dict:
         config = self._providers.get("email_gateway")
@@ -386,6 +400,8 @@ async def sms_send_bulk(params: dict) -> dict:
 
     if not recipients or not message:
         return {"success": False, "error": "Recipients and message required"}
+    if len(recipients) > 25:
+        return {"success": False, "error": "Bulk SMS recipient limit is 25 per batch"}
 
     results = []
     for to in recipients:
@@ -433,6 +449,8 @@ class PushNotificationClient:
 
         if isinstance(tokens, str):
             tokens = [tokens]
+        if len(tokens) > 25:
+            return {"success": False, "error": "FCM batch recipient limit is 25 tokens"}
 
         try:
             import firebase_admin
@@ -465,7 +483,8 @@ class PushNotificationClient:
                 "responses": [r.message_id if r.success else r.exception for r in response.responses],
             }
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
     async def send_apns(
         self,
@@ -519,7 +538,8 @@ class PushNotificationClient:
                         return {"success": False, "error": f"APNs error: {resp.status} - {text}"}
 
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
 
 _push_client = PushNotificationClient()
@@ -584,16 +604,20 @@ async def push_send_apns(params: dict) -> dict:
 # =============================================================================
 
 async def webhook_send(params: dict) -> dict:
-    """Send webhook."""
+    """Send webhook after SSRF/redirect validation and header redaction."""
+    from security.network_guard import SSRFBlockedError, redact_secrets, validate_outbound_url
+
     url = params.get("url", "")
     payload = params.get("payload", {})
-    headers = params.get("headers", {})
-    method = params.get("method", "POST")
-    timeout = params.get("timeout", 30)
+    headers = dict(params.get("headers", {}) or {})
+    method = str(params.get("method", "POST")).upper()
+    timeout = min(max(int(params.get("timeout", 30)), 1), 120)
     auth = params.get("auth")
 
     if not url:
         return {"success": False, "error": "URL required"}
+    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+        return {"success": False, "error": f"Unsupported HTTP method: {method}"}
 
     if auth:
         if auth.get("type") == "bearer":
@@ -607,13 +631,33 @@ async def webhook_send(params: dict) -> dict:
         headers["Content-Type"] = "application/json"
 
     try:
+        allow_local = False
+        try:
+            from security.security_governance import (
+                PermissionCategory,
+                PermissionDecision,
+                get_security_governance,
+            )
+
+            rule = get_security_governance().get_rule(PermissionCategory.LOCAL_NETWORK)
+            allow_local = rule.decision in (
+                PermissionDecision.ALLOW,
+                PermissionDecision.ALLOW_SESSION,
+                PermissionDecision.ALLOW_TIMED,
+            )
+        except Exception:
+            allow_local = False
+
+        validated = validate_outbound_url(url, allow_local=allow_local)
+
         async with aiohttp.ClientSession() as session:
             async with session.request(
                 method,
-                url,
+                validated.url,
                 json=payload,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
             ) as resp:
                 response_text = await resp.text()
                 try:
@@ -626,17 +670,21 @@ async def webhook_send(params: dict) -> dict:
                     "status": resp.status,
                     "response": response_json,
                 }
+    except SSRFBlockedError as e:
+        return {"success": False, "error": f"SSRF blocked: {e}"}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def webhook_send_batch(params: dict) -> dict:
-    """Send multiple webhooks."""
+    """Send multiple webhooks (capped to prevent bulk abuse)."""
     webhooks = params.get("webhooks", [])
     delay = params.get("delay", 0)
 
     if not webhooks:
         return {"success": False, "error": "Webhooks required"}
+    if len(webhooks) > 25:
+        return {"success": False, "error": "Batch size exceeds maximum limit of 25 webhooks"}
 
     results = []
     for wh in webhooks:
@@ -706,7 +754,8 @@ class ChatPlatformClient:
                         return {"success": True, "message": await resp.json()}
                     return {"success": False, "error": f"Discord API error: {resp.status}"}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
     async def slack_send(
         self,
@@ -738,7 +787,8 @@ class ChatPlatformClient:
                         return {"success": True, "message": data}
                     return {"success": False, "error": data.get("error", "Unknown error")}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
     async def telegram_send(
         self,
@@ -760,7 +810,8 @@ class ChatPlatformClient:
                         return {"success": True, "message": data}
                     return {"success": False, "error": data.get("description", "Unknown error")}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            from security.network_guard import redact_secrets
+            return {"success": False, "error": redact_secrets(str(e))}
 
 
 _chat_client = ChatPlatformClient()
@@ -835,7 +886,7 @@ def register_communication_tools(registry: ToolRegistry) -> None:
         ("email_configure", email_configure, "Configure email client", [
             ToolParameter("smtp", "object", "SMTP config: host, port, username, password, use_tls, use_ssl"),
             ToolParameter("imap", "object", "IMAP config: host, port, username, password, use_ssl"),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("email_send", email_send, "Send email", [
             ToolParameter("to", "array", "Recipient emails", required=True),
@@ -861,7 +912,7 @@ def register_communication_tools(registry: ToolRegistry) -> None:
         ("sms_configure", sms_configure, "Configure SMS client", [
             ToolParameter("provider", "string", "Provider: twilio, plivo, email_gateway", required=True),
             ToolParameter("config", "object", "Provider config", required=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("sms_send", sms_send, "Send SMS", [
             ToolParameter("to", "string", "Phone number", required=True),
@@ -880,7 +931,7 @@ def register_communication_tools(registry: ToolRegistry) -> None:
         ("push_configure", push_configure, "Configure push notifications", [
             ToolParameter("fcm", "object", "FCM config: server_key"),
             ToolParameter("apns", "object", "APNs config: key_id, team_id, bundle_id, private_key, use_sandbox"),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("push_send_fcm", push_send_fcm, "Send FCM push notification", [
             ToolParameter("tokens", "array", "Device tokens", required=True),
@@ -918,7 +969,7 @@ def register_communication_tools(registry: ToolRegistry) -> None:
             ToolParameter("slack", "object", "Slack config: token"),
             ToolParameter("telegram", "object", "Telegram config: token"),
             ToolParameter("matrix", "object", "Matrix config: homeserver, user_id, access_token"),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("discord_send", discord_send, "Send Discord message", [
             ToolParameter("channel_id", "string", "Channel ID", required=True),

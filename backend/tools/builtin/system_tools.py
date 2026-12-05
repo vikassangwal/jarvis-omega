@@ -371,10 +371,12 @@ async def screen_capture(params: dict) -> dict:
     region = params.get("region")
     format = params.get("format", "png")
 
-    output_path = Path(output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        from tools.builtin.file_tools import get_workspace
+        workspace = get_workspace()
+        output_path = workspace.resolve_path(output)
+        workspace.ensure_parent(output_path)
+
         import mss
 
         with mss.mss() as sct:
@@ -611,7 +613,7 @@ def register_system_tools(registry: ToolRegistry) -> None:
 
         ("app_close", app_close, "Close application by name", [
             ToolParameter("app", "string", "Application name", required=True),
-        ], {"requires_approval": False, "sandboxed": False}),
+        ], {"requires_approval": True, "sandboxed": False}),
 
         ("volume_control", volume_control, "Control system volume", [
             ToolParameter("action", "string", "Action: get, set, up, down, mute, unmute, toggle_mute", required=True),
@@ -623,7 +625,7 @@ def register_system_tools(registry: ToolRegistry) -> None:
             ToolParameter("output", "string", "Output path", default="screenshot.png"),
             ToolParameter("region", "array", "Region: [x, y, width, height]"),
             ToolParameter("format", "string", "Image format: png, jpg", default="png"),
-        ], {"requires_approval": False, "sandboxed": False}),
+        ], {"requires_approval": True, "sandboxed": False}),
 
         ("power_control", power_control, "Power management", [
             ToolParameter("action", "string", "Action: sleep, hibernate, shutdown, restart, lock", required=True),

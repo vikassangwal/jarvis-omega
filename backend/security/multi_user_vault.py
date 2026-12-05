@@ -466,20 +466,31 @@ class MultiUserVault:
             json.dump(self._serialize_profile(profile), f, indent=2)
 
     def _serialize_profile(self, profile: UserProfile) -> dict:
+        bio_payload = {
+            "face_embedding": profile.biometric.face_embedding,
+            "voiceprint": profile.biometric.voiceprint,
+            "device_fingerprint": profile.biometric.device_fingerprint,
+            "registered_at": profile.biometric.registered_at,
+            "last_verified": profile.biometric.last_verified,
+            "verification_count": profile.biometric.verification_count,
+        }
+        master_key = self.master_key_manager.get_master_key()
+        if master_key:
+            biometric_block: dict[str, Any] = {
+                "encrypted": True,
+                "envelope": CryptoEngine.wrap_key(master_key, json.dumps(bio_payload).encode("utf-8")),
+            }
+        else:
+            raise PermissionError("Master key required to encrypt biometric profile before persisting")
+
         return {
             "user_id": profile.user_id,
             "username": profile.username,
             "display_name": profile.display_name,
             "role": profile.role.value,
-            "biometric": {
-                "face_embedding": profile.biometric.face_embedding,
-                "voiceprint": profile.biometric.voiceprint,
-                "device_fingerprint": profile.biometric.device_fingerprint,
-                "registered_at": profile.biometric.registered_at,
-                "last_verified": profile.biometric.last_verified,
-                "verification_count": profile.biometric.verification_count,
-            },
-            "partition_key": profile.partition_key,
+            "biometric": biometric_block,
+            # Never persist plaintext partition_key on disk; always unwrap master_key_wrapped at mount time.
+            "partition_key": "",
             "master_key_wrapped": profile.master_key_wrapped,
             "created_at": profile.created_at,
             "last_login": profile.last_login,
@@ -490,13 +501,22 @@ class MultiUserVault:
         }
 
     def _deserialize_profile(self, data: dict) -> UserProfile:
+        raw_bio = data.get("biometric") or {}
+        if isinstance(raw_bio, dict) and raw_bio.get("encrypted"):
+            master_key = self.master_key_manager.get_master_key()
+            if not master_key:
+                raise PermissionError("Master key must be unlocked before reading encrypted biometric profiles")
+            decrypted = CryptoEngine.unwrap_key(master_key, raw_bio["envelope"])
+            bio_data = json.loads(decrypted.decode("utf-8"))
+        else:
+            bio_data = raw_bio
         biometric = BiometricProfile(
-            face_embedding=data["biometric"]["face_embedding"],
-            voiceprint=data["biometric"]["voiceprint"],
-            device_fingerprint=data["biometric"]["device_fingerprint"],
-            registered_at=data["biometric"]["registered_at"],
-            last_verified=data["biometric"]["last_verified"],
-            verification_count=data["biometric"]["verification_count"],
+            face_embedding=bio_data["face_embedding"],
+            voiceprint=bio_data["voiceprint"],
+            device_fingerprint=bio_data["device_fingerprint"],
+            registered_at=bio_data["registered_at"],
+            last_verified=bio_data["last_verified"],
+            verification_count=bio_data["verification_count"],
         )
         return UserProfile(
             user_id=data["user_id"],
@@ -569,7 +589,7 @@ class MultiUserVault:
                 display_name=display_name,
                 role=role,
                 biometric=biometric,
-                partition_key=base64.b64encode(partition_key).decode(),
+                partition_key="",
                 master_key_wrapped=json.dumps(wrapped),
                 permissions=permissions,
             )
@@ -798,17 +818,23 @@ class MultiUserVault:
         """Get user's partition (must be authenticated)."""
         return self._partitions.get(user_id)
 
-    def mount_partition(self, user_id: str) -> UserPartition | None:
-        """Mount user's partition (load encryption key)."""
+    def mount_partition(self, user_id: str, *, caller_verified: bool = False) -> UserPartition | None:
+        """Mount user's partition by unwrapping master_key_wrapped after caller authentication."""
+        if not caller_verified:
+            raise PermissionError("Caller authentication or biometric verification required to mount partition")
+
         if user_id in self._partitions:
             return self._partitions[user_id]
 
         profile = self._users.get(user_id)
-        if not profile:
+        if not profile or not profile.master_key_wrapped:
             return None
 
-        # Decrypt partition key
-        partition_key = base64.b64decode(profile.partition_key)
+        master_key = self.master_key_manager.get_master_key()
+        if not master_key:
+            raise PermissionError("Master key not unlocked; cannot unwrap partition key")
+
+        partition_key = CryptoEngine.unwrap_key(master_key, json.loads(profile.master_key_wrapped))
         partition_path = self.partitions_dir / user_id
         partition = UserPartition(partition_path, partition_key)
         self._partitions[user_id] = partition

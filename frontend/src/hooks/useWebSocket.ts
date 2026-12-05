@@ -24,7 +24,7 @@ interface UseWebSocketReturn {
   connect: () => void
   disconnect: () => void
   send: (type: string, payload?: any, requestId?: string) => Promise<any>
-  sendApprovalResponse: (approvalId: string, approved: boolean) => Promise<any>
+  sendApprovalResponse: (approvalId: string, approved: boolean, grantMode?: 'once' | 'session' | 'scope') => Promise<any>
   on: (event: string, handler: Handler) => () => void
   emit: (type: string, payload?: any) => void
 }
@@ -54,24 +54,30 @@ function notifyState(connected: boolean, quality: ConnectionQuality) {
   stateListeners.forEach((fn) => fn(connected, quality))
 }
 
-function getWebSocketUrl(): string {
+function getWebSocketConfig(): { url: string; protocols?: string[] } {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
-  let clientId: string | null = null
+  let token = ''
   try {
-    clientId = sessionStorage.getItem('vega-ws-tab-id')
-    if (!clientId) {
-      clientId = crypto.randomUUID()
-      sessionStorage.setItem('vega-ws-tab-id', clientId)
-    }
+    token = (
+      localStorage.getItem('jarvis-auth-token') ||
+      localStorage.getItem('vega-auth-token') ||
+      localStorage.getItem('access_token') ||
+      ''
+    ).trim()
   } catch {
-    clientId = crypto.randomUUID()
+    token = ''
   }
 
-  if (isTauri || !window.location.host) {
-    return `ws://127.0.0.1:8080/ws?client_id=${encodeURIComponent(clientId)}`
+  const base =
+    isTauri || !window.location.host
+      ? 'ws://127.0.0.1:8080/ws'
+      : `${protocol}//${window.location.host}/ws`
+
+  if (token) {
+    return { url: base, protocols: ['jarvis-v1', `bearer.${token}`] }
   }
-  return `${protocol}//${window.location.host}/ws?client_id=${encodeURIComponent(clientId)}`
+  return { url: base }
 }
 
 function dispatchHandlers(event: string, payload: any) {
@@ -150,9 +156,9 @@ function connectSocket() {
     return
   }
 
-  const url = getWebSocketUrl()
+  const { url, protocols } = getWebSocketConfig()
   try {
-    const ws = new WebSocket(url)
+    const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url)
     sharedSocket = ws
 
     ws.onopen = () => {
@@ -297,12 +303,63 @@ function connectSocket() {
 
       if (type === 'approval_request') {
         const p: any = payload || {}
-        useVegaStore.getState().setPendingApproval({
+        const store = useVegaStore.getState()
+        const approvalItem = {
           approval_id: String(p.approval_id || ''),
-          task: String(p.task || ''),
-          message: String(p.message || `Approval required for: ${p.task || 'action'}`),
+          task: String(p.task || p.action || ''),
+          message: String(p.message || p.why || `Approval required for: ${p.task || p.action || 'action'}`),
           timeout: typeof p.timeout === 'number' ? p.timeout : 300,
           timestamp: Date.now(),
+          action: p.action ? String(p.action) : undefined,
+          category: p.category ? String(p.category) : undefined,
+          risk_level: typeof p.risk_level === 'number' ? p.risk_level : undefined,
+          target_scope: p.target_scope ? String(p.target_scope) : undefined,
+          what: p.what ? String(p.what) : undefined,
+          why: p.why ? String(p.why) : undefined,
+          data_accessed: p.data_accessed ? String(p.data_accessed) : undefined,
+          risks: Array.isArray(p.risks) ? p.risks.map(String) : undefined,
+          recurring_eligible: typeof p.recurring_eligible === 'boolean' ? p.recurring_eligible : undefined,
+          expires_at: typeof p.expires_at === 'number' ? p.expires_at : undefined,
+          context: p.context && typeof p.context === 'object' ? p.context : undefined,
+        }
+        store.setPendingApproval(approvalItem)
+        store.addNotification({
+          type: 'warning',
+          title: 'Permission Approval Required',
+          message: approvalItem.what || approvalItem.message,
+          source: 'security',
+        })
+        try {
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            const deskNote = new Notification('JARVIS Permission Request', {
+              body: approvalItem.what || approvalItem.message,
+              tag: `jarvis-approval-${approvalItem.approval_id}`,
+            })
+            deskNote.onclick = () => window.focus()
+          }
+        } catch {
+          // Desktop notification optional when unsupported
+        }
+      }
+
+      if (type === 'security_alert') {
+        const p: any = payload || {}
+        const store = useVegaStore.getState()
+        store.addSecurityAlert({
+          id: String(p.id || crypto.randomUUID()),
+          timestamp: normalizeTimestampMs(p.timestamp),
+          event_type: String(p.event_type || 'security_alert'),
+          severity: String(p.severity || 'high'),
+          category: p.category ? String(p.category) : undefined,
+          user_id: p.user_id ? String(p.user_id) : undefined,
+          message: String(p.message || 'Security event detected'),
+          recommendation: p.recommendation ? String(p.recommendation) : undefined,
+        })
+        store.addNotification({
+          type: 'security',
+          title: `Security Alert (${String(p.severity || 'high').toUpperCase()})`,
+          message: String(p.message || 'Security anomaly detected'),
+          source: 'security-monitor',
         })
       }
 
@@ -508,13 +565,23 @@ export function useWebSocket(): UseWebSocketReturn {
     })
   }, [])
 
-  const sendApprovalResponse = useCallback(async (approvalId: string, approved: boolean) => {
-    try {
-      return await send('approval_response', { approval_id: approvalId, approved })
-    } finally {
-      useVegaStore.getState().resolveApproval(approvalId)
-    }
-  }, [send])
+  const sendApprovalResponse = useCallback(
+    async (approvalId: string, approved: boolean, grantMode: 'once' | 'session' | 'scope' = 'once') => {
+      if (typeof approved !== 'boolean') {
+        throw new Error('Approval decision must be a strict boolean')
+      }
+      try {
+        return await send('approval_response', {
+          approval_id: approvalId,
+          approved,
+          grant_mode: grantMode,
+        })
+      } finally {
+        useVegaStore.getState().resolveApproval(approvalId)
+      }
+    },
+    [send]
+  )
 
   return {
     isConnected,

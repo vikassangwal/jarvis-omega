@@ -837,12 +837,11 @@ Provide a unified, well-structured response."""
             await self.websocket_manager.connection_manager.broadcast(message, room=room)
 
     def _requires_human_approval(self, task: str) -> bool:
-        """Check if task requires human approval (only for explicit destructive commands when HUD is active)."""
+        """
+        Check if task requires human approval.
+        Never bypasses approval just because a desktop/HUD WebSocket client is disconnected.
+        """
         if not self.orchestrator_config.enable_human_in_loop:
-            return False
-
-        # Never block for 300s when no HUD WebSocket clients are connected to approve
-        if not self._has_active_hud_clients():
             return False
 
         task_stripped = task.strip()
@@ -882,7 +881,7 @@ Provide a unified, well-structured response."""
         if destructive_pattern.search(task_lower):
             return True
 
-        # Also respect custom configured keywords only when paired with an explicit execution verb
+        # Also respect custom configured keywords paired with execution verbs
         exec_verb_pattern = re.compile(
             r"\b(?:run|execute|perform|apply|modify|change|update|remove|delete|send|transfer|deploy|call)\b",
             re.IGNORECASE,
@@ -895,49 +894,92 @@ Provide a unified, well-structured response."""
 
         return False
 
-    async def _request_human_approval(self, task: str, context: AgentContext) -> bool:
-        """Request human approval for sensitive task."""
-        approval_id = str(uuid.uuid4())
-        future = asyncio.Future()
+    async def _request_human_approval(
+        self,
+        task: str,
+        context: AgentContext,
+        *,
+        timeout: float = 300.0,
+    ) -> bool:
+        """
+        Request human approval via SecurityGovernanceEngine + WebSocket broadcast.
+        Fails closed when HUD/client is disconnected or approval times out.
+        """
+        from security.security_governance import (
+            PermissionCategory,
+            RiskLevel,
+            get_security_governance,
+        )
+
+        gov = get_security_governance()
+        raw_user = context.get("user_id") if isinstance(context, dict) else getattr(context, "user_id", None)
+        raw_sess = context.get("session_id") if isinstance(context, dict) else getattr(context, "session_id", None)
+        user_id = str(raw_user or "dev_local")
+        session_id = str(raw_sess or "default")
+        assessment = gov.assess_action(
+            action="orchestrator_task",
+            params={"task": task},
+            category=PermissionCategory.SYSTEM_SETTINGS,
+            user_id=user_id,
+            session_id=session_id,
+            target_scope=task[:120],
+            why="Orchestrator detected consequential/destructive task intent",
+            requires_approval_hint=True,
+        )
+        assessment.risk_level = max(assessment.risk_level, RiskLevel.CONSEQUENTIAL)
+        rec = gov.create_approval_request(
+            assessment,
+            action="orchestrator_task",
+            params={"task": task},
+            user_id=user_id,
+            session_id=session_id,
+            ttl_seconds=300.0,
+        )
+        approval_id = rec.approval_id
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bool] = loop.create_future()
         self._pending_approvals[approval_id] = future
 
-        # Emit approval request
         if self.event_bus:
-            await self.event_bus.emit("human.approval_requested", {
-                "approval_id": approval_id,
-                "task": task,
-                "context": context.metadata,
-                "timeout": 300,  # 5 minutes
-            })
+            await self.event_bus.emit("human.approval_requested", rec.to_public_dict())
 
-        # Broadcast to HUD
         await self._broadcast_ws({
             "type": "approval_request",
-            "payload": {
-                "approval_id": approval_id,
-                "task": task,
-                "message": f"Approval required for: {task}",
-            },
+            "payload": rec.to_public_dict(),
         }, room="hud")
 
         self._orchestrator_stats["human_approvals"] += 1
 
         try:
-            approved = await asyncio.wait_for(future, timeout=300)
-            return approved
+            approved = await asyncio.wait_for(future, timeout=timeout)
+            return approved is True
         except asyncio.TimeoutError:
-            logger.warning(f"Approval timeout for task: {task}")
+            logger.warning(f"Approval timeout for task (failing closed): {task}")
+            with contextlib.suppress(Exception):
+                gov.resolve_approval(approval_id, False, user_id=user_id)
             return False
         finally:
             self._pending_approvals.pop(approval_id, None)
 
-    def approve_task(self, approval_id: str, approved: bool) -> bool:
-        """Resolve human approval (called from UI)."""
+    def approve_task(self, approval_id: str, approved: bool, user_id: str | None = None, grant_mode: str = "once") -> bool:
+        """Resolve human approval with strict boolean check and replay protection."""
+        if type(approved) is not bool:
+            raise ValueError("Approval decision must be a strict boolean")
+        from security.security_governance import get_security_governance
+
+        resolved_gov, _ = get_security_governance().resolve_approval(
+            approval_id,
+            approved,
+            user_id=user_id,
+            grant_mode=grant_mode,
+        )
+        if not resolved_gov:
+            return False
         future = self._pending_approvals.get(approval_id)
         if future and not future.done():
             future.set_result(approved)
             return True
-        return False
+        return resolved_gov
 
     # -------------------------------------------------------------------------
     # TOOL IMPLEMENTATIONS

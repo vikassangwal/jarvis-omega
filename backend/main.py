@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import signal
 import sys
 import time
@@ -37,6 +38,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
 
 try:
     from prometheus_client import Counter, Histogram, generate_latest
@@ -68,6 +70,14 @@ except ImportError:
 from config import get_settings, settings
 from security.anonymizer import EntityType, get_anonymizer
 from security.auth import AuthClaims, get_auth_manager
+from security.rate_limiter import AtomicRateLimiter
+from security.security_governance import (
+    PERMISSION_METADATA,
+    PermissionCategory,
+    PermissionDecision,
+    RiskLevel,
+    get_security_governance,
+)
 from api.voice_routes import router as voice_router
 
 # Configure logging (ensure log directory exists first)
@@ -114,6 +124,7 @@ class AppState:
     def __init__(self):
         self.settings = get_settings()
         self.start_time = time.time()
+        self.redis_client = None
         self.websocket_manager = None
         self.orchestrator = None
         self.task_queue = None
@@ -300,46 +311,8 @@ def _anonymize_for_cloud(text: str, active_provider: Any) -> tuple[str, bool]:
     return anonymized, bool(meta.get("replacements_made", 0))
 
 
-class SlidingWindowRateLimiter:
-    """In-memory sliding window rate limiter keyed by (client_ip, path)."""
-
-    def __init__(self) -> None:
-        self._buckets: dict[tuple[str, str], collections.deque[float]] = collections.defaultdict(
-            collections.deque
-        )
-        self._lock = asyncio.Lock()
-
-    async def check(self, client_ip: str, path: str, limit: int, window_seconds: int) -> tuple[bool, int, int]:
-        """Record a request if under limit; return (allowed, remaining, retry_after_seconds)."""
-        now = time.monotonic()
-        cutoff = now - window_seconds
-        key = (client_ip, path)
-
-        async with self._lock:
-            bucket = self._buckets[key]
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-
-            if len(bucket) >= limit:
-                retry_after = max(1, int(math.ceil(bucket[0] + window_seconds - now)))
-                return False, 0, retry_after
-
-            bucket.append(now)
-            remaining = max(0, limit - len(bucket))
-
-            # Bound memory if many unique IP/path keys accumulate
-            if len(self._buckets) > 10000:
-                stale = [
-                    k for k, dq in self._buckets.items()
-                    if not dq or dq[-1] <= cutoff
-                ]
-                for k in stale:
-                    del self._buckets[k]
-
-            return True, remaining, 0
-
-
-_rate_limiter = SlidingWindowRateLimiter()
+SlidingWindowRateLimiter = AtomicRateLimiter
+_rate_limiter = AtomicRateLimiter()
 
 
 # =============================================================================
@@ -354,7 +327,12 @@ async def auth_middleware(request: Request, call_next):
     token = _extract_http_token(request)
     claims = _authenticate_token(token)
     if claims is None:
+        client_ip = request.client.host if request.client else "unknown"
+        if token:
+            get_security_governance().record_auth_failure(client_ip, "invalid_http_token")
         if _is_auth_required():
+            if not token:
+                get_security_governance().record_auth_failure(client_ip, "missing_http_token")
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"error": "Authentication required"},
@@ -376,13 +354,25 @@ async def rate_limit_middleware(request: Request, call_next):
     window = max(1, int(cfg.network.rate_limit_window))
     client_ip = request.client.host if request.client else "unknown"
 
-    allowed, remaining, retry_after = await _rate_limiter.check(
+    identity = None
+    existing_claims = getattr(request.state, "auth_claims", None)
+    if isinstance(existing_claims, AuthClaims):
+        identity = existing_claims.subject
+
+    allowed, remaining, retry_after, backend = await _rate_limiter.check(
         client_ip=client_ip,
         path=request.url.path,
         limit=limit,
         window_seconds=window,
+        identity=identity,
     )
     if not allowed:
+        get_security_governance().record_security_event(
+            event_type="rate_limit_exceeded",
+            severity="medium",
+            message=f"Rate limit exceeded on {request.url.path} from {client_ip}",
+            recommendation="Inspect automated client loops or tune rate-limit policies.",
+        )
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"error": "Rate limit exceeded", "retry_after": retry_after},
@@ -390,12 +380,14 @@ async def rate_limit_middleware(request: Request, call_next):
                 "Retry-After": str(retry_after),
                 "X-RateLimit-Limit": str(limit),
                 "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Backend": backend,
             },
         )
 
     response = await call_next(request)
     response.headers["X-RateLimit-Limit"] = str(limit)
     response.headers["X-RateLimit-Remaining"] = str(remaining)
+    response.headers["X-RateLimit-Backend"] = backend
     return response
 
 
@@ -608,6 +600,47 @@ class ConnectionManager:
                 await self.disconnect(client_id, code=1011, reason=f"Send failed: {e}")
         return False
 
+    async def send_to_user(self, user_id: str, message: dict) -> int:
+        """Deliver a message strictly to connections authenticated as user_id (no cross-user leak)."""
+        sent = 0
+        async with self._lock:
+            targets = [
+                (cid, self.active_connections.get(cid))
+                for cid, meta in self.connection_metadata.items()
+                if meta.get("user") == user_id or (user_id == "dev_local" and meta.get("user") == "dev_local")
+            ]
+
+        failed_clients: list[str] = []
+        for client_id, websocket in targets:
+            if websocket:
+                try:
+                    await websocket.send_json(message)
+                    sent += 1
+                except Exception:
+                    failed_clients.append(client_id)
+
+        for client_id in failed_clients:
+            await self.disconnect(client_id, code=1011, reason="User targeted send failed")
+        return sent
+
+    async def send_to_roles(self, roles: set[str], message: dict) -> int:
+        """Deliver a message strictly to connections holding one of the allowed RBAC roles."""
+        sent = 0
+        async with self._lock:
+            targets = [
+                (cid, self.active_connections.get(cid))
+                for cid, meta in self.connection_metadata.items()
+                if meta.get("role") in roles
+            ]
+        for client_id, websocket in targets:
+            if websocket:
+                try:
+                    await websocket.send_json(message)
+                    sent += 1
+                except Exception:
+                    pass
+        return sent
+
     async def broadcast(self, message: dict, room: str | None = None, exclude: str | None = None) -> int:
         sent = 0
         async with self._lock:
@@ -667,6 +700,15 @@ _WS_ROLE_REQUIREMENTS: dict[str, set[str]] = {
     "agent_command": {"operator", "admin"},
     "approval_response": {"operator", "admin"},
 }
+
+
+class _WSMessageEnvelope(BaseModel):
+    """Strict inbound schema preventing malformed WebSocket frames or injection payloads."""
+
+    type: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    payload: dict[str, Any] = Field(default_factory=dict)
+    request_id: Optional[str] = Field(default=None, max_length=128)
+    requestId: Optional[str] = Field(default=None, max_length=128)
 
 
 class WebSocketManager:
@@ -735,10 +777,22 @@ class WebSocketManager:
                 if not task.done():
                     task.cancel()
 
-    async def _route_message(self, client_id: str, message: dict) -> None:
-        message_type = message.get("type")
-        payload = message.get("payload", {})
-        request_id = message.get("request_id") or message.get("requestId")
+    async def _route_message(self, client_id: str, message: Any) -> None:
+        raw_req_id = message.get("request_id") or message.get("requestId") if isinstance(message, dict) else None
+        try:
+            envelope = _WSMessageEnvelope.model_validate(message)
+        except (ValidationError, Exception) as exc:
+            await self.connection_manager.send_personal_message(client_id, {
+                "type": "error",
+                "request_id": raw_req_id,
+                "requestId": raw_req_id,
+                "payload": {"message": f"Invalid WebSocket message schema: {exc}", "code": "INVALID_SCHEMA"},
+            })
+            return
+
+        message_type = envelope.type
+        payload = envelope.payload
+        request_id = envelope.request_id or envelope.requestId
 
         WS_MESSAGES.labels(direction="inbound", type=str(message_type)).inc()
 
@@ -812,6 +866,9 @@ class WebSocketManager:
 
         message_text = payload.get("message", "")
         context = dict(payload.get("context", {}))
+        meta = self.connection_manager.connection_metadata.get(client_id, {})
+        context.setdefault("user_id", meta.get("user", "dev_local"))
+        context.setdefault("session_id", client_id)
         stream = bool(payload.get("stream", False))
         message_id = payload.get("message_id") or str(time.time())
 
@@ -912,19 +969,67 @@ class WebSocketManager:
     async def _handle_approval_response(self, client_id: str, payload: dict) -> dict:
         if (perm_err := self._check_ws_permission(client_id, {"operator", "admin"})) is not None:
             return {"error": perm_err, "code": "FORBIDDEN"}
-        if not app_state.orchestrator:
-            return {"error": "Orchestrator not initialized"}
-        approval_id = payload.get("approval_id", "")
-        approved = bool(payload.get("approved", False))
-        resolved = app_state.orchestrator.approve_task(approval_id, approved)
-        return {"resolved": resolved, "approval_id": approval_id, "approved": approved}
+
+        approval_id = str(payload.get("approval_id") or "").strip()
+        raw_approved = payload.get("approved")
+        if type(raw_approved) is not bool:
+            return {
+                "error": "Approval 'approved' field must be a strict boolean (true or false)",
+                "code": "INVALID_APPROVAL_BOOLEAN",
+                "approval_id": approval_id,
+            }
+        grant_mode = str(payload.get("grant_mode") or "once").strip().lower()
+        if grant_mode not in ("once", "session", "scope"):
+            return {"error": "Invalid grant_mode", "code": "INVALID_GRANT_MODE", "approval_id": approval_id}
+
+        meta = self.connection_manager.connection_metadata.get(client_id, {})
+        caller_user = str(meta.get("user") or "dev_local")
+
+        gov = get_security_governance()
+        gov_ok, gov_status = gov.resolve_approval(
+            approval_id,
+            raw_approved,
+            user_id=caller_user,
+            grant_mode=grant_mode,
+        )
+        orch_ok = False
+        if app_state.orchestrator and gov_ok:
+            try:
+                orch_ok = app_state.orchestrator.approve_task(
+                    approval_id,
+                    raw_approved,
+                    user_id=caller_user,
+                    grant_mode=grant_mode,
+                )
+            except ValueError:
+                orch_ok = False
+        if not gov_ok:
+            return {
+                "resolved": False,
+                "error": gov_status,
+                "approval_id": approval_id,
+            }
+
+        minted_token = gov.get_approval_token(approval_id, user_id=caller_user) if raw_approved else None
+        return {
+            "resolved": True,
+            "status": gov_status,
+            "approval_id": approval_id,
+            "approved": raw_approved,
+            "grant_mode": grant_mode,
+            "approval_token": minted_token,
+        }
 
     async def _handle_subscribe(self, client_id: str, payload: dict) -> dict:
-        room = payload.get("room")
-        if room:
-            await self.connection_manager.join_room(client_id, room)
-            return {"subscribed": room}
-        return {"error": "No room specified"}
+        room = str(payload.get("room") or "").strip()
+        if not room:
+            return {"error": "No room specified"}
+        privileged_rooms = {"hud", "vision", "screen", "security", "alerts", "metrics"}
+        if room.lower() in privileged_rooms:
+            if (perm_err := self._check_ws_permission(client_id, {"operator", "admin"})) is not None:
+                return {"error": perm_err, "code": "FORBIDDEN"}
+        await self.connection_manager.join_room(client_id, room)
+        return {"subscribed": room}
 
     async def _handle_unsubscribe(self, client_id: str, payload: dict) -> dict:
         room = payload.get("room")
@@ -1003,17 +1108,56 @@ async def startup() -> None:
         app_state.websocket_manager = WebSocketManager()
         logger.info("✅ WebSocket manager initialized")
 
+        # Wire SecurityGovernanceEngine live approval & security-alert notifiers to WebSocket
+        gov = get_security_governance()
+
+        async def _ws_approval_notifier(rec_payload: dict[str, Any]) -> None:
+            if not app_state.websocket_manager:
+                return
+            target_user = str(rec_payload.get("user_id") or "dev_local")
+            msg = {"type": "approval_request", "payload": rec_payload}
+            delivered = await app_state.websocket_manager.connection_manager.send_to_user(target_user, msg)
+            if delivered == 0 and target_user == "dev_local":
+                await app_state.websocket_manager.connection_manager.send_to_roles({"operator", "admin"}, msg)
+
+        async def _ws_alert_notifier(alert_entry: dict[str, Any]) -> None:
+            if not app_state.websocket_manager:
+                return
+            await app_state.websocket_manager.connection_manager.send_to_roles(
+                {"operator", "admin"},
+                {"type": "security_alert", "payload": alert_entry},
+            )
+
+        gov.register_approval_notifier(_ws_approval_notifier)
+        gov.register_alert_notifier(_ws_alert_notifier)
+
         # Initialize event bus
         from core.event_bus import EventBus
         app_state.event_bus = EventBus()
         await app_state.event_bus.start()
         logger.info("✅ Event bus started")
 
+        # Initialize optional shared Redis client for atomic rate limiting across workers
+        redis_url = str(getattr(get_settings(), "redis_url", "") or "").strip()
+        if redis_url:
+            try:
+                import redis.asyncio as aioredis
+                redis_client = aioredis.from_url(redis_url, encoding="utf-8", decode_responses=True, socket_connect_timeout=1.5)
+                await asyncio.wait_for(redis_client.ping(), timeout=1.5)
+                app_state.redis_client = redis_client
+                _rate_limiter.attach_redis(redis_client)
+                logger.info("✅ Atomic rate limiter attached to Redis")
+            except Exception as re_err:
+                logger.debug(f"Redis unavailable at startup; using atomic in-memory rate limiter: {re_err}")
+
         # Initialize state manager
         from core.state_manager import StateManager
         state_manager = StateManager()
         await state_manager.initialize()
         app_state.state_manager = state_manager
+        if app_state.redis_client is None and getattr(state_manager, "_redis", None) is not None:
+            _rate_limiter.attach_redis(state_manager._redis)
+            logger.info("✅ Atomic rate limiter attached to StateManager Redis")
         logger.info("✅ State manager initialized")
 
         # Initialize task queue
@@ -1213,6 +1357,12 @@ async def shutdown() -> None:
     if app_state.event_bus:
         await app_state.event_bus.stop()
         logger.info("✅ Event bus stopped")
+
+    if getattr(app_state, "redis_client", None) is not None:
+        with contextlib.suppress(Exception):
+            await app_state.redis_client.aclose()
+        app_state.redis_client = None
+        _rate_limiter.attach_redis(None)
 
     logger.info("👋 JARVIS OMEGA shutdown complete")
 
@@ -1461,10 +1611,11 @@ app = FastAPI(
 )
 
 # Middleware stack (order matters - first registered is innermost, last is outermost)
+# Registered so auth_middleware runs BEFORE rate_limit_middleware (claims populated for rate-limit keys).
 app.middleware("http")(anonymization_middleware)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
-app.middleware("http")(auth_middleware)
 app.middleware("http")(rate_limit_middleware)
+app.middleware("http")(auth_middleware)
 app.middleware("http")(metrics_middleware)
 app.middleware("http")(security_headers_middleware)
 app.middleware("http")(audit_log_middleware)
@@ -1657,6 +1808,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     if token:
         claims = _authenticate_token(token)
         if not claims:
+            get_security_governance().record_auth_failure(
+                websocket.client.host if websocket.client else "unknown",
+                "invalid_ws_token",
+            )
             WS_CONNECTIONS.labels(status="rejected").inc()
             await websocket.close(code=1008, reason="Authentication required")
             return
@@ -1682,6 +1837,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         frame_token = str(frame.get("token") or frame.get("api_key") or frame_payload.get("token") or "").strip()
         claims = _authenticate_token(frame_token)
         if not claims:
+            get_security_governance().record_auth_failure(
+                websocket.client.host if websocket.client else "unknown",
+                "invalid_ws_auth_frame",
+            )
             WS_CONNECTIONS.labels(status="rejected").inc()
             await websocket.send_json({"type": "error", "payload": {"code": "AUTH_INVALID", "message": "Invalid credentials"}})
             await websocket.close(code=1008, reason="Authentication required")
@@ -1692,8 +1851,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         claims = AuthClaims(subject="dev_local", role="operator")
 
     WS_CONNECTIONS.labels(status="accepted").inc()
-    client_id = websocket.query_params.get("client_id", f"client_{id(websocket)}")
-    metadata = {"user": claims.subject, "role": claims.role, "authenticated": True}
+    # Always generate a unique server-side connection ID (never trust client query params)
+    client_id = f"ws_{secrets.token_urlsafe(12)}"
+    metadata = {"user": claims.subject, "role": claims.role, "authenticated": True, "client_id": client_id}
     await app_state.websocket_manager.handle_connection(
         websocket,
         client_id,
@@ -1764,6 +1924,8 @@ async def issue_auth_token(request: Request) -> Any:
             issuer_claims = candidate
 
     if issuer_claims is None:
+        client_ip = request.client.host if request.client else "unknown"
+        get_security_governance().record_auth_failure(client_ip, "invalid_login_credentials")
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
             content={"error": "Valid API key or admin credential required"},
@@ -1902,7 +2064,10 @@ async def execute_agent(
 
     body = await request.json()
     task = body.get("task")
-    context = body.get("context", {})
+    raw_ctx = body.get("context", {})
+    context = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+    context["user_id"] = _claims.subject
+    context.setdefault("session_id", str(request.headers.get("X-Session-ID") or "default"))
 
     if not task:
         return JSONResponse(
@@ -1928,7 +2093,10 @@ async def chat(
     """Main chat endpoint - routes to orchestrator."""
     body = await request.json()
     message = body.get("message")
-    context = body.get("context", {})
+    raw_ctx = body.get("context", {})
+    context = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+    context["user_id"] = _claims.subject
+    context.setdefault("session_id", str(request.headers.get("X-Session-ID") or "default"))
     stream = body.get("stream", False)
 
     if not message:
@@ -2585,13 +2753,15 @@ async def execute_tool(
     request: Request,
     _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
 ) -> Any:
-    """Execute a tool by name."""
-    from tools.tool_registry import get_tool_registry
+    """Execute a tool by name through centralized permission & approval enforcement."""
+    from tools.tool_registry import ApprovalRequiredError, get_tool_registry
     registry = app_state.tool_registry or get_tool_registry()
 
     body = await request.json()
     tool_name = body.get("tool")
     params = body.get("params", {})
+    approval_token = body.get("approval_token") or request.headers.get("X-Approval-Token")
+    session_id = str(body.get("session_id") or request.headers.get("X-Session-ID") or "default")
 
     if not tool_name:
         return JSONResponse(
@@ -2600,8 +2770,34 @@ async def execute_tool(
         )
 
     try:
-        result = await registry.execute(tool_name, params)
+        result = await registry.execute(
+            tool_name,
+            params,
+            requestor=_claims.subject,
+            approval_token=approval_token,
+            user_id=_claims.subject,
+            session_id=session_id,
+        )
         return {"status": "success", "tool": tool_name, "result": result}
+    except ApprovalRequiredError as e:
+        if app_state.websocket_manager and e.approval_request:
+            await app_state.websocket_manager.connection_manager.send_to_user(
+                _claims.subject,
+                {"type": "approval_request", "payload": e.approval_request},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "error": str(e),
+                "approval_required": True,
+                "approval_request": e.approval_request,
+            },
+        )
+    except PermissionError as e:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": str(e)},
+        )
     except KeyError as e:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2718,6 +2914,206 @@ async def delete_inference_provider(
     if not mgr.remove_provider(provider_id):
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"error": f"Provider '{provider_id}' not found"})
     return {"status": "deleted", "active_provider": mgr.active_provider_id}
+
+
+# =============================================================================
+# SECURITY & PRIVACY CONTROL CENTER API
+# =============================================================================
+
+@app.get("/api/v1/security/status", tags=["Security Control Center"])
+async def get_security_control_status(
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """Return full security control center snapshot: autonomy mode, 25 permissions, alerts, privacy, pending approvals."""
+    gov = get_security_governance()
+    policy = gov.list_permissions()
+    privacy = gov.get_privacy_dashboard(limit=50)
+    events = gov.list_security_events(limit=60)
+    approvals = gov.list_pending_approvals(user_id=_claims.subject)
+    return {
+        **policy,
+        "risk_levels": [
+            {"level": int(lvl.value), "name": lvl.name.lower()}
+            for lvl in RiskLevel
+        ],
+        "categories_meta": {
+            cat.value: {
+                "label": meta.get("label", cat.value),
+                "description": meta.get("description", meta.get("label", cat.value)),
+                "default": meta["default"].value,
+                "risk": int(meta.get("risk", meta.get("min_risk", 2))),
+                "group": meta.get("group", "General"),
+            }
+            for cat, meta in PERMISSION_METADATA.items()
+        },
+        "pending_approvals": approvals,
+        "security_events": events,
+        "privacy": privacy,
+    }
+
+
+@app.put("/api/v1/security/autonomy", tags=["Security Control Center"])
+async def update_security_autonomy_mode(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Switch intelligent autonomy mode (maximum_protection | balanced | autonomous)."""
+    body = await request.json()
+    mode_raw = body.get("mode")
+    if not mode_raw:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "mode is required"})
+    try:
+        mode = get_security_governance().set_autonomy_mode(str(mode_raw), actor=_claims.subject)
+        return {"status": "updated", "autonomy_mode": mode.value}
+    except ValueError as e:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(e)})
+
+
+@app.get("/api/v1/security/permissions", tags=["Security Control Center"])
+async def list_security_permissions(
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """List all 25 granular permissions, expirations, scopes, and history."""
+    return get_security_governance().list_permissions()
+
+
+@app.patch("/api/v1/security/permissions/{category}", tags=["Security Control Center"])
+async def update_security_permission(
+    category: str,
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Update a single permission category rule (allow, deny, ask, allow_session, allow_timed, allow_scoped)."""
+    body = await request.json()
+    decision = body.get("decision")
+    if not decision:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "decision is required"})
+    try:
+        rule = get_security_governance().set_permission(
+            category=category,
+            decision=str(decision),
+            duration_seconds=body.get("duration_seconds"),
+            session_id=body.get("session_id") or request.headers.get("X-Session-ID") or "default",
+            allowed_scopes=body.get("allowed_scopes"),
+            actor=_claims.subject,
+            note=str(body.get("note") or ""),
+        )
+        return {"status": "updated", "permission": rule.to_dict()}
+    except ValueError as e:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(e)})
+
+
+@app.post("/api/v1/security/permissions/{category}/revoke", tags=["Security Control Center"])
+async def revoke_security_permission(
+    category: str,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Immediately revoke any granted/scoped/timed permission back to ask."""
+    try:
+        rule = get_security_governance().revoke_permission(category, actor=_claims.subject)
+        return {"status": "revoked", "permission": rule.to_dict()}
+    except ValueError as e:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(e)})
+
+
+@app.get("/api/v1/security/approvals", tags=["Security Control Center"])
+async def list_pending_security_approvals(
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """List pending smart approvals for the authenticated user."""
+    return {"approvals": get_security_governance().list_pending_approvals(user_id=_claims.subject)}
+
+
+@app.post("/api/v1/security/approvals/{approval_id}/resolve", tags=["Security Control Center"])
+async def resolve_security_approval(
+    approval_id: str,
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Resolve a pending approval using strict boolean validation and return single-use token if approved."""
+    body = await request.json()
+    raw_approved = body.get("approved")
+    if type(raw_approved) is not bool:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": "'approved' must be a strict JSON boolean (true or false)"},
+        )
+    grant_mode = str(body.get("grant_mode") or "once")
+    gov = get_security_governance()
+    try:
+        ok, status_str = gov.resolve_approval(
+            approval_id,
+            raw_approved,
+            user_id=_claims.subject,
+            grant_mode=grant_mode,
+        )
+    except ValueError as e:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": str(e)})
+
+    if not ok:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND if "not found" in status_str.lower() else status.HTTP_403_FORBIDDEN,
+            content={"resolved": False, "error": status_str, "approval_id": approval_id},
+        )
+
+    if app_state.orchestrator:
+        try:
+            app_state.orchestrator.approve_task(approval_id, raw_approved)
+        except Exception:
+            pass
+
+    token = gov.get_approval_token(approval_id, user_id=_claims.subject) if raw_approved else None
+    return {
+        "resolved": True,
+        "approval_id": approval_id,
+        "approved": raw_approved,
+        "status": status_str,
+        "grant_mode": grant_mode,
+        "approval_token": token,
+    }
+
+
+@app.get("/api/v1/security/events", tags=["Security Control Center"])
+async def list_security_monitoring_events(
+    limit: int = 100,
+    severity: Optional[str] = None,
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """List continuous security monitoring events and alerts."""
+    return {"events": get_security_governance().list_security_events(limit=limit, severity=severity)}
+
+
+@app.get("/api/v1/security/privacy", tags=["Security Control Center"])
+async def get_privacy_dashboard_data(
+    limit: int = 100,
+    _claims: AuthClaims = Depends(require_role(*_READ_ROLES)),
+) -> dict[str, Any]:
+    """Return privacy dashboard telemetry and data retention controls."""
+    return get_security_governance().get_privacy_dashboard(limit=limit)
+
+
+@app.patch("/api/v1/security/privacy", tags=["Security Control Center"])
+async def update_privacy_settings_route(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> dict[str, Any]:
+    """Update data retention window and data minimization settings."""
+    body = await request.json()
+    updated = get_security_governance().set_privacy_settings(
+        data_retention_days=body.get("data_retention_days"),
+        data_minimization=body.get("data_minimization"),
+        actor=_claims.subject,
+    )
+    return {"status": "updated", **updated}
+
+
+@app.delete("/api/v1/security/privacy/history", tags=["Security Control Center"])
+async def clear_privacy_activity_history(
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> dict[str, Any]:
+    """Clear recorded privacy activity ledger."""
+    cleared = get_security_governance().clear_privacy_history()
+    return {"status": "cleared", "cleared_count": cleared}
 
 
 # =============================================================================

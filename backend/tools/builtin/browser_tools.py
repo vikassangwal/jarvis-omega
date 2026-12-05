@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
+from tools.builtin.file_tools import get_workspace
+from security.network_guard import SSRFBlockedError, redact_secrets, validate_outbound_url
 
 logger = logging.getLogger("vega.tools.browser")
 
@@ -31,29 +33,53 @@ logger = logging.getLogger("vega.tools.browser")
 # =============================================================================
 
 class BrowserTools:
-    """Browser automation tools using Playwright."""
+    """Browser automation tools using Playwright with Chromium sandboxing and per-user/session context isolation."""
 
     def __init__(self):
         self._browser = None
-        self._context = None
-        self._page = None
+        self._contexts: dict[tuple[str, str], Any] = {}
+        self._pages: dict[tuple[str, str], Any] = {}
         self._playwright = None
 
+    @staticmethod
+    def _scope_key(params: dict | None = None) -> tuple[str, str]:
+        p = params or {}
+        return (
+            str(p.get("_user_id") or p.get("user_id") or "default"),
+            str(p.get("_session_id") or p.get("session_id") or "default"),
+        )
+
+    @staticmethod
+    def _is_local_network_permitted() -> bool:
+        try:
+            from security.security_governance import (
+                PermissionCategory,
+                PermissionDecision,
+                get_security_governance,
+            )
+
+            rule = get_security_governance().get_rule(PermissionCategory.LOCAL_NETWORK)
+            return rule.decision in (
+                PermissionDecision.ALLOW,
+                PermissionDecision.ALLOW_SESSION,
+                PermissionDecision.ALLOW_TIMED,
+            )
+        except Exception:
+            return False
+
     async def _get_browser(self, headless: bool = True):
-        """Get or create browser instance."""
+        """Get or create sandboxed Chromium instance."""
         if self._browser and self._browser.is_connected():
             return self._browser
 
         try:
             from playwright.async_api import async_playwright
             self._playwright = await async_playwright().start()
+            # Chromium OS sandbox MUST remain enabled (do NOT pass --no-sandbox)
             self._browser = await self._playwright.chromium.launch(
                 headless=headless,
                 args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
-                    "--disable-gpu",
                     "--no-first-run",
                     "--no-default-browser-check",
                 ],
@@ -62,49 +88,72 @@ class BrowserTools:
         except ImportError:
             raise RuntimeError("Playwright not installed. Run: pip install playwright && playwright install chromium")
 
-    async def _get_context(self, headless: bool = True, viewport: dict = None):
-        """Get or create browser context."""
+    async def _get_context(self, headless: bool = True, viewport: dict = None, scope: tuple[str, str] = ("default", "default")):
+        """Get or create isolated browser context bound to (user_id, session_id)."""
         browser = await self._get_browser(headless)
 
-        if self._context:
-            return self._context
+        existing = self._contexts.get(scope)
+        if existing is not None:
+            return existing
 
-        self._context = await browser.new_context(
+        context = await browser.new_context(
             viewport=viewport or {"width": 1280, "height": 720},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             locale="en-US",
             timezone_id="America/New_York",
-            permissions=["clipboard-read", "clipboard-write"],
         )
 
-        # Enable console logging
-        self._context.on("console", lambda msg: logger.debug(f"Browser console: {msg.text}"))
-        self._context.on("pageerror", lambda err: logger.error(f"Page error: {err}"))
+        # Enforce SSRF network policy on every navigation and subresource request
+        async def _route_guard(route):
+            req_url = route.request.url
+            if req_url.startswith(("http://", "https://")):
+                try:
+                    validate_outbound_url(
+                        req_url,
+                        allow_local=self._is_local_network_permitted(),
+                        resolve_dns=True,
+                    )
+                except SSRFBlockedError:
+                    await route.abort()
+                    return
+            await route.continue_()
 
-        return self._context
+        await context.route("**/*", _route_guard)
+        context.on("console", lambda msg: logger.debug(f"Browser console [{scope[0]}]: {msg.text}"))
+        context.on("pageerror", lambda err: logger.error(f"Page error [{scope[0]}]: {err}"))
 
-    async def _get_page(self, headless: bool = True, viewport: dict = None):
-        """Get or create page."""
-        context = await self._get_context(headless, viewport)
+        self._contexts[scope] = context
+        return context
 
-        if self._page and not self._page.is_closed():
-            return self._page
+    async def _get_page(self, headless: bool = True, viewport: dict = None, scope: tuple[str, str] = ("default", "default")):
+        """Get or create page inside isolated user/session context."""
+        context = await self._get_context(headless, viewport, scope=scope)
 
-        self._page = await context.new_page()
-        return self._page
+        page = self._pages.get(scope)
+        if page is not None and not page.is_closed():
+            return page
+
+        page = await context.new_page()
+        self._pages[scope] = page
+        return page
+
+    async def close_scope(self, scope: tuple[str, str]):
+        """Close a specific user/session context without touching other sessions."""
+        page = self._pages.pop(scope, None)
+        if page is not None and not page.is_closed():
+            await page.close()
+        ctx = self._contexts.pop(scope, None)
+        if ctx is not None:
+            await ctx.close()
 
     async def close(self):
-        """Close browser and cleanup."""
-        if self._page and not self._page.is_closed():
-            await self._page.close()
-        if self._context:
-            await self._context.close()
+        """Close all browser contexts and cleanup."""
+        for scope in list(self._contexts.keys()):
+            await self.close_scope(scope)
         if self._browser:
             await self._browser.close()
         if self._playwright:
             await self._playwright.stop()
-        self._page = None
-        self._context = None
         self._browser = None
         self._playwright = None
 
@@ -122,6 +171,7 @@ async def browser_navigate(params: dict) -> dict:
     wait_until = params.get("wait_until", "networkidle")
     timeout = params.get("timeout", 30000)
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not url:
         return {"success": False, "error": "URL required"}
@@ -130,8 +180,12 @@ async def browser_navigate(params: dict) -> dict:
         url = "https://" + url
 
     try:
-        page = await _browser_tools._get_page(headless)
-        response = await page.goto(url, wait_until=wait_until, timeout=timeout)
+        validated = validate_outbound_url(
+            url,
+            allow_local=_browser_tools._is_local_network_permitted(),
+        )
+        page = await _browser_tools._get_page(headless, scope=scope)
+        response = await page.goto(validated.url, wait_until=wait_until, timeout=timeout)
 
         return {
             "success": True,
@@ -139,8 +193,10 @@ async def browser_navigate(params: dict) -> dict:
             "title": await page.title(),
             "status": response.status if response else None,
         }
+    except SSRFBlockedError as e:
+        return {"success": False, "error": f"SSRF blocked: {e}"}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_click(params: dict) -> dict:
@@ -151,12 +207,13 @@ async def browser_click(params: dict) -> dict:
     delay = params.get("delay", 0)
     position = params.get("position")
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not selector:
         return {"success": False, "error": "Selector required"}
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         if position:
             await page.click(selector, button=button, click_count=click_count, delay=delay, position=position)
@@ -165,7 +222,7 @@ async def browser_click(params: dict) -> dict:
 
         return {"success": True, "selector": selector}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_type(params: dict) -> dict:
@@ -175,20 +232,21 @@ async def browser_type(params: dict) -> dict:
     delay = params.get("delay", 50)
     clear = params.get("clear", True)
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not selector:
         return {"success": False, "error": "Selector required"}
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         if clear:
             await page.fill(selector, "")
         await page.type(selector, text, delay=delay)
 
-        return {"success": True, "selector": selector, "text": text}
+        return {"success": True, "selector": selector, "length": len(text)}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_fill(params: dict) -> dict:
@@ -196,17 +254,18 @@ async def browser_fill(params: dict) -> dict:
     selector = params.get("selector", "")
     value = params.get("value", "")
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not selector:
         return {"success": False, "error": "Selector required"}
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
         await page.fill(selector, value)
 
-        return {"success": True, "selector": selector, "value": value}
+        return {"success": True, "selector": selector, "length": len(value)}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_scroll(params: dict) -> dict:
@@ -215,9 +274,10 @@ async def browser_scroll(params: dict) -> dict:
     amount = params.get("amount", 500)
     selector = params.get("selector")
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         if selector:
             await page.locator(selector).scroll_into_view_if_needed()
@@ -233,7 +293,7 @@ async def browser_scroll(params: dict) -> dict:
 
         return {"success": True, "direction": direction}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_screenshot(params: dict) -> dict:
@@ -243,12 +303,14 @@ async def browser_screenshot(params: dict) -> dict:
     selector = params.get("selector")
     viewport = params.get("viewport")
     headless = params.get("headless", True)
-
-    output_path = Path(output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        page = await _browser_tools._get_page(headless, viewport)
+        workspace = get_workspace()
+        output_path = workspace.resolve_path(output)
+        workspace.ensure_parent(output_path)
+
+        page = await _browser_tools._get_page(headless, viewport, scope=scope)
 
         if viewport:
             await page.set_viewport_size(viewport)
@@ -265,7 +327,7 @@ async def browser_screenshot(params: dict) -> dict:
             "size": output_path.stat().st_size,
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_extract(params: dict) -> dict:
@@ -273,9 +335,10 @@ async def browser_extract(params: dict) -> dict:
     selectors = params.get("selectors", {})
     attributes = params.get("attributes", {})
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         result = {"success": True, "url": page.url, "title": await page.title(), "data": {}}
 
@@ -304,12 +367,13 @@ async def browser_evaluate(params: dict) -> dict:
     script = params.get("script", "")
     args = params.get("args", [])
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not script:
         return {"success": False, "error": "Script required"}
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
         result = await page.evaluate(script, *args)
 
         return {"success": True, "result": result}
@@ -324,9 +388,10 @@ async def browser_wait(params: dict) -> dict:
     timeout = params.get("timeout", 30000)
     state = params.get("state", "visible")
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        page = await _browser_tools._get_page(headless)
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         if condition == "load":
             await page.wait_for_load_state("networkidle", timeout=timeout)
@@ -353,18 +418,24 @@ async def browser_download(params: dict) -> dict:
     url = params.get("url", "")
     output = params.get("output", "download")
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     if not url:
         return {"success": False, "error": "URL required"}
 
-    output_path = Path(output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        page = await _browser_tools._get_page(headless)
+        validated = validate_outbound_url(
+            url,
+            allow_local=_browser_tools._is_local_network_permitted(),
+        )
+        workspace = get_workspace()
+        output_path = workspace.resolve_path(output)
+        workspace.ensure_parent(output_path)
+
+        page = await _browser_tools._get_page(headless, scope=scope)
 
         async with page.expect_download() as download_info:
-            await page.goto(url)
+            await page.goto(validated.url)
 
         download = await download_info.value
         await download.save_as(str(output_path))
@@ -375,8 +446,10 @@ async def browser_download(params: dict) -> dict:
             "size": output_path.stat().st_size,
             "filename": download.suggested_filename,
         }
-    except Exception as e:
+    except (SSRFBlockedError, PermissionError) as e:
         return {"success": False, "error": str(e)}
+    except Exception as e:
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_pdf(params: dict) -> dict:
@@ -386,12 +459,14 @@ async def browser_pdf(params: dict) -> dict:
     print_background = params.get("print_background", True)
     margin = params.get("margin", {"top": "1cm", "right": "1cm", "bottom": "1cm", "left": "1cm"})
     headless = params.get("headless", True)
-
-    output_path = Path(output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        page = await _browser_tools._get_page(headless)
+        workspace = get_workspace()
+        output_path = workspace.resolve_path(output)
+        workspace.ensure_parent(output_path)
+
+        page = await _browser_tools._get_page(headless, scope=scope)
         await page.pdf(
             path=str(output_path),
             format=format,
@@ -405,18 +480,19 @@ async def browser_pdf(params: dict) -> dict:
             "size": output_path.stat().st_size,
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_cookies(params: dict) -> dict:
-    """Manage cookies."""
+    """Manage cookies inside the isolated user/session browser context."""
     action = params.get("action", "get")
     cookies = params.get("cookies", [])
     urls = params.get("urls", [])
     headless = params.get("headless", True)
+    scope = _browser_tools._scope_key(params)
 
     try:
-        context = await _browser_tools._get_context(headless)
+        context = await _browser_tools._get_context(headless, scope=scope)
 
         if action == "get":
             all_cookies = await context.cookies(urls)
@@ -434,12 +510,15 @@ async def browser_cookies(params: dict) -> dict:
             return {"success": False, "error": f"Unknown action: {action}"}
 
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def browser_close(params: dict) -> dict:
-    """Close browser."""
-    await _browser_tools.close()
+    """Close browser context for the active session (or all if global)."""
+    if params.get("_user_id") or params.get("_session_id"):
+        await _browser_tools.close_scope(_browser_tools._scope_key(params))
+    else:
+        await _browser_tools.close()
     return {"success": True, "message": "Browser closed"}
 
 
@@ -463,7 +542,7 @@ def register_browser_tools(registry: ToolRegistry) -> None:
             ToolParameter("delay", "integer", "Delay between clicks (ms)", default=0),
             ToolParameter("position", "object", "Click position: {x, y}"),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_type", browser_type, "Type text into an element", [
             ToolParameter("selector", "string", "CSS selector", required=True),
@@ -471,13 +550,13 @@ def register_browser_tools(registry: ToolRegistry) -> None:
             ToolParameter("delay", "integer", "Delay between keystrokes (ms)", default=50),
             ToolParameter("clear", "boolean", "Clear field first", default=True),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_fill", browser_fill, "Fill a form field", [
             ToolParameter("selector", "string", "CSS selector", required=True),
             ToolParameter("value", "string", "Value to fill", required=True),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_scroll", browser_scroll, "Scroll the page", [
             ToolParameter("direction", "string", "Direction: up, down, left, right", default="down"),
@@ -504,7 +583,7 @@ def register_browser_tools(registry: ToolRegistry) -> None:
             ToolParameter("script", "string", "JavaScript code to execute", required=True),
             ToolParameter("args", "array", "Arguments to pass to script"),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_wait", browser_wait, "Wait for condition", [
             ToolParameter("condition", "string", "Wait condition: load, selector, function, url", default="load"),
@@ -526,14 +605,14 @@ def register_browser_tools(registry: ToolRegistry) -> None:
             ToolParameter("print_background", "boolean", "Print background graphics", default=True),
             ToolParameter("margin", "object", "Page margins"),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_cookies", browser_cookies, "Manage cookies", [
             ToolParameter("action", "string", "Action: get, set, clear", default="get"),
             ToolParameter("cookies", "array", "Cookies to set (for set action)"),
             ToolParameter("urls", "array", "URLs to filter cookies (for get action)"),
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),
-        ], {"requires_approval": False, "sandboxed": True}),
+        ], {"requires_approval": True, "sandboxed": True}),
 
         ("browser_close", browser_close, "Close browser", [
             ToolParameter("headless", "boolean", "Run in headless mode", default=True),

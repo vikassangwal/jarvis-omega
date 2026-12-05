@@ -169,12 +169,19 @@ class TestFastAPIEndpointsAndWebSocket(unittest.TestCase):
 
                 # WebSocket ping, get_state, and chat (authenticated via Authorization header)
                 with client.websocket_connect("/ws?client_id=test-ws", headers=headers) as ws:
+                    def _recv_correlated(req_id: str) -> dict:
+                        for _ in range(10):
+                            pkt = ws.receive_json()
+                            if pkt.get("requestId") == req_id or pkt.get("request_id") == req_id:
+                                return pkt
+                        raise AssertionError(f"Did not receive correlated WS response for {req_id}")
+
                     ws.send_json({"type": "ping", "requestId": "p1", "payload": {}})
-                    pong = ws.receive_json()
+                    pong = _recv_correlated("p1")
                     self.assertTrue(pong["payload"]["pong"])
 
                     ws.send_json({"type": "get_state", "requestId": "s1", "payload": {}})
-                    state = ws.receive_json()
+                    state = _recv_correlated("s1")
                     self.assertTrue(state["payload"]["connected"])
                     self.assertIn("executor", state["payload"]["agents"])
                     self.assertIn("coding", state["payload"]["agents"])
@@ -182,6 +189,8 @@ class TestFastAPIEndpointsAndWebSocket(unittest.TestCase):
                     ws.send_json({"type": "chat", "requestId": "c1", "payload": {"message": "hello"}})
                     # Receives chat_response notification and/or correlated response
                     msgs = [ws.receive_json(), ws.receive_json()]
+                    while "response" not in {m["type"] for m in msgs} and len(msgs) < 6:
+                        msgs.append(ws.receive_json())
                     types = {m["type"] for m in msgs}
                     self.assertIn("chat_response", types)
                     self.assertIn("response", types)

@@ -12,11 +12,15 @@ Plug-and-play multi-protocol LLM inference router supporting:
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -38,6 +42,11 @@ try:
     from security.anonymizer import get_anonymizer
 except ImportError:  # pragma: no cover
     from backend.security.anonymizer import get_anonymizer
+
+try:
+    from security.network_guard import SSRFBlockedError, is_restricted_ip, redact_secrets, validate_outbound_url
+except ImportError:  # pragma: no cover
+    from backend.security.network_guard import SSRFBlockedError, is_restricted_ip, redact_secrets, validate_outbound_url
 
 logger = logging.getLogger("jarvis.core.inference_providers")
 
@@ -221,6 +230,134 @@ def mask_api_key(api_key: str) -> str:
     if len(api_key) <= 8:
         return "***"
     return f"{api_key[:3]}...{api_key[-4:]}"
+
+
+_SENSITIVE_HEADER_TOKENS: tuple[str, ...] = (
+    "auth",
+    "key",
+    "token",
+    "secret",
+    "cookie",
+    "credential",
+    "password",
+    "bearer",
+)
+
+
+_SAFE_PUBLIC_HEADERS: frozenset[str] = frozenset({
+    "content-type", "accept", "accept-encoding", "accept-language",
+    "user-agent", "x-request-id", "anthropic-version", "openai-beta",
+})
+
+
+def mask_sensitive_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Mask all custom headers except safe non-secret standard metadata headers."""
+    if not headers:
+        return {}
+    masked: dict[str, str] = {}
+    for k, v in headers.items():
+        key_lower = str(k).lower().strip()
+        val_str = str(v)
+        if key_lower in _SAFE_PUBLIC_HEADERS or "{api_key}" in val_str:
+            masked[k] = val_str
+        else:
+            masked[k] = mask_api_key(val_str) if val_str else ""
+    return masked
+
+
+def _get_provider_cipher():
+    """Return a cryptography.fernet.Fernet instance backed by env key or local 0600 master key."""
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:  # pragma: no cover
+        return None
+
+    raw_secret = (
+        os.getenv("JARVIS_PROVIDER_MASTER_KEY")
+        or os.getenv("SECRET_KEY")
+        or os.getenv("JWT_SECRET")
+        or ""
+    ).strip()
+    if not raw_secret:
+        key_file = Path(os.getenv("PROVIDER_MASTER_KEY_FILE", "./data/.provider_master.key"))
+        if key_file.exists():
+            raw_secret = key_file.read_text(encoding="utf-8").strip()
+        else:
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            raw_secret = secrets.token_urlsafe(48)
+            key_file.write_text(raw_secret, encoding="utf-8")
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
+    derived = base64.urlsafe_b64encode(hashlib.sha256(raw_secret.encode("utf-8")).digest())
+    return Fernet(derived)
+
+
+def encrypt_provider_secret(plaintext: str) -> str:
+    """Encrypt a provider secret cleanly for at-rest JSON storage."""
+    if not plaintext:
+        return ""
+    if plaintext.startswith("enc:v1:"):
+        return plaintext
+    fernet = _get_provider_cipher()
+    if fernet is not None:
+        token = fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+        return f"enc:v1:{token}"
+    raise InferenceError("cryptography library required to encrypt provider secrets")
+
+
+def decrypt_provider_secret(ciphertext: str) -> str:
+    """Decrypt a stored provider secret transparently (supports legacy plaintext migration)."""
+    if not ciphertext:
+        return ""
+    if not ciphertext.startswith("enc:v1:"):
+        return ciphertext
+    payload = ciphertext[len("enc:v1:"):]
+    fernet = _get_provider_cipher()
+    if fernet is None:
+        raise InferenceError("cryptography library required to decrypt stored provider secrets")
+    try:
+        return fernet.decrypt(payload.encode("ascii")).decode("utf-8")
+    except Exception as exc:
+        logger.error(f"Failed decrypting stored provider secret: {exc}")
+        return ""
+
+
+def validate_provider_url(url: str, protocol: InferenceProtocol | str, *, provider_id: str = "") -> None:
+    """Block cloud metadata and private-network SSRF targets on external/custom providers."""
+    raw = (url or "").strip()
+    if not raw:
+        return
+    from urllib.parse import urlparse
+    proto = protocol if isinstance(protocol, InferenceProtocol) else InferenceProtocol(str(protocol))
+    pid = (provider_id or "").strip().lower()
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").strip().lower()
+    is_localhost = host in _LOCALHOST_HOSTS or host in {"127.0.0.1", "::1"}
+    is_local_engine = (
+        proto == InferenceProtocol.OLLAMA
+        or (
+            proto == InferenceProtocol.OPENAI_COMPATIBLE
+            and is_localhost
+            and (pid in {"ollama", "lmstudio", "vllm"} or pid.startswith("local-"))
+        )
+    )
+    validate_outbound_url(raw, allow_local=is_local_engine, resolve_dns=False)
+    try:
+        import socket
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if host and host not in _LOCALHOST_HOSTS:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for _f, _t, _p, _c, sockaddr in infos:
+                blocked, reason = is_restricted_ip(str(sockaddr[0]), allow_private_non_metadata=is_local_engine)
+                if blocked:
+                    raise SSRFBlockedError(f"Provider host '{host}' resolved to restricted IP: {reason}")
+    except SSRFBlockedError:
+        raise
+    except Exception as exc:
+        if host and host not in _LOCALHOST_HOSTS and not is_local_engine:
+            logger.debug(f"Provider DNS lookup deferred/failed for '{host}': {exc}")
 
 
 def _extract_by_path(data: Any, path: str) -> Any:
@@ -433,7 +570,7 @@ class InferenceProviderConfig:
         self.extra_params = dict(self.extra_params or {})
 
     def to_public_dict(self) -> dict[str, Any]:
-        """Serialize configuration for API/UI consumption with masked API key."""
+        """Serialize configuration for API/UI consumption with masked API keys and sensitive headers."""
         return {
             "id": self.id,
             "name": self.name,
@@ -443,7 +580,7 @@ class InferenceProviderConfig:
             "has_api_key": bool(self.api_key),
             "default_model": self.default_model,
             "models": list(self.models),
-            "headers": dict(self.headers),
+            "headers": mask_sensitive_headers(self.headers),
             "extra_params": dict(self.extra_params),
             "request_template": copy.deepcopy(self.request_template),
             "response_path": self.response_path,
@@ -453,17 +590,29 @@ class InferenceProviderConfig:
             "priority": self.priority,
         }
 
-    def to_storage_dict(self, include_api_key: bool = True) -> dict[str, Any]:
-        """Serialize configuration for disk persistence."""
+    def to_storage_dict(self, include_api_key: bool = True, encrypt_secrets: bool = False) -> dict[str, Any]:
+        """Serialize configuration for disk persistence, encrypting secrets when writing to disk."""
+        stored_key = ""
+        if include_api_key and self.api_key:
+            stored_key = encrypt_provider_secret(self.api_key) if encrypt_secrets else self.api_key
+
+        stored_headers: dict[str, str] = {}
+        for k, v in self.headers.items():
+            key_lower = str(k).lower().strip()
+            if encrypt_secrets and key_lower not in _SAFE_PUBLIC_HEADERS and "{api_key}" not in str(v):
+                stored_headers[k] = encrypt_provider_secret(str(v))
+            else:
+                stored_headers[k] = str(v)
+
         return {
             "id": self.id,
             "name": self.name,
             "protocol": self.protocol.value,
             "base_url": self.base_url,
-            "api_key": self.api_key if include_api_key else "",
+            "api_key": stored_key,
             "default_model": self.default_model,
             "models": list(self.models),
-            "headers": dict(self.headers),
+            "headers": stored_headers,
             "extra_params": dict(self.extra_params),
             "request_template": copy.deepcopy(self.request_template),
             "response_path": self.response_path,
@@ -527,7 +676,15 @@ class InferenceManager:
                 raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
                 saved_active = raw.get("active_provider_id")
                 for item in raw.get("providers", []):
-                    cfg = InferenceProviderConfig(**item)
+                    item_copy = dict(item)
+                    if isinstance(item_copy.get("api_key"), str) and item_copy["api_key"]:
+                        item_copy["api_key"] = decrypt_provider_secret(item_copy["api_key"])
+                    if isinstance(item_copy.get("headers"), dict):
+                        item_copy["headers"] = {
+                            k: decrypt_provider_secret(str(v))
+                            for k, v in item_copy["headers"].items()
+                        }
+                    cfg = InferenceProviderConfig(**item_copy)
                     self._providers[cfg.id] = cfg
                     self._persisted_ids.add(cfg.id)
                     if cfg.api_key:
@@ -600,7 +757,9 @@ class InferenceManager:
             if pid not in self._persisted_ids and pid != "ollama":
                 continue
             include_key = pid in self._user_configured_keys
-            providers_out.append(provider.to_storage_dict(include_api_key=include_key))
+            providers_out.append(
+                provider.to_storage_dict(include_api_key=include_key, encrypt_secrets=True)
+            )
 
         payload = {
             "active_provider_id": self._active_provider_id,
@@ -675,6 +834,16 @@ class InferenceManager:
         if not explicit_api_key:
             payload.pop("api_key", None)
 
+        # Preserve existing masked headers so UI updates don't overwrite secrets with "***"
+        if isinstance(payload.get("headers"), dict) and existing:
+            merged_headers = dict(existing.headers)
+            for hk, hv in payload["headers"].items():
+                val_s = str(hv)
+                if hk in existing.headers and (val_s == "***" or val_s == mask_api_key(existing.headers[hk])):
+                    continue
+                merged_headers[hk] = val_s
+            payload["headers"] = merged_headers
+
         merged.update(payload)
         merged["id"] = provider_id
         merged.setdefault("name", provider_id)
@@ -682,6 +851,7 @@ class InferenceManager:
             raise ValueError("Provider configuration requires 'protocol'")
 
         config = InferenceProviderConfig(**merged)
+        validate_provider_url(config.base_url, config.protocol, provider_id=config.id)
         self._providers[config.id] = config
         self._persisted_ids.add(config.id)
         if explicit_api_key:
@@ -915,6 +1085,7 @@ class InferenceManager:
         max_tokens: int,
     ) -> str:
         """Dispatch a non-streaming completion for a specific provider protocol."""
+        validate_provider_url(provider.base_url, provider.protocol, provider_id=provider.id)
         proto = provider.protocol
         if proto == InferenceProtocol.OLLAMA:
             return await self._complete_ollama(provider, messages, model, temperature, max_tokens)
@@ -937,6 +1108,7 @@ class InferenceManager:
         max_tokens: int,
     ) -> AsyncGenerator[str, None]:
         """Dispatch a streaming completion for a specific provider protocol."""
+        validate_provider_url(provider.base_url, provider.protocol, provider_id=provider.id)
         proto = provider.protocol
         if proto == InferenceProtocol.OLLAMA:
             async for chunk in self._stream_ollama(provider, messages, model, temperature, max_tokens):
@@ -1424,6 +1596,7 @@ class InferenceManager:
             else:
                 raise TypeError("Expected provider ID, dict, or InferenceProviderConfig")
 
+            validate_provider_url(provider.base_url, provider.protocol, provider_id=provider.id)
             models = await self._probe_models(provider)
             target_model = self._resolve_provider_model(provider, None)
             sample_response = await self._complete_single(
@@ -1446,7 +1619,7 @@ class InferenceManager:
                 "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
                 "models": models,
                 "sample_response": sample_response,
-                "error": str(exc),
+                "error": redact_secrets(str(exc)),
             }
 
 

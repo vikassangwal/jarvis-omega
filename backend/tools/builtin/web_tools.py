@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -36,6 +37,13 @@ except ImportError:
     BeautifulSoup = None  # type: ignore[assignment]
 
 from tools.tool_registry import ToolRegistry, ToolMetadata, ToolParameter
+from tools.builtin.file_tools import get_workspace
+from security.network_guard import (
+    SSRFBlockedError,
+    redact_secrets,
+    validate_outbound_url,
+    validate_redirect_target,
+)
 from config import get_settings, settings
 
 logger = logging.getLogger("vega.tools.web")
@@ -213,6 +221,61 @@ class WebTools:
     # FETCH PAGE
     # -------------------------------------------------------------------------
 
+    async def _is_local_network_permitted(self) -> bool:
+        try:
+            from security.security_governance import (
+                PermissionCategory,
+                PermissionDecision,
+                get_security_governance,
+            )
+
+            rule = get_security_governance().get_rule(PermissionCategory.LOCAL_NETWORK)
+            return rule.decision in (
+                PermissionDecision.ALLOW,
+                PermissionDecision.ALLOW_SESSION,
+                PermissionDecision.ALLOW_TIMED,
+            )
+        except Exception:
+            return False
+
+    async def _safe_request(
+        self,
+        url: str,
+        *,
+        timeout: int = 30,
+        max_redirects: int = 5,
+    ) -> tuple[aiohttp.ClientResponse, aiohttp.ClientSession, str]:
+        """Execute HTTP GET with SSRF checks, DNS-rebinding pinning, and redirect validation."""
+        allow_local = await self._is_local_network_permitted()
+        validated = validate_outbound_url(url, allow_local=allow_local)
+        session = await self._get_session()
+        current_url = validated.url
+        pinned = set(validated.resolved_ips) if validated.resolved_ips else None
+
+        for _hop in range(max_redirects + 1):
+            resp = await session.get(
+                current_url,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
+            )
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                loc = resp.headers["Location"]
+                await resp.release()
+                redirect_val = validate_redirect_target(
+                    current_url,
+                    loc,
+                    allow_local=allow_local,
+                )
+                current_url = redirect_val.url
+                pinned = set(redirect_val.resolved_ips) if redirect_val.resolved_ips else None
+                continue
+            # Re-verify DNS consistency right before consuming response body
+            if pinned is not None:
+                validate_outbound_url(current_url, allow_local=allow_local, pinned_ips=pinned)
+            return resp, session, current_url
+
+        raise SSRFBlockedError(f"Too many HTTP redirects (> {max_redirects})")
+
     async def fetch_page(self, params: dict) -> dict:
         url = params.get("url", "")
         extract = params.get("extract", True)
@@ -226,9 +289,8 @@ class WebTools:
             return {"success": False, "error": "Invalid URL (must be http/https)"}
 
         try:
-            session = await self._get_session()
-
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            resp, _session, final_url = await self._safe_request(url, timeout=timeout)
+            async with resp:
                 if resp.status >= 400:
                     return {"success": False, "error": f"HTTP {resp.status}"}
 
@@ -237,7 +299,7 @@ class WebTools:
 
                 result = {
                     "success": True,
-                    "url": url,
+                    "url": final_url,
                     "status": resp.status,
                     "content_type": content_type,
                 }
@@ -276,10 +338,12 @@ class WebTools:
 
                 return result
 
+        except SSRFBlockedError as e:
+            return {"success": False, "error": f"SSRF blocked: {e}"}
         except asyncio.TimeoutError:
             return {"success": False, "error": "Request timeout"}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": redact_secrets(str(e))}
 
     # -------------------------------------------------------------------------
     # DOWNLOAD
@@ -293,13 +357,13 @@ class WebTools:
         if not url or not output:
             return {"success": False, "error": "URL and output path required"}
 
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
         try:
-            session = await self._get_session()
+            workspace = get_workspace()
+            output_path = workspace.resolve_path(output)
+            workspace.ensure_parent(output_path)
 
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=300)) as resp:
+            resp, _session, _final_url = await self._safe_request(url, timeout=300)
+            async with resp:
                 if resp.status >= 400:
                     return {"success": False, "error": f"HTTP {resp.status}"}
 
@@ -308,12 +372,17 @@ class WebTools:
                     return {"success": False, "error": "File too large"}
 
                 downloaded = 0
-                with open(output_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(8192):
-                        downloaded += len(chunk)
-                        if downloaded > max_size:
-                            return {"success": False, "error": "File too large"}
-                        f.write(chunk)
+                try:
+                    with open(output_path, "wb") as f:
+                        async for chunk in resp.content.iter_chunked(8192):
+                            downloaded += len(chunk)
+                            if downloaded > max_size:
+                                raise ValueError("File too large")
+                            f.write(chunk)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        output_path.unlink(missing_ok=True)
+                    raise
 
             return {
                 "success": True,
@@ -321,8 +390,10 @@ class WebTools:
                 "size": downloaded,
             }
 
-        except Exception as e:
+        except (SSRFBlockedError, PermissionError) as e:
             return {"success": False, "error": str(e)}
+        except Exception as e:
+            return {"success": False, "error": redact_secrets(str(e))}
 
     # -------------------------------------------------------------------------
     # RSS FEEDS
@@ -338,9 +409,10 @@ class WebTools:
             return {"success": False, "error": "Feed URL required"}
 
         try:
-            session = await self._get_session()
-
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            resp, _session, _final_url = await self._safe_request(url, timeout=30)
+            async with resp:
+                if resp.status >= 400:
+                    return {"success": False, "error": f"HTTP {resp.status}"}
                 content = await resp.text()
 
             feed = feedparser.parse(content)
@@ -363,8 +435,10 @@ class WebTools:
                 "total": len(items),
             }
 
+        except SSRFBlockedError as e:
+            return {"success": False, "error": f"SSRF blocked: {e}"}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": redact_secrets(str(e))}
 
 
 # Global instance
@@ -400,9 +474,10 @@ async def extract_content(params: dict) -> dict:
         return {"success": False, "error": "URL required"}
 
     try:
-        session = await _web_tools._get_session()
-
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        resp, _session, final_url = await _web_tools._safe_request(url, timeout=30)
+        async with resp:
+            if resp.status >= 400:
+                return {"success": False, "error": f"HTTP {resp.status}"}
             html = await resp.text()
 
         if BeautifulSoup is None:
@@ -413,7 +488,7 @@ async def extract_content(params: dict) -> dict:
         for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
             tag.decompose()
 
-        result = {"success": True, "url": url, "data": {}}
+        result = {"success": True, "url": final_url, "data": {}}
 
         for field, selector in selectors.items():
             elements = soup.select(selector)
@@ -430,8 +505,10 @@ async def extract_content(params: dict) -> dict:
 
         return result
 
+    except SSRFBlockedError as e:
+        return {"success": False, "error": f"SSRF blocked: {e}"}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 async def take_screenshot(params: dict) -> dict:
@@ -446,14 +523,29 @@ async def take_screenshot(params: dict) -> dict:
         if not url:
             return {"success": False, "error": "URL required"}
 
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        allow_local = await _web_tools._is_local_network_permitted()
+        validated = validate_outbound_url(url, allow_local=allow_local)
+
+        workspace = get_workspace()
+        output_path = workspace.resolve_path(output)
+        workspace.ensure_parent(output_path)
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            page = await browser.new_page(viewport=viewport)
-            await page.goto(url, wait_until="networkidle")
+            context = await browser.new_context(viewport=viewport)
+
+            async def _route_guard(route):
+                try:
+                    validate_outbound_url(route.request.url, allow_local=allow_local)
+                    await route.continue_()
+                except SSRFBlockedError:
+                    await route.abort()
+
+            await context.route("**/*", _route_guard)
+            page = await context.new_page()
+            await page.goto(validated.url, wait_until="networkidle")
             await page.screenshot(path=str(output_path), full_page=full_page)
+            await context.close()
             await browser.close()
 
         return {
@@ -462,10 +554,12 @@ async def take_screenshot(params: dict) -> dict:
             "size": Path(output_path).stat().st_size,
         }
 
+    except (SSRFBlockedError, PermissionError) as e:
+        return {"success": False, "error": str(e)}
     except ImportError:
         return {"success": False, "error": "Playwright not installed"}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": redact_secrets(str(e))}
 
 
 # =============================================================================

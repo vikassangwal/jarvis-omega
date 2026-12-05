@@ -21,6 +21,14 @@ class ToolValidationError(ValueError):
     pass
 
 
+class ApprovalRequiredError(PermissionError):
+    """Raised when centralized permission governance requires user approval."""
+
+    def __init__(self, message: str, approval_request: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.approval_request = approval_request or {}
+
+
 class _AwaitableList(list):
     """List subclass that supports both synchronous iteration and ``await``."""
 
@@ -403,6 +411,9 @@ class ToolRegistry:
         params: dict[str, Any] | None = None,
         requestor: str | None = None,
         validate: bool = True,
+        approval_token: str | None = None,
+        user_id: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
         """Execute a tool and always return a structured ``ToolResult``."""
         return await self.execute(
@@ -411,6 +422,9 @@ class ToolRegistry:
             requestor=requestor,
             validate=validate,
             return_result=True,
+            approval_token=approval_token,
+            user_id=user_id,
+            session_id=session_id,
         )
 
     async def execute(
@@ -420,6 +434,9 @@ class ToolRegistry:
         requestor: str | None = None,
         validate: bool = True,
         return_result: bool = False,
+        approval_token: str | None = None,
+        user_id: str | None = None,
+        session_id: str | None = None,
     ) -> Any:
         entry = self._tools.get(name)
         if not entry:
@@ -450,6 +467,79 @@ class ToolRegistry:
             if return_result:
                 return ToolResult(success=False, error=str(exc), tool_name=name)
             raise
+
+        # Centralized authorization & risk enforcement (cannot be bypassed by tool params or AI caller)
+        if entry.metadata.category != "test":
+            from security.security_governance import (
+                PermissionDecision,
+                get_security_governance,
+            )
+
+            gov = get_security_governance()
+            resolved_user = user_id or requestor or "dev_local"
+            resolved_session = session_id or "default"
+            assessment = gov.assess_action(
+                action=name,
+                params=payload,
+                user_id=resolved_user,
+                session_id=resolved_session,
+                requires_approval_hint=bool(entry.metadata.requires_approval),
+            )
+            if not assessment.allowed and assessment.decision == PermissionDecision.DENY:
+                gov.record_security_event(
+                    event_type="permission_denied",
+                    severity="medium",
+                    message=f"Blocked tool '{name}': {assessment.reason}",
+                    recommendation="Grant permission in Security & Privacy Center if this tool should run.",
+                    category=assessment.category.value,
+                    user_id=resolved_user,
+                )
+                if return_result:
+                    return ToolResult(success=False, error=assessment.reason, tool_name=name)
+                raise PermissionError(assessment.reason)
+
+            must_approve = assessment.requires_approval or (
+                entry.metadata.requires_approval
+                and assessment.decision not in (PermissionDecision.ALLOW_SESSION, PermissionDecision.ALLOW_TIMED, PermissionDecision.ALLOW_SCOPED)
+            )
+            if must_approve:
+                if approval_token:
+                    ok, tok_msg = gov.verify_and_consume_approval_token(
+                        approval_token,
+                        action=name,
+                        params=payload,
+                        user_id=resolved_user,
+                        session_id=resolved_session,
+                    )
+                    if not ok:
+                        if return_result:
+                            return ToolResult(success=False, error=tok_msg, tool_name=name)
+                        raise PermissionError(tok_msg)
+                else:
+                    rec = gov.create_approval_request(
+                        assessment,
+                        action=name,
+                        params=payload,
+                        user_id=resolved_user,
+                        session_id=resolved_session,
+                    )
+                    approval_payload = rec.to_public_dict()
+                    msg = f"Approval required before executing '{name}': {assessment.reason}"
+                    if return_result:
+                        return ToolResult(
+                            success=False,
+                            error=msg,
+                            tool_name=name,
+                            metadata={"approval_required": True, "approval_request": approval_payload},
+                        )
+                    raise ApprovalRequiredError(msg, approval_request=approval_payload)
+
+            gov.record_privacy_event(
+                kind="background_task" if entry.metadata.category not in ("file", "web", "browser") else ("file" if entry.metadata.category == "file" else "network"),
+                target=assessment.target_scope or name,
+                action=name,
+                user_id=resolved_user,
+            )
 
         start = time.time()
         entry.call_count += 1
@@ -494,6 +584,7 @@ def get_tool_registry(register_builtin: bool = True) -> ToolRegistry:
 
 
 __all__ = [
+    "ApprovalRequiredError",
     "Tool",
     "ToolResult",
     "ToolParameter",

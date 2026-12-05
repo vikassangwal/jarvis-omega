@@ -70,6 +70,30 @@ export interface PendingApproval {
   message: string
   timeout?: number
   timestamp?: number
+  action?: string
+  category?: string
+  risk_level?: number
+  target_scope?: string
+  what?: string
+  why?: string
+  data_accessed?: string
+  risks?: string[]
+  recurring_eligible?: boolean
+  expires_at?: number
+  context?: Record<string, unknown>
+}
+
+export type AutonomyMode = 'maximum_protection' | 'balanced' | 'autonomous'
+
+export interface SecurityAlert {
+  id: string
+  timestamp: number
+  event_type: string
+  severity: string
+  category?: string
+  user_id?: string
+  message: string
+  recommendation?: string
 }
 
 export interface Notification {
@@ -112,7 +136,7 @@ export interface Task {
   agentResult?: string | null
 }
 
-export type WorkspaceTab = 'overview' | 'memory' | 'agents' | 'devices'
+export type WorkspaceTab = 'overview' | 'memory' | 'agents' | 'devices' | 'security'
 export type MediaConsentKind = 'microphone' | 'webcam' | 'screen'
 export type BackendHealthStatus = 'online' | 'degraded' | 'offline'
 
@@ -166,6 +190,10 @@ interface VEGAState {
   // Notifications
   notifications: Notification[]
   unreadCount: number
+
+  // Security & Governance
+  autonomyMode: AutonomyMode
+  securityAlerts: SecurityAlert[]
 
   // Voice
   isListening: boolean
@@ -230,6 +258,10 @@ interface VEGAState {
   removeTask: (id: string) => void
   setSelectedTask: (task: Task | null) => void
 
+  // Security & Governance actions
+  setAutonomyMode: (mode: AutonomyMode) => void
+  addSecurityAlert: (alert: SecurityAlert) => void
+
   // Notification actions
   setNotifications: (notifications: Notification[]) => void
   addNotification: (notification: Omit<Notification, 'id' | 'timestamp' | 'read'> & { id?: string; timestamp?: number; read?: boolean }) => void
@@ -291,6 +323,8 @@ const initialState: Pick<
   | 'selectedTask'
   | 'notifications'
   | 'unreadCount'
+  | 'autonomyMode'
+  | 'securityAlerts'
   | 'isListening'
   | 'isSpeaking'
   | 'isProcessing'
@@ -337,6 +371,8 @@ const initialState: Pick<
   selectedTask: null,
   notifications: [],
   unreadCount: 0,
+  autonomyMode: 'balanced',
+  securityAlerts: [],
   isListening: false,
   isSpeaking: false,
   isProcessing: false,
@@ -524,6 +560,13 @@ export const useVegaStore = create<VEGAState>()(
     })),
 
     setSelectedTask: (task) => set({ selectedTask: task }),
+
+    // Security & Governance
+    setAutonomyMode: (mode) => set({ autonomyMode: mode }),
+
+    addSecurityAlert: (alert) => set((state) => ({
+      securityAlerts: [alert, ...state.securityAlerts.filter((a) => a.id !== alert.id)].slice(0, 100),
+    })),
 
     // Notifications
     setNotifications: (notifications) => set({

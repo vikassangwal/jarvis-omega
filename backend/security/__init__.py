@@ -95,7 +95,59 @@ from .biometric_lock import (
     shutdown_biometric_lock,
 )
 
+from .network_guard import (
+    SSRFBlockedError,
+    ValidatedURL,
+    is_restricted_ip,
+    redact_secrets,
+    validate_outbound_url,
+    validate_redirect_target,
+)
+from .security_governance import (
+    AutonomyMode,
+    PERMISSION_METADATA,
+    PendingApprovalRecord,
+    PermissionCategory,
+    PermissionDecision,
+    PermissionRule,
+    RiskAssessment,
+    RiskLevel,
+    SecurityGovernanceEngine,
+    TOOL_RISK_PROFILE,
+    compute_params_digest,
+    get_security_governance,
+    reset_security_governance,
+)
+from .rate_limiter import AtomicRateLimiter, resolve_endpoint_tier
+
 __all__ = [
+    # Rate Limiter
+    "AtomicRateLimiter",
+    "resolve_endpoint_tier",
+
+    # Network Guard & SSRF Defense
+    "SSRFBlockedError",
+    "ValidatedURL",
+    "is_restricted_ip",
+    "redact_secrets",
+    "validate_outbound_url",
+    "validate_redirect_target",
+
+    # Security Governance Engine
+    "AutonomyMode",
+    "PERMISSION_METADATA",
+    "PendingApprovalRecord",
+    "PermissionCategory",
+    "PermissionDecision",
+    "PermissionRule",
+    "RiskAssessment",
+    "RiskLevel",
+    "SecurityGovernanceEngine",
+    "TOOL_RISK_PROFILE",
+    "compute_params_digest",
+    "get_security_governance",
+    "reset_security_governance",
+
     # Anonymizer
     "EntityType",
     "Anonymizer",

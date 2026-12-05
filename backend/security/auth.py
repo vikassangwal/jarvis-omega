@@ -171,10 +171,22 @@ class AuthClaims:
             self.permissions = resolved
 
 
+_VALID_JWT_ROLES: frozenset[str] = frozenset({"viewer", "user", "operator", "admin", "voice", "agent", "service"})
+
+
 class AuthManager:
     """Manages HS256 JWT tokens and API keys."""
 
-    def __init__(self, secret: str | None = None, api_key: str | None = None):
+    DEFAULT_ISSUER = "jarvis-omega"
+    DEFAULT_AUDIENCE = "jarvis-api"
+
+    def __init__(
+        self,
+        secret: str | None = None,
+        api_key: str | None = None,
+        issuer: str | None = None,
+        audience: str | None = None,
+    ):
         cfg = get_settings()
         raw_secret = secret or cfg.jwt_secret or os.getenv("JWT_SECRET", "")
         if cfg.environment == "production" and not raw_secret:
@@ -189,6 +201,24 @@ class AuthManager:
             raw_secret = secrets.token_urlsafe(32)
         self._secret = raw_secret
         self._api_key = api_key or cfg.api_key or os.getenv("JARVIS_API_KEY", "")
+        self._issuer = issuer or os.getenv("JWT_ISSUER", self.DEFAULT_ISSUER)
+        self._audience = audience or os.getenv("JWT_AUDIENCE", self.DEFAULT_AUDIENCE)
+        self._revoked_jtis: set[str] = set()
+
+    def revoke_token(self, token: str) -> bool:
+        """Revoke a JWT token by JTI so subsequent verifications fail closed."""
+        parts = (token or "").split(".")
+        if len(parts) != 3:
+            return False
+        try:
+            payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+            jti = payload.get("jti")
+            if isinstance(jti, str) and jti:
+                self._revoked_jtis.add(jti)
+                return True
+        except Exception:
+            pass
+        return False
 
     def issue_token(
         self,
@@ -196,15 +226,23 @@ class AuthManager:
         role: str | Role = "user",
         ttl_seconds: int = 86400,
         permissions: Optional[list[str] | set[Permission]] = None,
+        issuer: Optional[str] = None,
+        audience: Optional[str] = None,
     ) -> str:
         now = int(time.time())
-        role_str = role.value if isinstance(role, Role) else str(role)
+        role_str = (role.value if isinstance(role, Role) else str(role)).strip().lower()
+        if role_str not in _VALID_JWT_ROLES:
+            raise ValueError(f"Unsupported role '{role_str}'")
         header = {"alg": "HS256", "typ": "JWT"}
         payload: dict[str, Any] = {
             "sub": subject,
             "role": role_str,
             "iat": now,
-            "exp": now + ttl_seconds,
+            "nbf": now,
+            "exp": now + int(ttl_seconds),
+            "iss": issuer or self._issuer,
+            "aud": audience or self._audience,
+            "jti": secrets.token_hex(16),
         }
         if permissions is not None:
             payload["permissions"] = [
@@ -219,7 +257,7 @@ class AuthManager:
         return ".".join(segments + [_b64url_encode(sig)])
 
     def verify_token(self, token: str) -> Optional[AuthClaims]:
-        if not token:
+        if not token or not isinstance(token, str):
             return None
         if self._api_key and hmac.compare_digest(token, self._api_key):
             return AuthClaims(
@@ -234,6 +272,14 @@ class AuthManager:
             return None
 
         try:
+            header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+            if not isinstance(header, dict):
+                return None
+            if str(header.get("alg", "")).upper() != "HS256":
+                return None
+            if header.get("typ") not in (None, "JWT"):
+                return None
+
             signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
             expected_sig = hmac.new(self._secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
             actual_sig = _b64url_decode(parts[2])
@@ -241,8 +287,41 @@ class AuthManager:
                 return None
 
             payload: dict[str, Any] = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
-            exp = int(payload.get("exp", 0))
-            if exp and time.time() > exp:
+            if not isinstance(payload, dict):
+                return None
+
+            now = time.time()
+            # Expiration is strictly mandatory on JWTs
+            raw_exp = payload.get("exp")
+            if raw_exp is None or isinstance(raw_exp, bool):
+                return None
+            exp = int(raw_exp)
+            if exp <= 0 or now > exp:
+                return None
+
+            raw_nbf = payload.get("nbf")
+            if raw_nbf is not None:
+                if isinstance(raw_nbf, bool) or now + 30 < int(raw_nbf):
+                    return None
+
+            raw_iss = payload.get("iss")
+            if not raw_iss or str(raw_iss) != self._issuer:
+                return None
+
+            raw_aud = payload.get("aud")
+            if not raw_aud or str(raw_aud) != self._audience:
+                return None
+
+            jti = payload.get("jti")
+            if not isinstance(jti, str) or not jti or jti in self._revoked_jtis:
+                return None
+
+            role_str = str(payload.get("role", Role.USER.value)).strip().lower()
+            if role_str not in _VALID_JWT_ROLES:
+                return None
+
+            sub = str(payload.get("sub", "")).strip()
+            if not sub:
                 return None
 
             raw_perms = payload.get("permissions")
@@ -255,8 +334,8 @@ class AuthManager:
                         parsed_perms.add(norm)
 
             return AuthClaims(
-                subject=str(payload.get("sub", "anonymous")),
-                role=str(payload.get("role", Role.USER.value)),
+                subject=sub,
+                role=role_str,
                 issued_at=int(payload.get("iat", 0)),
                 expires_at=exp,
                 permissions=parsed_perms,

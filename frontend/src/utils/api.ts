@@ -29,6 +29,21 @@ export function getAuthHeaders(): Record<string, string> {
   return headers
 }
 
+export function getWebSocketProtocols(): string[] {
+  try {
+    const token =
+      localStorage.getItem('jarvis-auth-token') ||
+      localStorage.getItem('vega-auth-token') ||
+      localStorage.getItem('access_token')
+    if (token && token.trim()) {
+      return [`bearer.${token.trim()}`]
+    }
+  } catch {
+    // Ignore unavailable localStorage in non-browser test environments
+  }
+  return []
+}
+
 export async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${getApiBase()}${path}`, {
     ...init,

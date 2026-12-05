@@ -28,7 +28,14 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - jarvis-data:/home/jarvis/.jarvis-omega
-      - jarvis-logs:/home/jarvis/.jarvis-omega/logs
+      - jarvis-logs:/app/logs
+      - jarvis-app-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     depends_on:
       ollama:
         condition: service_healthy
@@ -44,7 +51,7 @@ services:
           memory: 512M
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.7
     container_name: jarvis-ollama-lightweight
     restart: unless-stopped
     environment:
@@ -78,6 +85,8 @@ volumes:
   jarvis-data:
     driver: local
   jarvis-logs:
+    driver: local
+  jarvis-app-data:
     driver: local
   ollama-models:
     driver: local

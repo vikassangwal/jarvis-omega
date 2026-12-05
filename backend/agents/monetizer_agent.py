@@ -774,12 +774,29 @@ class MonetizerAgent(BaseAgent):
         pass
 
     def _is_hitl_approved(self, metadata: dict, context: AgentContext | None = None) -> bool:
-        """Check whether explicit human-in-the-loop approval has been granted."""
-        if metadata.get("hitl_approved") is True:
-            return True
-        if context is not None and context.metadata.get("hitl_approved") is True:
-            return True
-        return False
+        """
+        Verify a cryptographic single-use SecurityGovernanceEngine approval_token
+        before allowing financial actions; never accept plaintext boolean flags.
+        """
+        token = str(metadata.get("approval_token") or (context.metadata.get("approval_token") if context else "") or "").strip()
+        if not token:
+            return False
+        try:
+            from security.security_governance import get_security_governance
+            gov = get_security_governance()
+            action = str(metadata.get("task_type") or "financial_action")
+            user_id = str(getattr(context, "user_id", None) or metadata.get("user_id") or "dev_local")
+            session_id = str(getattr(context, "session_id", None) or metadata.get("session_id") or "default")
+            ok, _ = gov.verify_and_consume_approval_token(
+                token,
+                action=action,
+                params=metadata,
+                user_id=user_id,
+                session_id=session_id,
+            )
+            return ok
+        except Exception:
+            return False
 
     def _hitl_pending_response(self, action: str, details: dict | None = None) -> dict[str, Any]:
         """Return a standardized blocked response when HITL approval is required."""

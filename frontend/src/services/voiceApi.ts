@@ -4,6 +4,8 @@
  * Frontend service to communicate with backend voice system
  */
 
+import { getAuthHeaders, getWebSocketProtocols } from '../utils/api'
+
 const isTauriEnv =
   typeof window !== 'undefined' &&
   Boolean((window as any).__TAURI__ || (window as any).__TAURI_INTERNALS__)
@@ -157,11 +159,12 @@ class VoiceApiClient {
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
     const url = `${this.baseUrl}/api/voice${endpoint}`
     const response = await fetch(url, {
+      ...options,
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
         ...options.headers,
       },
-      ...options,
     })
 
     if (!response.ok) {
@@ -290,7 +293,10 @@ class VoiceApiClient {
     }
 
     this.manualDisconnect = false
-    this.ws = new WebSocket(`${this.wsUrl}/api/voice/ws`)
+    const protocols = getWebSocketProtocols()
+    this.ws = protocols.length > 0
+      ? new WebSocket(`${this.wsUrl}/api/voice/ws`, protocols)
+      : new WebSocket(`${this.wsUrl}/api/voice/ws`)
 
     this.ws.onopen = () => {
       console.log('[VoiceAPI] WebSocket connected')

@@ -15,7 +15,7 @@ services:
       - ENVIRONMENT=production
       - LOG_LEVEL=INFO
       - OLLAMA_HOST=http://ollama:11434
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-jarvis_dev_redis}@redis:6379/0
       - NEO4J_URI=bolt://neo4j:7687
       - NEO4J_USER=neo4j
       - NEO4J_PASSWORD=${NEO4J_PASSWORD}
@@ -24,17 +24,28 @@ services:
       - STT_MODEL=large-v3
       - TTS_MODEL=edge
     ports:
-      - "8080:8080"
-      - "8081:8081"  # WebSocket
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"  # WebSocket
     volumes:
       - jarvis-data:/home/jarvis/.jarvis-omega
-      - jarvis-logs:/home/jarvis/.jarvis-omega/logs
+      - jarvis-logs:/app/logs
+      - jarvis-app-data:/app/data
       - ./backend:/app:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     depends_on:
-      - ollama
-      - redis
-      - neo4j
-      - chromadb
+      ollama:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      chromadb:
+        condition: service_healthy
     networks:
       - jarvis-network
     deploy:
@@ -56,7 +67,7 @@ services:
       - VITE_API_URL=http://jarvis-api:8080
       - VITE_WS_URL=ws://jarvis-api:8080/ws
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     volumes:
       - ./frontend:/app:ro
       - /app/node_modules
@@ -70,17 +81,23 @@ services:
   # =============================================================================
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.7
     container_name: jarvis-ollama
     restart: unless-stopped
     environment:
       - OLLAMA_HOST=0.0.0.0
       - OLLAMA_MODELS=/models
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama-models:/models
       - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     deploy:
       resources:
         limits:
@@ -101,12 +118,20 @@ services:
   # =============================================================================
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.2-alpine
     container_name: jarvis-redis
     restart: unless-stopped
-    command: redis-server --appendonly yes --maxmemory 2gb --maxmemory-policy allkeys-lru
+    command:
+      - "sh"
+      - "-c"
+      - "redis-server --appendonly yes --maxmemory 2gb --maxmemory-policy allkeys-lru --requirepass $${REDIS_PASSWORD:-jarvis_dev_redis}"
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$${REDIS_PASSWORD:-jarvis_dev_redis} redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     volumes:
       - redis-data:/data
     networks:
@@ -118,7 +143,7 @@ services:
           memory: 2G
 
   neo4j:
-    image: neo4j:5-enterprise
+    image: neo4j:5.26.0
     container_name: jarvis-neo4j
     restart: unless-stopped
     environment:
@@ -128,8 +153,14 @@ services:
       - NEO4J_dbms_memory_heap_max__size=4G
       - NEO4J_dbms_memory_pagecache_size=2G
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p $${NEO4J_PASSWORD} 'RETURN 1' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
     volumes:
       - neo4j-data:/data
       - neo4j-logs:/logs
@@ -143,7 +174,7 @@ services:
           memory: 8G
 
   chromadb:
-    image: chromadb/chroma:latest
+    image: chromadb/chroma:0.5.23
     container_name: jarvis-chromadb
     restart: unless-stopped
     environment:
@@ -151,7 +182,12 @@ services:
       - CHROMA_SERVER_HTTP_PORT=8000
       - ANONYMIZED_TELEMETRY=False
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/heartbeat', timeout=5)\" || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     volumes:
       - chromadb-data:/chroma/chroma
     networks:
@@ -167,7 +203,7 @@ services:
   # =============================================================================
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.54.1
     container_name: jarvis-prometheus
     restart: unless-stopped
     command:
@@ -176,7 +212,7 @@ services:
       - '--storage.tsdb.retention.time=30d'
       - '--web.enable-lifecycle'
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -184,7 +220,7 @@ services:
       - jarvis-network
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.3.0
     container_name: jarvis-grafana
     restart: unless-stopped
     environment:
@@ -192,7 +228,7 @@ services:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
       - GF_USERS_ALLOW_SIGN_UP=false
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     volumes:
       - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
       - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro

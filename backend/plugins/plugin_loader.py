@@ -202,6 +202,10 @@ class PluginLoader:
                             manifest = PluginManifest.from_file(manifest_file)
                             self._manifests[plugin_name] = manifest
                     if manifest is not None:
+                        ok_integrity, integrity_reason = manifest.verify_integrity(plugin_path)
+                        if not ok_integrity and (manifest.checksum or manifest.signature):
+                            logger.error(f"Plugin integrity verification failed for {plugin_name}: {integrity_reason}")
+                            return None
                         module = load_plugin_module(manifest, plugin_path)
                     else:
                         logger.error(f"Missing manifest.json for untrusted plugin: {plugin_name}")
