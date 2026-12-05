@@ -5,19 +5,33 @@ import { useVegaStore } from '@stores/vegaStore'
 import { useSettingsStore } from '@stores/settingsStore'
 
 export function AvatarCore() {
-  const { hudMode, hudVisible } = useVegaStore()
+  const hudMode = useVegaStore((s) => s.hudMode)
+  const hudVisible = useVegaStore((s) => s.hudVisible)
+  const uiTheme = useVegaStore((s) => s.uiTheme)
+  const hologramShape = uiTheme.hologram_shape || 'sphere_rings'
   useSettingsStore()
 
   const avatarGroup = useMemo(() => {
     const group = new THREE.Group()
+    const primaryHex = /^#[0-9a-fA-F]{6}$/.test(uiTheme.primary_color) ? uiTheme.primary_color : '#00d4ff'
+    const primaryInt = parseInt(primaryHex.slice(1), 16)
 
-    // Core orb
-    const orbGeometry = new THREE.SphereGeometry(0.8, 64, 64)
+    // Core geometry swaps cleanly between v5 hologram shapes (sphere_rings | arc_reactor | dna_helix | matrix_cube)
+    const orbGeometry =
+      hologramShape === 'matrix_cube'
+        ? new THREE.BoxGeometry(1.15, 1.15, 1.15)
+        : hologramShape === 'arc_reactor'
+        ? new THREE.TorusGeometry(0.85, 0.16, 20, 64)
+        : hologramShape === 'dna_helix'
+        ? new THREE.OctahedronGeometry(0.75, 1)
+        : new THREE.SphereGeometry(0.8, 64, 64)
+
     const orbMaterial = new THREE.MeshPhysicalMaterial({
-      color: 0x00d4ff,
+      color: primaryInt,
       metalness: 0.3,
       roughness: 0.1,
-      transmission: 0.8,
+      transmission: hologramShape === 'matrix_cube' ? 0.35 : 0.8,
+      wireframe: hologramShape === 'matrix_cube',
       thickness: 0.5,
       clearcoat: 1.0,
       clearcoatRoughness: 0.1,
@@ -28,52 +42,67 @@ export function AvatarCore() {
     group.add(orb)
 
     // Inner glow core
-    const coreGeometry = new THREE.SphereGeometry(0.3, 32, 32)
+    const coreGeometry =
+      hologramShape === 'arc_reactor'
+        ? new THREE.CylinderGeometry(0.32, 0.32, 0.2, 32)
+        : new THREE.SphereGeometry(0.3, 32, 32)
     const coreMaterial = new THREE.MeshBasicMaterial({
-      color: 0x00ffff,
+      color: primaryInt,
       transparent: true,
-      opacity: 0.6,
+      opacity: 0.65,
     })
     const core = new THREE.Mesh(coreGeometry, coreMaterial)
     core.name = 'avatar-core'
     group.add(core)
 
     // Outer pulse ring
-    const ringGeometry = new THREE.RingGeometry(1.2, 1.3, 64)
+    const ringGeometry = new THREE.RingGeometry(1.2, 1.32, 64)
     const ringMaterial = new THREE.MeshBasicMaterial({
-      color: 0x00d4ff,
+      color: primaryInt,
       transparent: true,
-      opacity: 0.3,
+      opacity: 0.35,
       side: THREE.DoubleSide,
     })
     const ring = new THREE.Mesh(ringGeometry, ringMaterial)
     ring.name = 'pulse-ring'
-    ring.rotation.x = -Math.PI / 2
+    ring.rotation.x = hologramShape === 'arc_reactor' ? 0 : -Math.PI / 2
     group.add(ring)
 
-    // Particle field around avatar
+    // Particle field / DNA double helix around avatar
     const particlesGeometry = new THREE.BufferGeometry()
-    const particleCount = 200
+    const particleCount = 240
     const positions = new Float32Array(particleCount * 3)
     const sizes = new Float32Array(particleCount)
     const colors = new Float32Array(particleCount * 3)
+    const baseColor = new THREE.Color(primaryHex)
 
     for (let i = 0; i < particleCount; i++) {
-      const radius = 1.5 + Math.random() * 1.5
-      const theta = Math.random() * Math.PI * 2
-      const phi = Math.acos(2 * Math.random() - 1)
+      if (hologramShape === 'dna_helix') {
+        const strand = i % 2 === 0 ? 0 : Math.PI
+        const t = ((Math.floor(i / 2) / (particleCount / 2)) * Math.PI * 5) + strand
+        const y = ((Math.floor(i / 2) / (particleCount / 2)) * 2.8) - 1.4
+        positions[i * 3] = Math.cos(t) * 0.95
+        positions[i * 3 + 1] = y
+        positions[i * 3 + 2] = Math.sin(t) * 0.95
+      } else if (hologramShape === 'arc_reactor') {
+        const angle = (i / particleCount) * Math.PI * 2
+        const r = i % 3 === 0 ? 1.45 : i % 3 === 1 ? 1.05 : 0.65
+        positions[i * 3] = Math.cos(angle) * r
+        positions[i * 3 + 1] = Math.sin(angle) * r
+        positions[i * 3 + 2] = (i % 5 - 2) * 0.08
+      } else {
+        const radius = 1.5 + Math.random() * 1.5
+        const theta = Math.random() * Math.PI * 2
+        const phi = Math.acos(2 * Math.random() - 1)
+        positions[i * 3] = radius * Math.sin(phi) * Math.cos(theta)
+        positions[i * 3 + 1] = radius * Math.sin(phi) * Math.sin(theta)
+        positions[i * 3 + 2] = radius * Math.cos(phi)
+      }
 
-      positions[i * 3] = radius * Math.sin(phi) * Math.cos(theta)
-      positions[i * 3 + 1] = radius * Math.sin(phi) * Math.sin(theta)
-      positions[i * 3 + 2] = radius * Math.cos(phi)
-
-      sizes[i] = Math.random() * 2 + 0.5
-
-      const color = new THREE.Color()
-      color.setHSL(0.55 + Math.random() * 0.1, 1.0, 0.6 + Math.random() * 0.2)
-      colors[i * 3] = color.r
-      colors[i * 3 + 1] = color.g
-      colors[i * 3 + 2] = color.b
+      sizes[i] = Math.random() * 2 + 0.6
+      colors[i * 3] = baseColor.r
+      colors[i * 3 + 1] = baseColor.g
+      colors[i * 3 + 2] = baseColor.b
     }
 
     particlesGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
@@ -84,7 +113,7 @@ export function AvatarCore() {
       size: 2,
       vertexColors: true,
       transparent: true,
-      opacity: 0.6,
+      opacity: 0.7,
       sizeAttenuation: true,
     })
 
@@ -92,11 +121,9 @@ export function AvatarCore() {
     particles.name = 'avatar-particles'
     group.add(particles)
 
-    // Store references for animation
-    group.userData = { core, ring, particles, orb }
-
+    group.userData = { core, ring, particles, orb, primaryInt }
     return group
-  }, [])
+  }, [hologramShape, uiTheme.primary_color])
 
   // Animation
   useFrame((state, delta) => {

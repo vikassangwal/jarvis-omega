@@ -159,7 +159,7 @@ def require_role(*allowed_roles: str):
 
 
 def _get_cached_whisper_model() -> Any:
-    """Return a shared faster-whisper WhisperModel instance if available."""
+    """Return a shared local faster-whisper WhisperModel instance (offline-first)."""
     global _whisper_model, _whisper_model_unavailable
     if _whisper_model is not None:
         return _whisper_model
@@ -171,9 +171,27 @@ def _get_cached_whisper_model() -> Any:
         if _whisper_model_unavailable:
             return None
         try:
+            from pathlib import Path
             from faster_whisper import WhisperModel  # type: ignore
 
-            _whisper_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            cache_dir = Path(os.getenv("JARVIS_WHISPER_DIR") or (Path(__file__).resolve().parents[1] / "data" / "models" / "whisper"))
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            model_name = os.getenv("JARVIS_WHISPER_MODEL", "tiny").strip() or "tiny"
+            try:
+                _whisper_model = WhisperModel(
+                    model_name,
+                    device="cpu",
+                    compute_type="int8",
+                    download_root=str(cache_dir),
+                    local_files_only=True,
+                )
+            except Exception:
+                _whisper_model = WhisperModel(
+                    model_name,
+                    device="cpu",
+                    compute_type="int8",
+                    download_root=str(cache_dir),
+                )
             return _whisper_model
         except ImportError:
             _whisper_model_unavailable = True

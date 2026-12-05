@@ -224,6 +224,14 @@ TOOL_RISK_PROFILE: dict[str, tuple[PermissionCategory, RiskLevel, bool, str]] = 
     "github_create_comment": (PermissionCategory.EXTERNAL_API, RiskLevel.SENSITIVE_COMM, False, "Post comment on GitHub"),
     "github_push_files": (PermissionCategory.EXTERNAL_API, RiskLevel.CRITICAL, False, "Push file changes to GitHub repository"),
     "github_delete_branch": (PermissionCategory.EXTERNAL_API, RiskLevel.CRITICAL, False, "Delete GitHub branch"),
+    # Self-Evolution, Dynamic UI & Local Document RAG
+    "mutate_ui": (PermissionCategory.SYSTEM_SETTINGS, RiskLevel.READ_ONLY, True, "Mutate HUD color palette & 3D hologram shape"),
+    "reset_ui": (PermissionCategory.SYSTEM_SETTINGS, RiskLevel.READ_ONLY, True, "Reset HUD theme & 3D hologram geometry"),
+    "absorb_script": (PermissionCategory.PLUGINS, RiskLevel.CONSEQUENTIAL, False, "AST-validate and absorb workspace script as dynamic skill"),
+    "create_new_skill": (PermissionCategory.PLUGINS, RiskLevel.CONSEQUENTIAL, False, "Generate and register new sandboxed skill"),
+    "index_document": (PermissionCategory.FILESYSTEM, RiskLevel.REVERSIBLE, True, "Index workspace document into local RAG database"),
+    "ask_documents": (PermissionCategory.FILESYSTEM, RiskLevel.READ_ONLY, True, "Search & answer questions from indexed workspace documents"),
+    "repo_doctor": (PermissionCategory.FILESYSTEM, RiskLevel.READ_ONLY, True, "Run Python AST syntax & dependency health diagnostic"),
 }
 
 _SENSITIVE_PARAM_KEYWORDS = (

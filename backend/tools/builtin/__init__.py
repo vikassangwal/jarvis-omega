@@ -46,6 +46,10 @@ from .communication_tools import (
     ChatPlatformClient,
 )
 
+from .evolution_tools import (
+    register_evolution_tools,
+)
+
 def register_all_builtin_tools(registry: ToolRegistry) -> None:
     """Register all built-in tool categories."""
     register_file_tools(registry)
@@ -54,6 +58,7 @@ def register_all_builtin_tools(registry: ToolRegistry) -> None:
     register_browser_tools(registry)
     register_media_tools(registry)
     register_communication_tools(registry)
+    register_evolution_tools(registry)
     logger.info("All built-in tools registered")
 
 
@@ -86,6 +91,9 @@ __all__ = [
     "SMSClient",
     "PushNotificationClient",
     "ChatPlatformClient",
+
+    # Evolution & RAG tools
+    "register_evolution_tools",
 
     # Combined
     "register_all_builtin_tools",

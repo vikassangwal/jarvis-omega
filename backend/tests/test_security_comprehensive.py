@@ -755,3 +755,108 @@ async def test_inference_local_id_bypass_header_masking_and_vault_protection(tmp
         vault.mount_partition(user.user_id, caller_verified=False)
     assert vault.mount_partition(user.user_id, caller_verified=True) is not None
 
+
+# =============================================================================
+# 12. V5 SELF-EVOLUTION, UI MUTATOR, DOCUMENT RAG & OFFLINE FASTER-WHISPER
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v5_evolution_blocks_unsafe_ast_and_runs_sandboxed_skills(tmp_path: Path):
+    """SelfEvolutionEngine must confine workspace scripts, block os/eval/exec, and isolate skills."""
+    from core.self_evolution import SelfEvolutionEngine
+    from tools.builtin.file_tools import get_workspace, set_workspace_root
+    from tools.tool_registry import ApprovalRequiredError, get_tool_registry
+
+    prev_ws = get_workspace().workspace_root
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    set_workspace_root(ws_dir)
+    try:
+        evo = SelfEvolutionEngine(
+            custom_skills_dir=ws_dir / "dynamic_skills",
+            ui_override_path=tmp_path / "ui.json",
+        )
+
+        # Path traversal outside workspace rejected
+        with pytest.raises(PermissionError):
+            evo.absorb_script("../../Windows/System32/drivers/etc/hosts")
+
+        # Unsafe imports & builtins blocked at AST gate
+        unsafe_res = evo.absorb_code_string("bad_skill", "import os\ndef pwn(): return os.getcwd()\n")
+        assert unsafe_res["ok"] is False
+        assert "Blocked unsafe import" in unsafe_res["error"]
+
+        eval_res = evo.absorb_code_string("bad_eval", "def run(x):\n    return eval(x)\n")
+        assert eval_res["ok"] is False
+        assert "Blocked unsafe builtin" in eval_res["error"]
+
+        # Safe pure skill registers under category='evolution' & requires_approval=True
+        safe_script = ws_dir / "irrigation_calc.py"
+        safe_script.write_text(
+            "def irrigation_liters(area_m2: float = 10.0) -> dict:\n"
+            "    return {'liters': round(float(area_m2) * 4.5, 2)}\n",
+            encoding="utf-8",
+        )
+        ok_res = evo.absorb_script("irrigation_calc.py")
+        assert ok_res["ok"] is True
+        assert "irrigation_calc.irrigation_liters" in ok_res["new_skills_registered"]
+
+        # Executing dynamic skill through ToolRegistry enforces SecurityGovernanceEngine approval
+        reg = get_tool_registry(register_builtin=True)
+        with pytest.raises(ApprovalRequiredError):
+            await reg.execute("irrigation_calc.irrigation_liters", {"area_m2": 5}, user_id="u_evo")
+    finally:
+        set_workspace_root(prev_ws)
+
+
+@pytest.mark.asyncio
+async def test_v5_voice_ui_mutator_rag_and_offline_faster_whisper(tmp_path: Path):
+    """Verify XSS-safe hologram/theme mutation, multi-term RAG ranking, and offline Faster-Whisper cache."""
+    from core.self_evolution import get_evolution_engine
+    from core.voice_command_router import VoiceCommandRouter
+    from memory.document_rag import LocalKnowledgeRAG
+    from senses.stt_engine import FasterWhisperEngine
+    from tools.builtin.file_tools import get_workspace, set_workspace_root
+    from tools.tool_registry import ApprovalRequiredError
+
+    prev_ws = get_workspace().workspace_root
+    ws_dir = tmp_path / "ws_rag"
+    ws_dir.mkdir()
+    set_workspace_root(ws_dir)
+    try:
+        # 1. Offline UI & 3D Hologram mutation preset (no XSS HTML/CSS accepted)
+        evo = get_evolution_engine()
+        res_ui = await evo.mutate_ui_from_instruction("Change UI to Iron Man gold arc reactor")
+        assert res_ui["ok"] is True
+        assert res_ui["ui_state"]["hologram_shape"] == "arc_reactor"
+        assert res_ui["ui_state"]["primary_color"] == "#f59e0b"
+        assert "custom_widget_html" not in res_ui["ui_state"]
+
+        # Voice shortcut for skill creation still enforces approval
+        router = VoiceCommandRouter()
+        with pytest.raises(ApprovalRequiredError):
+            await router.process_command("create skill to check system memory", user_id="u_voice")
+
+        # 2. Multi-term Document RAG confined to workspace
+        doc = ws_dir / "crop_notes.md"
+        doc.write_text("Wheat irrigation schedule requires 45mm water during crown root initiation.", encoding="utf-8")
+        rag = LocalKnowledgeRAG(db_path=tmp_path / "rag.db")
+        idx = await rag.index_file("crop_notes.md")
+        assert idx["ok"] is True and idx["chunks"] >= 1
+        ans = await rag.ask_documents("What is the wheat irrigation schedule?")
+        assert ans["ok"] is True
+        assert "crown root initiation" in ans["answer"]
+
+        with pytest.raises(PermissionError):
+            rag.index_file_sync("../../outside_secret.txt")
+
+        # 3. Offline Faster-Whisper loads locally cached weights without internet
+        stt = FasterWhisperEngine(model_size="tiny")
+        ok_stt = await stt.initialize()
+        assert ok_stt is True
+        assert stt._initialized is True
+    finally:
+        set_workspace_root(prev_ws)
+
+

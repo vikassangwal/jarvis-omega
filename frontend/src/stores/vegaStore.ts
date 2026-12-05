@@ -3,6 +3,17 @@ import { subscribeWithSelector } from 'zustand/middleware'
 import { useShallow } from 'zustand/react/shallow'
 import { getStoredValue, setStoredValue } from '@utils/api'
 
+export type HologramShape = 'sphere_rings' | 'arc_reactor' | 'dna_helix' | 'matrix_cube'
+
+export interface UiThemeState {
+  title: string
+  primary_color: string
+  accent_color: string
+  bg_color: string
+  hologram_shape: HologramShape
+  preset_name: string
+}
+
 export interface AgentStatus {
   name: string
   status: 'idle' | 'running' | 'processing' | 'error' | 'offline'
@@ -159,6 +170,7 @@ interface VEGAState {
   // HUD State
   hudVisible: boolean
   hudMode: 'full' | 'compact' | 'minimal'
+  uiTheme: UiThemeState
 
   // Agents
   agents: Record<string, AgentStatus>
@@ -220,6 +232,7 @@ interface VEGAState {
   setActiveWorkspaceTab: (tab: WorkspaceTab) => void
   setHUDVisible: (visible: boolean) => void
   setHUDMode: (mode: VEGAState['hudMode']) => void
+  setUiTheme: (patch: Partial<UiThemeState>) => void
 
   // Agent actions
   updateAgentStatus: (name: string, status: Partial<AgentStatus>) => void
@@ -306,6 +319,7 @@ const initialState: Pick<
   | 'activeWorkspaceTab'
   | 'hudVisible'
   | 'hudMode'
+  | 'uiTheme'
   | 'agents'
   | 'activeAgent'
   | 'detections'
@@ -342,6 +356,14 @@ const initialState: Pick<
   activeWorkspaceTab: 'overview',
   hudVisible: true,
   hudMode: 'full',
+  uiTheme: {
+    title: 'JARVIS OMEGA',
+    primary_color: '#00d4ff',
+    accent_color: '#0099cc',
+    bg_color: '#0a0a0f',
+    hologram_shape: 'sphere_rings',
+    preset_name: 'default_cyan',
+  },
   agents: {
     orchestrator: { name: 'orchestrator', status: 'offline', lastUpdate: 0 },
     executor: { name: 'executor', status: 'offline', lastUpdate: 0 },
@@ -563,6 +585,29 @@ export const useVegaStore = create<VEGAState>()(
 
     // Security & Governance
     setAutonomyMode: (mode) => set({ autonomyMode: mode }),
+
+    setUiTheme: (patch) => set((state) => {
+      const next: UiThemeState = {
+        ...state.uiTheme,
+        ...patch,
+      }
+      if (typeof document !== 'undefined') {
+        const root = document.documentElement.style
+        if (/^#[0-9a-fA-F]{6}$/.test(next.primary_color)) {
+          root.setProperty('--vega-accent', next.primary_color)
+          root.setProperty('--color-accent', next.primary_color)
+        }
+        if (/^#[0-9a-fA-F]{6}$/.test(next.accent_color)) {
+          root.setProperty('--vega-accent-dim', next.accent_color)
+          root.setProperty('--color-accent-dim', next.accent_color)
+        }
+        if (/^#[0-9a-fA-F]{6}$/.test(next.bg_color)) {
+          root.setProperty('--vega-bg', next.bg_color)
+          root.setProperty('--color-bg-primary', next.bg_color)
+        }
+      }
+      return { uiTheme: next }
+    }),
 
     addSecurityAlert: (alert) => set((state) => ({
       securityAlerts: [alert, ...state.securityAlerts.filter((a) => a.id !== alert.id)].slice(0, 100),

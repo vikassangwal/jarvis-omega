@@ -865,10 +865,12 @@ class WebSocketManager:
             return {"error": "Orchestrator not initialized"}
 
         message_text = payload.get("message", "")
-        context = dict(payload.get("context", {}))
+        raw_ctx = payload.get("context", {})
+        context = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
         meta = self.connection_manager.connection_metadata.get(client_id, {})
-        context.setdefault("user_id", meta.get("user", "dev_local"))
-        context.setdefault("session_id", client_id)
+        caller_user = str(meta.get("user") or "dev_local")
+        context["user_id"] = caller_user
+        context["session_id"] = client_id
         stream = bool(payload.get("stream", False))
         message_id = payload.get("message_id") or str(time.time())
 
@@ -877,6 +879,47 @@ class WebSocketManager:
 
         started = time.perf_counter()
         try:
+            # Check instant voice/chat evolution & UI mutation shortcuts first
+            from core.voice_command_router import get_voice_command_router
+            from tools.tool_registry import ApprovalRequiredError
+            try:
+                shortcut_res = await get_voice_command_router().process_command(
+                    message_text,
+                    user_id=caller_user,
+                    session_id=client_id,
+                    approval_token=payload.get("approval_token"),
+                )
+            except ApprovalRequiredError as app_err:
+                if app_err.approval_request:
+                    await self.connection_manager.send_to_user(
+                        caller_user,
+                        {"type": "approval_request", "payload": app_err.approval_request},
+                    )
+                msg_text = f"Approval required: {app_err}"
+                await self.connection_manager.send_personal_message(client_id, {
+                    "type": "chat_response",
+                    "payload": {"message_id": message_id, "content": msg_text, "approval_required": True},
+                })
+                return {"status": "approval_required", "message_id": message_id, "response": msg_text}
+
+            if shortcut_res.get("handled"):
+                ui_data = (shortcut_res.get("data") or {}).get("ui_state")
+                if isinstance(ui_data, dict):
+                    await self.connection_manager.send_to_user(
+                        caller_user,
+                        {"type": "ui_mutated", "payload": ui_data},
+                    )
+                reply_text = str(shortcut_res.get("reply") or "Completed.")
+                await self.connection_manager.send_personal_message(client_id, {
+                    "type": "chat_response",
+                    "payload": {
+                        "message_id": message_id,
+                        "content": reply_text,
+                        "raw": shortcut_res,
+                    },
+                })
+                return {"status": "ok", "message_id": message_id, "response": reply_text, "raw": shortcut_res}
+
             from core.skills_and_traces import get_efficiency_tracker, get_skill_registry
             from core.inference_providers import get_inference_manager
             mgr = get_inference_manager()
@@ -3114,6 +3157,223 @@ async def clear_privacy_activity_history(
     """Clear recorded privacy activity ledger."""
     cleared = get_security_governance().clear_privacy_history()
     return {"status": "cleared", "cleared_count": cleared}
+
+
+# =============================================================================
+# SELF-EVOLUTION, DYNAMIC UI HOLOGRAM, LOCAL RAG & VOICE SHORTCUTS (V5 MERGE)
+# =============================================================================
+
+
+async def _execute_governed_tool_http(
+    tool_name: str,
+    params: dict[str, Any],
+    claims: AuthClaims,
+    request: Request,
+    approval_token: str | None = None,
+) -> Any:
+    """Shared helper to execute any tool via ToolRegistry + SecurityGovernanceEngine over HTTP."""
+    from tools.tool_registry import ApprovalRequiredError, get_tool_registry
+
+    registry = app_state.tool_registry or get_tool_registry(register_builtin=True)
+    tok = approval_token or request.headers.get("X-Approval-Token")
+    session_id = str(request.headers.get("X-Session-ID") or "default")
+    try:
+        return await registry.execute(
+            tool_name,
+            params,
+            requestor=claims.subject,
+            approval_token=tok,
+            user_id=claims.subject,
+            session_id=session_id,
+        )
+    except ApprovalRequiredError as exc:
+        if app_state.websocket_manager and exc.approval_request:
+            await app_state.websocket_manager.connection_manager.send_to_user(
+                claims.subject,
+                {"type": "approval_request", "payload": exc.approval_request},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": str(exc), "approval_required": True, "approval_request": exc.approval_request},
+        )
+    except PermissionError as exc:
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": str(exc)})
+
+
+@app.get("/api/v1/evolution/ui", tags=["Self-Evolution"])
+async def get_evolution_ui_state(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
+    """Return current dynamic HUD color palette & 3D hologram shape state."""
+    from core.self_evolution import get_evolution_engine
+    return {"ok": True, "ui_state": get_evolution_engine().get_ui_state()}
+
+
+@app.post("/api/v1/evolution/mutate-ui", tags=["Self-Evolution"])
+async def mutate_evolution_ui_state(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Mutate HUD colors and 3D hologram geometry from natural language."""
+    body = await request.json()
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": "instruction is required"})
+    res = await _execute_governed_tool_http(
+        "mutate_ui",
+        {"instruction": instruction},
+        _claims,
+        request,
+        approval_token=body.get("approval_token"),
+    )
+    if isinstance(res, JSONResponse):
+        return res
+    if app_state.websocket_manager and isinstance(res, dict) and isinstance(res.get("ui_state"), dict):
+        await app_state.websocket_manager.connection_manager.send_to_user(
+            _claims.subject,
+            {"type": "ui_mutated", "payload": res["ui_state"]},
+        )
+    return res
+
+
+@app.post("/api/v1/evolution/reset-ui", tags=["Self-Evolution"])
+async def reset_evolution_ui_state(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Reset HUD theme & 3D hologram shape back to JARVIS cyan defaults."""
+    res = await _execute_governed_tool_http("reset_ui", {}, _claims, request)
+    if isinstance(res, JSONResponse):
+        return res
+    if app_state.websocket_manager and isinstance(res, dict) and isinstance(res.get("ui_state"), dict):
+        await app_state.websocket_manager.connection_manager.send_to_user(
+            _claims.subject,
+            {"type": "ui_mutated", "payload": res["ui_state"]},
+        )
+    return res
+
+
+@app.get("/api/v1/evolution/skills", tags=["Self-Evolution"])
+async def list_evolution_skills(_claims: AuthClaims = Depends(require_role(*_READ_ROLES))) -> dict[str, Any]:
+    """List dynamically absorbed and sandboxed skills."""
+    from core.self_evolution import get_evolution_engine
+    skills = get_evolution_engine().list_dynamic_skills()
+    return {"total": len(skills), "skills": skills}
+
+
+@app.post("/api/v1/evolution/absorb-file", tags=["Self-Evolution"])
+async def absorb_evolution_file(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """AST-validate and absorb a workspace .py script through SecurityGovernanceEngine."""
+    body = await request.json()
+    res = await _execute_governed_tool_http(
+        "absorb_script",
+        {"script_path": body.get("script_path", ""), "custom_name": body.get("custom_name", "")},
+        _claims,
+        request,
+        approval_token=body.get("approval_token"),
+    )
+    return res
+
+
+@app.post("/api/v1/evolution/create-skill", tags=["Self-Evolution"])
+async def create_evolution_skill(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Generate, AST-validate, and register a new sandboxed Python skill."""
+    body = await request.json()
+    res = await _execute_governed_tool_http(
+        "create_new_skill",
+        {"feature_request": body.get("feature_request", "")},
+        _claims,
+        request,
+        approval_token=body.get("approval_token"),
+    )
+    return res
+
+
+@app.get("/api/v1/evolution/doctor", tags=["Self-Evolution"])
+async def run_repo_doctor_route(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_OPERATOR_ROLES)),
+) -> Any:
+    """Run non-destructive repository Python AST & runtime dependency diagnostics."""
+    return await _execute_governed_tool_http("repo_doctor", {}, _claims, request)
+
+
+@app.post("/api/v1/rag/index", tags=["Document RAG"])
+async def index_rag_document(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Index a workspace document (.pdf/.xlsx/.docx/.txt/.md) into local SQLite RAG."""
+    body = await request.json()
+    return await _execute_governed_tool_http(
+        "index_document",
+        {"file_path": body.get("file_path", "")},
+        _claims,
+        request,
+        approval_token=body.get("approval_token"),
+    )
+
+
+@app.post("/api/v1/rag/query", tags=["Document RAG"])
+async def query_rag_documents(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Query indexed workspace documents with multi-term passage ranking."""
+    body = await request.json()
+    return await _execute_governed_tool_http(
+        "ask_documents",
+        {"question": body.get("question", ""), "top_k": int(body.get("top_k", 5))},
+        _claims,
+        request,
+        approval_token=body.get("approval_token"),
+    )
+
+
+@app.post("/api/v1/voice/command", tags=["Voice"])
+async def handle_voice_shortcut_command(
+    request: Request,
+    _claims: AuthClaims = Depends(require_role(*_USER_ROLES)),
+) -> Any:
+    """Route voice shortcuts (UI/hologram mutation, skill absorption, RAG) under central governance."""
+    from core.voice_command_router import get_voice_command_router
+    from tools.tool_registry import ApprovalRequiredError
+
+    body = await request.json()
+    transcript = str(body.get("transcript") or body.get("command") or "").strip()
+    session_id = str(body.get("session_id") or request.headers.get("X-Session-ID") or "default")
+    tok = body.get("approval_token") or request.headers.get("X-Approval-Token")
+    try:
+        res = await get_voice_command_router().process_command(
+            transcript,
+            user_id=_claims.subject,
+            session_id=session_id,
+            approval_token=tok,
+        )
+    except ApprovalRequiredError as exc:
+        if app_state.websocket_manager and exc.approval_request:
+            await app_state.websocket_manager.connection_manager.send_to_user(
+                _claims.subject,
+                {"type": "approval_request", "payload": exc.approval_request},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": str(exc), "approval_required": True, "approval_request": exc.approval_request},
+        )
+    except PermissionError as exc:
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": str(exc)})
+
+    ui_data = (res.get("data") or {}).get("ui_state") if isinstance(res, dict) else None
+    if app_state.websocket_manager and isinstance(ui_data, dict):
+        await app_state.websocket_manager.connection_manager.send_to_user(
+            _claims.subject,
+            {"type": "ui_mutated", "payload": ui_data},
+        )
+    return res
 
 
 # =============================================================================

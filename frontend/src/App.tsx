@@ -277,6 +277,46 @@ function App() {
     }
   }, [startListening, stopListening, cancelSpeech, speak, setPanelOpen])
 
+  // Load persisted self-evolved UI theme / 3D hologram state & sync explicit mic allow policy
+  React.useEffect(() => {
+    let active = true
+    const syncEvolutionUi = async () => {
+      try {
+        const res = await fetch(`${getApiBase()}/api/v1/evolution/ui`, { headers: getAuthHeaders() })
+        if (res.ok) {
+          const body = await res.json()
+          if (active && body?.ui_state) {
+            useVegaStore.getState().setUiTheme(body.ui_state)
+          }
+        }
+      } catch {
+        // Ignore transient offline startup
+      }
+      try {
+        const secRes = await fetch(`${getApiBase()}/api/v1/security/status`, { headers: getAuthHeaders() })
+        if (secRes.ok) {
+          const secBody = await secRes.json()
+          const micRule = Array.isArray(secBody?.permissions)
+            ? secBody.permissions.find((r: any) => r?.category === 'microphone')
+            : null
+          if (
+            active &&
+            micRule &&
+            (micRule.decision === 'allow' || micRule.decision === 'allow_session' || micRule.decision === 'allow_timed')
+          ) {
+            useVegaStore.getState().grantMediaConsent('microphone')
+          }
+        }
+      } catch {
+        // Ignore transient offline startup
+      }
+    }
+    void syncEvolutionUi()
+    return () => {
+      active = false
+    }
+  }, [])
+
   const handleVoiceToggle = () => {
     if (isListening) {
       stopListening()

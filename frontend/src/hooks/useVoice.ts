@@ -180,6 +180,8 @@ export function useVoice(): UseVoiceReturn {
   const silenceDurationRef = useRef(2500)
   const transcriptDispatchedRef = useRef(false)
   const recognitionErroredRef = useRef(false)
+  const speechRecOfflineRef = useRef(false)
+  const heardSpeechInChunkRef = useRef(false)
   const isListeningRef = useRef(isListening)
   isListeningRef.current = isListening
   const isSpeakingRef = useRef(isSpeaking)
@@ -319,6 +321,7 @@ export function useVoice(): UseVoiceReturn {
 
     transcriptDispatchedRef.current = false
     recognitionErroredRef.current = false
+    heardSpeechInChunkRef.current = false
 
     try {
       // 1. Set up microphone stream + AnalyserNode for RMS volume metering & fallback recording
@@ -361,13 +364,22 @@ export function useVoice(): UseVoiceReturn {
           setVoiceVolume(Math.min(1, rms * 4))
 
           if (rms > silenceThresholdRef.current) {
+            heardSpeechInChunkRef.current = true
             if (silenceTimerRef.current) {
               clearTimeout(silenceTimerRef.current)
               silenceTimerRef.current = null
             }
-          } else if (!autoListenRef.current && !silenceTimerRef.current) {
+          } else if (
+            (!autoListenRef.current ||
+              (heardSpeechInChunkRef.current &&
+                (!SpeechRecognitionCtor || recognitionErroredRef.current || speechRecOfflineRef.current))) &&
+            !silenceTimerRef.current
+          ) {
             silenceTimerRef.current = setTimeout(() => {
               releaseListeningSession()
+              if (autoListenRef.current && !manualStopRef.current && !isSpeakingRef.current) {
+                scheduleAutoRestart(300)
+              }
             }, silenceDurationRef.current)
           }
 
@@ -397,8 +409,8 @@ export function useVoice(): UseVoiceReturn {
             audioChunksRef.current = []
             if (transcriptDispatchedRef.current || chunks.length === 0) return
 
-            // Only send to backend STT when browser SpeechRecognition is unavailable or failed
-            if (SpeechRecognitionCtor && !recognitionErroredRef.current) return
+            // Send to backend offline Faster-Whisper STT when WebSpeech is unavailable, offline, or errored
+            if (SpeechRecognitionCtor && !recognitionErroredRef.current && !speechRecOfflineRef.current) return
 
             const blob = new Blob(chunks, { type: mimeType || 'audio/webm' })
             if (blob.size === 0) return
@@ -439,8 +451,8 @@ export function useVoice(): UseVoiceReturn {
         }
       }
 
-      // 2. Start browser Web Speech API when available
-      if (SpeechRecognitionCtor) {
+      // 2. Start browser Web Speech API when available and not known offline
+      if (SpeechRecognitionCtor && !speechRecOfflineRef.current) {
         const recognition = new SpeechRecognitionCtor()
         recognition.lang = normalizeRecognitionLang(settings.language)
         recognition.continuous = true
@@ -479,7 +491,10 @@ export function useVoice(): UseVoiceReturn {
         }
 
         recognition.onerror = (event) => {
-          if (event.error !== 'aborted' && event.error !== 'no-speech') {
+          if (event.error === 'network' || event.error === 'service-not-allowed') {
+            speechRecOfflineRef.current = true
+            recognitionErroredRef.current = true
+          } else if (event.error !== 'aborted' && event.error !== 'no-speech') {
             recognitionErroredRef.current = true
             console.warn('[Voice] SpeechRecognition error:', event.error)
           }

@@ -35,8 +35,8 @@ logger = logging.getLogger("vega.tools.file")
 class WorkspaceManager:
     """Manages safe file access within authorized workspace boundaries with symlink/TOCTOU checks."""
 
-    def __init__(self, workspace_root: Path | None = None, authorized_dirs: list[Path] | None = None):
-        raw_root = workspace_root or Path.home() / ".vega" / "workspace"
+    def __init__(self, workspace_root: Path | str | None = None, authorized_dirs: list[Path] | None = None):
+        raw_root = Path(workspace_root) if workspace_root is not None else (Path.home() / ".vega" / "workspace")
         raw_root.mkdir(parents=True, exist_ok=True)
         self.workspace_root = Path(os.path.realpath(raw_root))
         self.authorized_dirs: list[Path] = [
@@ -125,9 +125,9 @@ def get_workspace() -> WorkspaceManager:
     return _workspace
 
 
-def set_workspace_root(root: Path) -> None:
+def set_workspace_root(root: Path | str) -> None:
     global _workspace
-    _workspace = WorkspaceManager(root)
+    _workspace = WorkspaceManager(Path(root))
 
 
 # =============================================================================

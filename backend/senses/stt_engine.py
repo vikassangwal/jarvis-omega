@@ -97,24 +97,25 @@ def _is_cloud_api_allowed(explicit: bool | None = None) -> bool:
 # =============================================================================
 
 class FasterWhisperEngine:
-    """Local STT using faster-whisper (CTranslate2 optimized)."""
+    """Local STT using faster-whisper (CTranslate2 optimized, offline-first)."""
 
     def __init__(
         self,
-        model_size: str = "base",
+        model_size: str = "tiny",
         device: str = "cpu",
         compute_type: str = "int8",
         download_root: str | None = None,
     ):
+        default_dir = Path(__file__).resolve().parents[1] / "data" / "models" / "whisper"
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
-        self.download_root = download_root
+        self.download_root = download_root or os.getenv("JARVIS_WHISPER_DIR") or str(default_dir)
         self._model = None
         self._initialized = False
 
     async def initialize(self) -> bool:
-        """Initialize faster-whisper model (CPU int8 on 8 GB RAM hosts without CUDA)."""
+        """Initialize faster-whisper model (CPU int8 offline-first using cached weights)."""
         try:
             from faster_whisper import WhisperModel
 
@@ -131,7 +132,27 @@ class FasterWhisperEngine:
                 elif self.device == "cpu":
                     self.compute_type = "int8"
 
+            Path(self.download_root).mkdir(parents=True, exist_ok=True)
+
             def _load_model():
+                candidates = [self.model_size]
+                if self.model_size != "tiny":
+                    candidates.append("tiny")
+                # 1. Try cached offline model first with zero network overhead
+                for cand in candidates:
+                    try:
+                        model = WhisperModel(
+                            cand,
+                            device=self.device,
+                            compute_type=self.compute_type,
+                            download_root=self.download_root,
+                            local_files_only=True,
+                        )
+                        self.model_size = cand
+                        return model
+                    except Exception:
+                        continue
+                # 2. Fall back to network download if not cached locally yet
                 return WhisperModel(
                     self.model_size,
                     device=self.device,

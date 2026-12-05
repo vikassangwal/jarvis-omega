@@ -342,6 +342,18 @@ function connectSocket() {
         }
       }
 
+      if (type === 'ui_mutated') {
+        const p: any = payload || {}
+        useVegaStore.getState().setUiTheme({
+          title: typeof p.title === 'string' ? p.title : undefined,
+          primary_color: typeof p.primary_color === 'string' ? p.primary_color : undefined,
+          accent_color: typeof p.accent_color === 'string' ? p.accent_color : undefined,
+          bg_color: typeof p.bg_color === 'string' ? p.bg_color : undefined,
+          hologram_shape: p.hologram_shape,
+          preset_name: typeof p.preset_name === 'string' ? p.preset_name : undefined,
+        })
+      }
+
       if (type === 'security_alert') {
         const p: any = payload || {}
         const store = useVegaStore.getState()
