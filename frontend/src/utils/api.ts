@@ -2,44 +2,116 @@
  * Shared frontend API, telemetry, and formatting utilities.
  */
 
-export function getApiBase(): string {
-  if (
+function isTauriRuntime(): boolean {
+  return (
     typeof window !== 'undefined' &&
-    Boolean((window as unknown as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI__ ||
-      (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
-  ) {
+    Boolean(
+      (window as unknown as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI__ ||
+        (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    )
+  )
+}
+
+export function isCapacitorNative(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
+  )
+}
+
+export function getApiBase(): string {
+  const custom = getStoredValue('jarvis-api-base').trim().replace(/\/+$/, '')
+  if (custom && /^https?:\/\//i.test(custom)) {
+    return custom
+  }
+  const envUrl = String(import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '')
+  if (envUrl) {
+    return envUrl
+  }
+  if (isTauriRuntime()) {
     return 'http://127.0.0.1:8080'
   }
   return ''
 }
 
+export function setApiBase(url: string): void {
+  const cleaned = url.trim().replace(/\/+$/, '')
+  if (!cleaned) {
+    try {
+      window.localStorage?.removeItem('jarvis-api-base')
+    } catch {
+      // Ignore unavailable localStorage
+    }
+    return
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    setStoredValue('jarvis-api-base', cleaned)
+  }
+}
+
+export function getWsBase(): string {
+  const apiBase = getApiBase()
+  if (apiBase) {
+    return apiBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')
+  }
+  const envWs = String(import.meta.env?.VITE_WS_URL || '').trim().replace(/\/+$/, '')
+  if (envWs) {
+    return envWs
+  }
+  if (isTauriRuntime() || typeof window === 'undefined' || !window.location.host) {
+    return 'ws://127.0.0.1:8080'
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}`
+}
+
+export function getAuthToken(): string {
+  return (
+    getStoredValue('jarvis-auth-token') ||
+    getStoredValue('vega-auth-token') ||
+    getStoredValue('access_token')
+  ).trim()
+}
+
+export function setAuthToken(token: string): void {
+  setStoredValue('jarvis-auth-token', token.trim())
+}
+
+export function clearAuthToken(): void {
+  try {
+    window.localStorage?.removeItem('jarvis-auth-token')
+    window.localStorage?.removeItem('vega-auth-token')
+    window.localStorage?.removeItem('access_token')
+  } catch {
+    // Ignore unavailable localStorage
+  }
+}
+
+export function notifyAuthRequired(reason?: string): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('jarvis:auth-required', { detail: { reason } }))
+  }
+}
+
+export function notifyAuthUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('jarvis:auth-updated'))
+  }
+}
+
 export function getAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {}
-  try {
-    const token =
-      localStorage.getItem('jarvis-auth-token') ||
-      localStorage.getItem('vega-auth-token') ||
-      localStorage.getItem('access_token')
-    if (token && token.trim()) {
-      headers.Authorization = `Bearer ${token.trim()}`
-    }
-  } catch {
-    // Ignore unavailable localStorage in non-browser test environments
+  const token = getAuthToken()
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
   }
   return headers
 }
 
 export function getWebSocketProtocols(): string[] {
-  try {
-    const token =
-      localStorage.getItem('jarvis-auth-token') ||
-      localStorage.getItem('vega-auth-token') ||
-      localStorage.getItem('access_token')
-    if (token && token.trim()) {
-      return [`bearer.${token.trim()}`]
-    }
-  } catch {
-    // Ignore unavailable localStorage in non-browser test environments
+  const token = getAuthToken()
+  if (token) {
+    return [`bearer.${token}`]
   }
   return []
 }
@@ -53,6 +125,10 @@ export async function apiFetchJson<T>(path: string, init?: RequestInit): Promise
       ...(init?.headers ?? {}),
     },
   })
+
+  if (response.status === 401) {
+    notifyAuthRequired('HTTP 401')
+  }
 
   const rawText = await response.text()
   let parsed: unknown = null

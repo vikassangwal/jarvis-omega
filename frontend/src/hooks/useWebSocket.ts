@@ -6,6 +6,7 @@ automatic reconnection, request/response correlation, and store integration.
 */
 import { useEffect, useState, useCallback } from 'react'
 import { useVegaStore, type VisionDetection } from '@stores/vegaStore'
+import { getAuthToken, getWsBase, notifyAuthRequired } from '@utils/api'
 import type { WSMessage } from '@/types/protocol'
 
 type ConnectionQuality = 'excellent' | 'good' | 'poor' | 'disconnected'
@@ -55,24 +56,8 @@ function notifyState(connected: boolean, quality: ConnectionQuality) {
 }
 
 function getWebSocketConfig(): { url: string; protocols?: string[] } {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const isTauri = Boolean((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__)
-  let token = ''
-  try {
-    token = (
-      localStorage.getItem('jarvis-auth-token') ||
-      localStorage.getItem('vega-auth-token') ||
-      localStorage.getItem('access_token') ||
-      ''
-    ).trim()
-  } catch {
-    token = ''
-  }
-
-  const base =
-    isTauri || !window.location.host
-      ? 'ws://127.0.0.1:8080/ws'
-      : `${protocol}//${window.location.host}/ws`
+  const token = getAuthToken()
+  const base = `${getWsBase().replace(/\/+$/, '')}/ws`
 
   if (token) {
     return { url: base, protocols: ['jarvis-v1', `bearer.${token}`] }
@@ -456,7 +441,7 @@ function connectSocket() {
       notifyState(false, 'poor')
     }
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (sharedSocket !== ws) return
       sharedSocket = null
       if (pingTimer) {
@@ -471,6 +456,12 @@ function connectSocket() {
       pendingRequests.clear()
 
       notifyState(false, 'disconnected')
+
+      if (event.code === 1008) {
+        reconnectAttempts = maxReconnectAttempts
+        notifyAuthRequired('WebSocket authentication required')
+        return
+      }
 
       if (reconnectAttempts < maxReconnectAttempts) {
         const delay = reconnectDelay
@@ -519,8 +510,16 @@ export function useWebSocket(): UseWebSocketReturn {
       setConnectionQuality(quality)
     }
     stateListeners.add(listener)
+    const onAuthUpdated = () => {
+      disconnectSocket()
+      reconnectAttempts = 0
+      reconnectDelay = 1000
+      connectSocket()
+    }
+    window.addEventListener('jarvis:auth-updated', onAuthUpdated)
     return () => {
       stateListeners.delete(listener)
+      window.removeEventListener('jarvis:auth-updated', onAuthUpdated)
     }
   }, [])
 

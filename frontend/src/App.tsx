@@ -7,6 +7,7 @@ import {
   Camera,
   Command as CommandIcon,
   Home,
+  KeyRound,
   LayoutDashboard,
   Mic,
   Monitor,
@@ -19,11 +20,19 @@ import { CommandPalette } from './components/Controls/CommandPalette'
 import { SettingsModal } from './components/Controls/SettingsModal'
 import { MediaConsentModal } from './components/Controls/MediaConsentModal'
 import { SmartApprovalModal } from './components/Controls/SmartApprovalModal'
+import { ConnectionAuthModal } from './components/Auth/ConnectionAuthModal'
 import { useWebSocket } from './hooks/useWebSocket'
 import { useVoice } from './hooks/useVoice'
 import { useVegaStore, type WorkspaceTab } from './stores/vegaStore'
 import { useSettingsStore } from './stores/settingsStore'
-import { getApiBase, getAuthHeaders, getRamPressureInfo } from '@utils/api'
+import {
+  getApiBase,
+  getAuthHeaders,
+  getAuthToken,
+  getRamPressureInfo,
+  isCapacitorNative,
+  notifyAuthRequired,
+} from '@utils/api'
 import {
   AgentTracePanel,
   ChatPanel,
@@ -114,6 +123,33 @@ function App() {
   const requestMediaConsent = useVegaStore((state) => state.requestMediaConsent)
   const [resolvedTheme, setResolvedTheme] = React.useState<'dark' | 'light'>('dark')
   const [settingsTab, setSettingsTab] = React.useState<SettingsTab>('general')
+  const [authModalOpen, setAuthModalOpen] = React.useState(false)
+  const [authReason, setAuthReason] = React.useState<string | undefined>(undefined)
+  const [authEpoch, setAuthEpoch] = React.useState(0)
+  const [hasAuthToken, setHasAuthToken] = React.useState(() => Boolean(getAuthToken()))
+
+  React.useEffect(() => {
+    if (isCapacitorNative() && !getApiBase()) {
+      setAuthReason('Configure your PC backend URL and Access Key for mobile')
+      setAuthModalOpen(true)
+    }
+    const onAuthRequired = (event: Event) => {
+      const detail = (event as CustomEvent<{ reason?: string }>)?.detail
+      if (detail?.reason) setAuthReason(detail.reason)
+      setHasAuthToken(Boolean(getAuthToken()))
+      setAuthModalOpen(true)
+    }
+    const onAuthUpdated = () => {
+      setHasAuthToken(Boolean(getAuthToken()))
+      setAuthEpoch((prev) => prev + 1)
+    }
+    window.addEventListener('jarvis:auth-required', onAuthRequired)
+    window.addEventListener('jarvis:auth-updated', onAuthUpdated)
+    return () => {
+      window.removeEventListener('jarvis:auth-required', onAuthRequired)
+      window.removeEventListener('jarvis:auth-updated', onAuthUpdated)
+    }
+  }, [])
 
   // Initialize WebSocket connection
   React.useEffect(() => {
@@ -166,6 +202,8 @@ function App() {
                 (active.name || '').toLowerCase().includes('ollama')
               setActiveModelTier(isLocal ? 'Local 8GB' : String(active.name))
             }
+          } else if (provRes.status === 401 && !cancelled) {
+            notifyAuthRequired('Sign in to unlock JARVIS API & WebSocket')
           }
         } catch {
           // Optional authenticated probe; keep current model tier label
@@ -182,7 +220,7 @@ function App() {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [isConnected, setBackendStatus, setActiveModelTier])
+  }, [isConnected, setBackendStatus, setActiveModelTier, authEpoch])
 
   // Apply settings.theme ('dark' | 'light' | 'system') to document root & store
   React.useEffect(() => {
@@ -315,7 +353,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [])
+  }, [authEpoch])
 
   const handleVoiceToggle = () => {
     if (isListening) {
@@ -441,6 +479,22 @@ function App() {
             >
               <CommandIcon className="w-3.5 h-3.5" />
               <span>Ctrl+K</span>
+            </button>
+            <button
+              onClick={() => {
+                setAuthReason(undefined)
+                setAuthModalOpen(true)
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-mono transition-all ${
+                hasAuthToken
+                  ? 'glass-panel border-vega-border text-vega-accent/80 hover:text-vega-accent'
+                  : 'border-vega-amber/60 bg-vega-amber/15 text-vega-amber hover:bg-vega-amber/25'
+              }`}
+              title="Server Connection & Access Key"
+              aria-label="Open Server Authentication"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{hasAuthToken ? 'Server' : 'Unlock'}</span>
             </button>
             <button
               onClick={() => setPanelOpen('settings', true)}
@@ -596,6 +650,11 @@ function App() {
         <SettingsModal initialTab={settingsTab} />
         <MediaConsentModal />
         <SmartApprovalModal />
+        <ConnectionAuthModal
+          open={authModalOpen}
+          reason={authReason}
+          onClose={() => setAuthModalOpen(false)}
+        />
       </div>
     </ErrorBoundary>
   )

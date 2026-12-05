@@ -4,25 +4,7 @@
  * Frontend service to communicate with backend voice system
  */
 
-import { getAuthHeaders, getWebSocketProtocols } from '../utils/api'
-
-const isTauriEnv =
-  typeof window !== 'undefined' &&
-  Boolean((window as any).__TAURI__ || (window as any).__TAURI_INTERNALS__)
-
-const API_BASE =
-  import.meta.env.VITE_API_URL || (isTauriEnv ? 'http://127.0.0.1:8080' : '')
-
-function resolveWsBase(): string {
-  if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL
-  if (isTauriEnv || typeof window === 'undefined' || !window.location.host) {
-    return 'ws://127.0.0.1:8080'
-  }
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${window.location.host}`
-}
-
-const WS_BASE = resolveWsBase()
+import { getApiBase, getAuthHeaders, getWebSocketProtocols, getWsBase, notifyAuthRequired } from '../utils/api'
 
 // =============================================================================
 // TYPES
@@ -139,17 +121,25 @@ export interface TranscribeResponse {
 // =============================================================================
 
 class VoiceApiClient {
-  private baseUrl: string
-  private wsUrl: string
+  private baseUrlOverride?: string
+  private wsUrlOverride?: string
   private ws: WebSocket | null = null
   private messageHandlers: Map<string, (data: any) => void> = new Map()
   private reconnectAttempts = 0
   private maxReconnectAttempts = 5
   private reconnectDelay = 1000
 
-  constructor(baseUrl: string = API_BASE, wsUrl: string = WS_BASE) {
-    this.baseUrl = baseUrl
-    this.wsUrl = wsUrl
+  constructor(baseUrl?: string, wsUrl?: string) {
+    this.baseUrlOverride = baseUrl
+    this.wsUrlOverride = wsUrl
+  }
+
+  private get baseUrl(): string {
+    return this.baseUrlOverride ?? getApiBase()
+  }
+
+  private get wsUrl(): string {
+    return this.wsUrlOverride ?? getWsBase()
   }
 
   // -------------------------------------------------------------------------
@@ -166,6 +156,10 @@ class VoiceApiClient {
         ...options.headers,
       },
     })
+
+    if (response.status === 401) {
+      notifyAuthRequired('Voice API HTTP 401')
+    }
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: 'Unknown error' }))
